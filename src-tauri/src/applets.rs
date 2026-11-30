@@ -43,6 +43,8 @@ pub struct AppletEntry {
     pub icon: Option<String>,
     pub width: f64,
     pub height: f64,
+    #[serde(default)]
+    pub maximized: bool,
     pub multi: bool,
     pub shortcut_path: Option<String>,
     pub shortcut_name: Option<String>,
@@ -82,6 +84,7 @@ pub struct AppletSpec {
     pub icon: Option<String>,
     pub width: f64,
     pub height: f64,
+    pub maximized: bool,
     pub multi: bool,
     pub plugin_dir: PathBuf,
 }
@@ -325,6 +328,10 @@ fn extract_items(plugin: &Plugin, slot: &str, out: &mut Vec<AppletSpec>) {
             .and_then(Value::as_f64)
             .unwrap_or(default_h)
             .clamp(300.0, 1200.0);
+        let maximized = item
+            .get("maximized")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let multi = item.get("multi").and_then(Value::as_bool).unwrap_or(false);
 
         out.push(AppletSpec {
@@ -338,6 +345,7 @@ fn extract_items(plugin: &Plugin, slot: &str, out: &mut Vec<AppletSpec>) {
             icon,
             width,
             height,
+            maximized,
             multi,
             plugin_dir: plugin.dir.clone(),
         });
@@ -472,14 +480,18 @@ pub async fn open_applet_impl(
         .inner_size(spec.width, spec.height)
         .min_inner_size(420.0, 320.0)
         .resizable(true)
-        .center();
+        .maximizable(true)
+        .maximized(spec.maximized);
+    if !spec.maximized {
+        builder = builder.center();
+    }
 
     if let Ok((rgba, w, h)) = render_applet_icon_rgba(&spec, 64) {
         builder = builder.icon(tauri::image::Image::new_owned(rgba, w, h))?;
     }
 
     let window = builder.build().context("创建小程序窗口失败")?;
-    if clone_index > 0 {
+    if clone_index > 0 && !spec.maximized {
         if let Ok(pos) = window.outer_position() {
             let scale = window.scale_factor().unwrap_or(1.0);
             let lp: LogicalPosition<f64> = pos.to_logical(scale);
@@ -725,6 +737,7 @@ pub fn list_applets_impl(app: &AppHandle) -> Vec<AppletEntry> {
                 icon: s.icon,
                 width: s.width,
                 height: s.height,
+                maximized: s.maximized,
                 multi: s.multi,
                 shortcut_path: rec.map(|r| r.lnk_path.clone()),
                 shortcut_name: rec.map(|r| r.name.clone()),
@@ -1224,6 +1237,7 @@ mod tests {
             icon: Some("server".into()),
             width: 940.0,
             height: 660.0,
+            maximized: false,
             multi: false,
             plugin_dir: PathBuf::from("."),
         };
@@ -1255,6 +1269,7 @@ mod tests {
             icon: Some("server".into()),
             width: 940.0,
             height: 660.0,
+            maximized: false,
             multi: false,
             plugin_dir: PathBuf::from("."),
         };

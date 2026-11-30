@@ -13,9 +13,17 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     net::{Shutdown, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
+
+const SSH_KEEPALIVE_INTERVAL_SECS: u32 = 20;
+const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(30);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const LIBSSH2_ERROR_EAGAIN: i32 = -37;
 use tauri::{Emitter, Manager};
 use tokio_util::sync::CancellationToken;
 
@@ -54,6 +62,16 @@ struct TaskEntry {
     info: RemoteTask,
     cancel: CancellationToken,
     socket: Option<TcpStream>,
+    notify_session: Option<i64>,
+    awaiting: Arc<AtomicU32>,
+}
+
+struct RemoteAwaitGuard(Arc<AtomicU32>);
+
+impl Drop for RemoteAwaitGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 enum TerminalInput {
     Data(Vec<u8>),
@@ -61,6 +79,7 @@ enum TerminalInput {
     Close,
 }
 struct TerminalEntry {
+    generation: u64,
     sender: std::sync::mpsc::Sender<TerminalInput>,
     output: Vec<u8>,
     status: String,
@@ -69,6 +88,7 @@ struct TerminalEntry {
 }
 pub struct ServerHub {
     terminals: Mutex<HashMap<String, TerminalEntry>>,
+    terminal_generation: AtomicU64,
     config: Mutex<()>,
     db: Mutex<Connection>,
     tasks: Mutex<HashMap<String, TaskEntry>>,
@@ -141,6 +161,8 @@ impl ServerHub {
                         info,
                         cancel: CancellationToken::new(),
                         socket: None,
+                        notify_session: None,
+                        awaiting: Arc::new(AtomicU32::new(0)),
                     },
                 );
             }
@@ -149,6 +171,7 @@ impl ServerHub {
         std::fs::create_dir_all(&dir)?;
         Ok(Self {
             terminals: Mutex::new(HashMap::new()),
+            terminal_generation: AtomicU64::new(0),
             config: Mutex::new(()),
             db: Mutex::new(conn),
             tasks: Mutex::new(tasks),
@@ -177,7 +200,7 @@ impl ServerHub {
     }
     fn list(&self) -> Result<Vec<Server>> {
         let db = self.db.lock().unwrap();
-        let mut stmt = db.prepare("SELECT s.data, u.last_used FROM servers s LEFT JOIN server_usage u ON u.server_id=s.id ORDER BY COALESCE(u.last_used,0) DESC, s.rowid ASC")?;
+        let mut stmt = db.prepare("SELECT s.data, u.last_used FROM servers s LEFT JOIN server_usage u ON u.server_id=s.id ORDER BY COALESCE(u.last_used,0) DESC, s.rowid DESC")?;
         let mut result = Vec::new();
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))? {
             let (raw, last_used) = row?;
@@ -258,6 +281,34 @@ impl ServerHub {
         )?;
         Ok(())
     }
+    pub fn list_running_tasks(&self) -> Vec<RemoteTask> {
+        let mut out: Vec<RemoteTask> = self
+            .tasks
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|t| t.info.status == "running")
+            .map(|t| t.info.clone())
+            .collect();
+        out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        out
+    }
+
+    pub fn cancel_task(&self, app: &tauri::AppHandle, id: &str) -> Result<()> {
+        {
+            let tasks = self.tasks.lock().unwrap();
+            let t = tasks.get(id).ok_or_else(|| anyhow!("任务不存在"))?;
+            if t.info.status == "running" {
+                t.cancel.cancel();
+                if let Some(socket) = &t.socket {
+                    let _ = socket.shutdown(Shutdown::Both);
+                }
+            }
+        }
+        let _ = app.emit("remote-tasks-changed", ());
+        Ok(())
+    }
+
     fn task(&self, id: &str, offset: Option<u64>) -> Result<Value> {
         let info = self
             .tasks
@@ -279,6 +330,49 @@ impl ServerHub {
     }
 }
 
+fn configure_tcp_socket(socket: &TcpStream) {
+    if let Err(err) = socket.set_nodelay(true) {
+        log::debug!("设置 TCP_NODELAY 失败: {err}");
+    }
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_TIME)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    if let Err(err) = socket2::SockRef::from(socket).set_tcp_keepalive(&keepalive) {
+        log::warn!("开启 TCP Keepalive 失败: {err}");
+    }
+}
+
+fn is_ssh_eagain(err: &ssh2::Error) -> bool {
+    err.code() == ssh2::ErrorCode::Session(LIBSSH2_ERROR_EAGAIN)
+}
+
+fn is_ssh_transport_error(err: &ssh2::Error) -> bool {
+    matches!(
+        err.code(),
+        ssh2::ErrorCode::Session(-7 | -13 | -24 | -30 | -43)
+    )
+}
+
+fn maybe_send_keepalive(session: &Session, next_keepalive: &mut Instant) -> Result<()> {
+    let now = Instant::now();
+    if now < *next_keepalive {
+        return Ok(());
+    }
+    match session.keepalive_send() {
+        Ok(seconds_to_next) => {
+            let wait = if seconds_to_next == 0 {
+                SSH_KEEPALIVE_INTERVAL_SECS
+            } else {
+                seconds_to_next
+            };
+            *next_keepalive = now + Duration::from_secs(wait as u64);
+            Ok(())
+        }
+        Err(err) if is_ssh_eagain(&err) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn handshake(s: &Server) -> Result<(Session, TcpStream, String)> {
     let addresses: Vec<_> = (s.host.as_str(), s.port)
         .to_socket_addrs()?
@@ -292,6 +386,7 @@ fn handshake(s: &Server) -> Result<(Session, TcpStream, String)> {
         }
     }
     let socket = connected.ok_or_else(|| anyhow!("无法连接 {}:{}", s.host, s.port))?;
+    configure_tcp_socket(&socket);
     socket.set_read_timeout(Some(Duration::from_secs(10)))?;
     socket.set_write_timeout(Some(Duration::from_secs(10)))?;
     let control = socket.try_clone()?;
@@ -299,6 +394,9 @@ fn handshake(s: &Server) -> Result<(Session, TcpStream, String)> {
     session.set_timeout(10000);
     session.set_tcp_stream(socket);
     session.handshake()?;
+    // Periodic SSH global keepalive (want_reply=false avoids libssh2 queuing
+    // unhandled SSH_MSG_REQUEST_FAILURE packets while still refreshing NAT/sshd timers).
+    session.set_keepalive(false, SSH_KEEPALIVE_INTERVAL_SECS);
     let (key, _) = session
         .host_key()
         .ok_or_else(|| anyhow!("服务器未返回主机密钥"))?;
@@ -354,6 +452,15 @@ fn quote(s: &str) -> String {
 }
 
 pub async fn dispatch(app: &tauri::AppHandle, name: &str, args: &Value) -> Result<Value> {
+    dispatch_in_session(app, name, args, 0).await
+}
+
+pub async fn dispatch_in_session(
+    app: &tauri::AppHandle,
+    name: &str,
+    args: &Value,
+    session_id: i64,
+) -> Result<Value> {
     let state = app.state::<crate::AppState>();
     let hub = &state.servers;
     match name {
@@ -409,6 +516,9 @@ pub async fn dispatch(app: &tauri::AppHandle, name: &str, args: &Value) -> Resul
                 None
             };
             hub.save_with_secret(&updated, secret)?;
+            if is_new {
+                hub.touch_usage(&updated.id);
+            }
             let _ = app.emit("servers-changed", ());
             Ok(json!(updated))
         }
@@ -465,7 +575,7 @@ pub async fn dispatch(app: &tauri::AppHandle, name: &str, args: &Value) -> Resul
             })
             .await?
         }
-        "ssh_exec" | "sftp_upload" | "sftp_download" => start(app, name, args),
+        "ssh_exec" | "sftp_upload" | "sftp_download" => start(app, name, args, session_id),
         "list_remote_tasks" => {
             let mut tasks: Vec<_> = hub
                 .tasks
@@ -485,7 +595,39 @@ pub async fn dispatch(app: &tauri::AppHandle, name: &str, args: &Value) -> Resul
                 .unwrap_or(30)
                 .clamp(1, 60);
             if name == "wait_remote_task" {
+                if args.get("mode").and_then(Value::as_str) == Some("notify") {
+                    let still_running = {
+                        let mut tasks = hub.tasks.lock().unwrap();
+                        let entry = tasks.get_mut(id).ok_or_else(|| anyhow!("任务不存在"))?;
+                        if entry.info.status == "running" {
+                            if session_id > 0 {
+                                entry.notify_session = Some(session_id);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if still_running {
+                        return Ok(json!({
+                            "ok": true,
+                            "task_id": id,
+                            "status": "running",
+                            "notify": true,
+                            "note": "远程任务已在后台异步运行，完成后系统会自动发来【后台通知】唤醒你。现在简短告知用户并结束本次回复，不要再 wait_remote_task 阻塞聊天。",
+                        }));
+                    }
+                    return hub.task(id, args.get("output_offset").and_then(Value::as_u64));
+                }
+                let detach_base = state.chat_queue.detach_seq();
+                let guard = {
+                    let tasks = hub.tasks.lock().unwrap();
+                    let entry = tasks.get(id).ok_or_else(|| anyhow!("任务不存在"))?;
+                    entry.awaiting.fetch_add(1, Ordering::SeqCst);
+                    RemoteAwaitGuard(entry.awaiting.clone())
+                };
                 let until = Instant::now() + Duration::from_secs(timeout);
+                let mut interrupted = None;
                 loop {
                     let running = hub
                         .tasks
@@ -499,7 +641,42 @@ pub async fn dispatch(app: &tauri::AppHandle, name: &str, args: &Value) -> Resul
                     if !running || Instant::now() >= until {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::select! {
+                        biased;
+                        reason = state.chat_queue.wait_interrupted(session_id, detach_base) => {
+                            if session_id > 0 {
+                                if let Some(entry) = hub.tasks.lock().unwrap().get_mut(id) {
+                                    entry.notify_session = Some(session_id);
+                                }
+                            }
+                            interrupted = Some(reason);
+                            break;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    }
+                }
+                drop(guard);
+                if let Some(reason) = interrupted {
+                    let still_running = hub
+                        .tasks
+                        .lock()
+                        .unwrap()
+                        .get(id)
+                        .is_some_and(|e| e.info.status == "running");
+                    if still_running {
+                        let note = match reason {
+                            crate::chat_queue::WaitInterrupt::Detached => "用户已将该远程任务切到后台异步运行，完成后系统会自动发来【后台通知】唤醒你。简短告知用户并结束本次回复。",
+                            crate::chat_queue::WaitInterrupt::UserMessage => "用户发来了新消息，该远程任务已自动转入后台异步运行，完成后系统会自动发来【后台通知】唤醒你。先回应用户的新消息即可。",
+                        };
+                        return Ok(json!({
+                            "ok": true,
+                            "task_id": id,
+                            "status": "running",
+                            "backgrounded": true,
+                            "notify": true,
+                            "note": note,
+                        }));
+                    }
                 }
             }
             hub.task(id, args.get("output_offset").and_then(Value::as_u64))
@@ -525,7 +702,7 @@ fn stat_json(st: ssh2::FileStat) -> Value {
     json!({"size":st.size,"permissions":st.perm,"mtime":st.mtime,"is_dir":st.is_dir(),"is_file":st.is_file()})
 }
 
-fn start(app: &tauri::AppHandle, kind: &str, args: &Value) -> Result<Value> {
+fn start(app: &tauri::AppHandle, kind: &str, args: &Value, session_id: i64) -> Result<Value> {
     let state = app.state::<crate::AppState>();
     let hub = &state.servers;
     let _guard = hub.config.lock().unwrap();
@@ -541,6 +718,15 @@ fn start(app: &tauri::AppHandle, kind: &str, args: &Value) -> Result<Value> {
             bail!("本地路径必须为绝对路径");
         }
     }
+    let notify = args
+        .get("notify")
+        .and_then(Value::as_bool)
+        .unwrap_or(session_id > 0);
+    let notify_session = if notify && session_id > 0 {
+        Some(session_id)
+    } else {
+        None
+    };
     let id = uuid::Uuid::new_v4().to_string();
     let log = hub.dir.join(format!("{id}.log"));
     std::fs::File::create(&log)?;
@@ -574,10 +760,13 @@ fn start(app: &tauri::AppHandle, kind: &str, args: &Value) -> Result<Value> {
                 info: info.clone(),
                 cancel: cancel.clone(),
                 socket: None,
+                notify_session,
+                awaiting: Arc::new(AtomicU32::new(0)),
             },
         );
     }
     hub.update_task(&id, |_| {})?;
+    let _ = app.emit("remote-tasks-changed", ());
     let app = app.clone();
     let args = args.clone();
     let kind = kind.to_string();
@@ -599,12 +788,98 @@ fn start(app: &tauri::AppHandle, kind: &str, args: &Value) -> Result<Value> {
             }
             t.finished_at = Some(chrono::Utc::now().to_rfc3339());
         });
-        if let Some(entry) = hub.tasks.lock().unwrap().get_mut(&id) {
-            entry.socket = None;
-        }
+        let notify_info = {
+            let mut tasks = hub.tasks.lock().unwrap();
+            if let Some(entry) = tasks.get_mut(&id) {
+                entry.socket = None;
+                let awaiting = entry.awaiting.load(Ordering::SeqCst);
+                let sid = if awaiting == 0 && entry.info.status != "cancelled" {
+                    entry.notify_session.take()
+                } else {
+                    None
+                };
+                sid.map(|s| (s, entry.info.clone()))
+            } else {
+                None
+            }
+        };
         let _ = app.emit("remote-tasks-changed", ());
+        if let Some((sid, snapshot)) = notify_info {
+            let tail = read_remote_log_tail(&snapshot.log_path, 1500);
+            crate::chat_queue::post_event(&app, sid, &remote_finish_notice(&snapshot, &tail));
+        }
     });
-    Ok(json!({"task_id":info.id,"task":info}))
+    if notify_session.is_some() {
+        Ok(json!({
+            "task_id": info.id,
+            "task": info,
+            "notify": true,
+            "note": "远程任务已在后台异步启动，完成后系统会自动发来【后台通知】唤醒你。预计耗时较长时直接告诉用户并结束本次回复，不要反复 wait_remote_task 阻塞聊天；极短命令可短暂 wait_remote_task。",
+        }))
+    } else {
+        Ok(json!({"task_id":info.id,"task":info}))
+    }
+}
+
+fn read_remote_log_tail(path: &str, max_chars: usize) -> String {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub((max_chars * 4) as u64);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let count = text.chars().count();
+    if count <= max_chars {
+        text.trim().to_string()
+    } else {
+        text.chars().skip(count - max_chars).collect::<String>().trim().to_string()
+    }
+}
+
+fn remote_finish_notice(info: &RemoteTask, tail: &str) -> String {
+    let kind_label = match info.kind.as_str() {
+        "ssh_exec" => "远程命令",
+        "sftp_upload" => "远程上传",
+        "sftp_download" => "远程下载",
+        other => other,
+    };
+    let status = match info.status.as_str() {
+        "done" => "成功结束",
+        "failed" => "失败",
+        "cancelled" => "已取消",
+        other => other,
+    };
+    let mut extra = Vec::new();
+    if let Some(code) = info.exit_code {
+        extra.push(format!("退出码 {code}"));
+    }
+    if info.bytes > 0 {
+        extra.push(format!("传输 {} 字节", info.bytes));
+    }
+    if let Some(err) = info.error.as_deref().filter(|s| !s.trim().is_empty()) {
+        extra.push(err.chars().take(240).collect());
+    }
+    let detail = if extra.is_empty() {
+        String::new()
+    } else {
+        format!("（{}）", extra.join("，"))
+    };
+    let tail_block = if tail.is_empty() {
+        String::new()
+    } else {
+        format!("\n输出末尾：\n```\n{tail}\n```")
+    };
+    format!(
+        "{kind_label}「{}」（task_id={}）{status}{detail}。{tail_block}\n需要完整输出可用 get_remote_task(task_id={})。",
+        info.server_name, info.id, info.id
+    )
 }
 fn run(
     hub: &ServerHub,
@@ -645,6 +920,7 @@ fn run(
             .unwrap_or(600)
             .clamp(1, 86400);
         let start = Instant::now();
+        let mut next_keepalive = start + Duration::from_secs(SSH_KEEPALIVE_INTERVAL_SECS as u64);
         let mut output = std::fs::OpenOptions::new().append(true).open(log)?;
         let mut bytes = [0u8; 16384];
         let mut total = 0u64;
@@ -655,6 +931,7 @@ fn run(
             if start.elapsed() >= Duration::from_secs(timeout) {
                 bail!("命令超时；远程进程可能继续运行");
             }
+            maybe_send_keepalive(&session, &mut next_keepalive)?;
             match channel.read(&mut bytes) {
                 Ok(0) if channel.eof() => break,
                 Ok(0) => std::thread::sleep(Duration::from_millis(20)),
@@ -1031,7 +1308,7 @@ mod tests {
             let hub = ServerHub::new(&dir).unwrap();
             let (sender, _receiver) = std::sync::mpsc::channel();
             hub.terminals.lock().unwrap().insert("server".into(), TerminalEntry {
-                sender, output: vec![], status: "connecting".into(), error: None, completion: "checking".into(),
+                generation: 1, sender, output: vec![], status: "connecting".into(), error: None, completion: "checking".into(),
             });
             assert!(hub.busy("server"));
             assert!(!hub.busy("other"));
@@ -1146,6 +1423,8 @@ mod tests {
                     info,
                     cancel: cancel.clone(),
                     socket: None,
+                    notify_session: None,
+                    awaiting: Arc::new(AtomicU32::new(0)),
                 },
             );
             run(hub, &id, s, kind, &args, &cancel, &log)?;
@@ -1355,6 +1634,23 @@ mod tests {
         // get() keeps persisted config clean without ephemeral last_used_at
         assert_eq!(hub.get("s2").unwrap().last_used_at, None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn tcp_keepalive_and_ssh_error_helpers_behave_safely() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        configure_tcp_socket(&client);
+        assert!(client.nodelay().unwrap());
+        assert!(is_ssh_eagain(&ssh2::Error::from_errno(
+            ssh2::ErrorCode::Session(LIBSSH2_ERROR_EAGAIN)
+        )));
+        assert!(is_ssh_transport_error(&ssh2::Error::from_errno(
+            ssh2::ErrorCode::Session(-43)
+        )));
+        assert!(!is_ssh_transport_error(&ssh2::Error::from_errno(
+            ssh2::ErrorCode::Session(LIBSSH2_ERROR_EAGAIN)
+        )));
     }
 }
 

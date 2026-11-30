@@ -222,6 +222,10 @@ async fn terminal_action(
         let risk = if sensitive { step["risk"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("此命令可能改变服务器状态、访问敏感数据，或无法确定其影响，请检查后执行") } else { "" };
         return Ok(json!({"command": command, "message": step["message"].as_str().unwrap_or(""), "sensitive": sensitive, "risk": risk, "memory": memory}));
     }
+    if action == "server_info" {
+        let server = hub.get(&id)?;
+        return Ok(json!(server));
+    }
     if action == "list" {
         return Ok(json!(hub
             .terminals
@@ -237,6 +241,7 @@ async fn terminal_action(
         let _ = app.emit("servers-changed", ());
         if let Some(w) = app.get_webview_window(&label) {
             w.show()?;
+            w.unminimize()?;
             w.set_focus()?;
         } else {
             let w = tauri::WebviewWindowBuilder::new(
@@ -244,12 +249,14 @@ async fn terminal_action(
                 &label,
                 tauri::WebviewUrl::App(format!("index.html#/terminal?server={id}").into()),
             )
-            .title(format!("{} — SSH", server.name))
-            .inner_size(1280., 760.)
-            .min_inner_size(800., 480.)
+            .title(format!("{} ({}) — SSH", server.name, server.host))
+            .inner_size(1360., 840.)
+            .min_inner_size(860., 520.)
             .resizable(true)
             .maximizable(true)
+            .maximized(true)
             .build()?;
+            let _ = w.set_focus();
             let handle = app.clone();
             let server_id = id.clone();
             w.on_window_event(move |event| {
@@ -266,7 +273,7 @@ async fn terminal_action(
     if action == "connect" {
         let server = hub.get(&id)?;
         let (tx, rx) = std::sync::mpsc::channel();
-        {
+        let generation = {
             let _guard = hub.config.lock().unwrap();
             let mut terminals = hub.terminals.lock().unwrap();
             if terminals
@@ -275,9 +282,11 @@ async fn terminal_action(
             {
                 return Ok(json!({}));
             }
+            let generation = hub.terminal_generation.fetch_add(1, Ordering::Relaxed) + 1;
             terminals.insert(
                 id.clone(),
                 TerminalEntry {
+                    generation,
                     sender: tx,
                     output: Vec::new(),
                     status: "connecting".into(),
@@ -285,7 +294,8 @@ async fn terminal_action(
                     completion: "checking".into(),
                 },
             );
-        }
+            generation
+        };
         std::thread::spawn(move || {
             let result = (|| -> Result<()> {
                 let state = app.state::<crate::AppState>();
@@ -313,12 +323,22 @@ async fn terminal_action(
                 let (startup_output, completion_status) = if enhance_completion {
                     terminal_read_completion_startup(&mut channel, &completion_marker)?
                 } else { (Vec::new(), completion_status.to_string()) };
-                if let Some(t) = hub.terminals.lock().unwrap().get_mut(&id) {
+                {
+                    let mut terminals = hub.terminals.lock().unwrap();
+                    let Some(t) = terminals.get_mut(&id).filter(|t| t.generation == generation) else {
+                        let _ = channel.close();
+                        return Ok(());
+                    };
                     t.output.extend(startup_output);
                     t.completion = completion_status;
                     t.status = "connected".into();
                 }
                 let mut pending = Vec::<u8>::new();
+                let mut write_in_flight = false;
+                let mut in_flight_resize: Option<(u32, u32)> = None;
+                let mut pending_resize: Option<(u32, u32)> = None;
+                let mut next_keepalive =
+                    Instant::now() + Duration::from_secs(SSH_KEEPALIVE_INTERVAL_SECS as u64);
                 loop {
                     for input in rx.try_iter() {
                         match input {
@@ -327,7 +347,7 @@ async fn terminal_action(
                                 return Ok(());
                             }
                             TerminalInput::Resize(c, r) => {
-                                let _ = channel.request_pty_size(c, r, None, None);
+                                pending_resize = Some((c, r));
                             }
                             TerminalInput::Data(bytes) => {
                                 if pending.len() + bytes.len() > 1024 * 1024 {
@@ -337,20 +357,46 @@ async fn terminal_action(
                             }
                         }
                     }
-                    if !pending.is_empty() {
+                    // Serialize non-blocking outbound SSH packets so libssh2's
+                    // send_existing() buffer pointer check never deadlocks on EAGAIN.
+                    if let Some((c, r)) = in_flight_resize {
+                        match channel.request_pty_size(c, r, None, None) {
+                            Ok(()) => in_flight_resize = None,
+                            Err(e) if is_ssh_eagain(&e) => {}
+                            Err(e) if is_ssh_transport_error(&e) => return Err(e.into()),
+                            Err(e) => {
+                                log::warn!("调整终端尺寸失败: {e}");
+                                in_flight_resize = None;
+                            }
+                        }
+                    } else if write_in_flight || !pending.is_empty() {
                         match channel.write(&pending) {
                             Ok(n) => {
                                 pending.drain(..n);
+                                write_in_flight = false;
                             }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                write_in_flight = true;
+                            }
                             Err(e) => return Err(e.into()),
                         }
+                    } else if let Some((c, r)) = pending_resize.take() {
+                        match channel.request_pty_size(c, r, None, None) {
+                            Ok(()) => {}
+                            Err(e) if is_ssh_eagain(&e) => {
+                                in_flight_resize = Some((c, r));
+                            }
+                            Err(e) if is_ssh_transport_error(&e) => return Err(e.into()),
+                            Err(e) => log::warn!("调整终端尺寸失败: {e}"),
+                        }
+                    } else {
+                        maybe_send_keepalive(&session, &mut next_keepalive)?;
                     }
                     let mut buf = [0u8; 16384];
                     match channel.read(&mut buf) {
                         Ok(n) if n > 0 => {
                             let mut terminals = hub.terminals.lock().unwrap();
-                            if let Some(t) = terminals.get_mut(&id) {
+                            if let Some(t) = terminals.get_mut(&id).filter(|t| t.generation == generation) {
                                 t.output.extend_from_slice(&buf[..n]);
                                 if t.output.len() > 2 * 1024 * 1024 {
                                     let excess = t.output.len() - 2 * 1024 * 1024;
@@ -369,7 +415,14 @@ async fn terminal_action(
                 }
             })();
             let state = app.state::<crate::AppState>();
-            if let Some(t) = state.servers.terminals.lock().unwrap().get_mut(&id) {
+            if let Some(t) = state
+                .servers
+                .terminals
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .filter(|t| t.generation == generation)
+            {
                 t.status = "disconnected".into();
                 t.error = result.err().map(|e| format!("{e:#}"));
             };

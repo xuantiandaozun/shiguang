@@ -15,6 +15,7 @@ use std::sync::{
     mpsc, Arc, Mutex,
 };
 use std::time::UNIX_EPOCH;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct IndexStatus {
@@ -199,6 +200,14 @@ impl FileIndex {
     }
 
     pub fn start(&self, roots: Vec<PathBuf>) -> Result<IndexStatus> {
+        self.start_with_notify(roots, None)
+    }
+
+    pub fn start_with_notify(
+        &self,
+        roots: Vec<PathBuf>,
+        notify: Option<(tauri::AppHandle, i64)>,
+    ) -> Result<IndexStatus> {
         if self.status().running || self.usn_recovering.load(Ordering::Relaxed) {
             return Err(anyhow!("已有文件索引任务正在运行"));
         }
@@ -225,7 +234,7 @@ impl FileIndex {
         let root_names: Vec<String> = valid.iter().map(|p| display_path(p)).collect();
         let initial = IndexStatus {
             running: true,
-            roots: root_names,
+            roots: root_names.clone(),
             started_at: crate::db::now_str(),
             ..IndexStatus::default()
         };
@@ -247,21 +256,39 @@ impl FileIndex {
                 } else {
                     Ok(ReplaySummary::default())
                 };
-                {
+                let (indexed, error_msg, was_cancelled) = {
                     let mut current = status.lock().unwrap();
                     current.running = false;
                     current.finished_at = Some(crate::db::now_str());
                     current.current_path.clear();
-                    if let Err(e) = result {
+                    if let Err(e) = &result {
                         current.error = Some(e.to_string());
                     }
                     apply_replay_status(&mut current, usn_result);
-                }
+                    (
+                        current.indexed,
+                        current.error.clone(),
+                        cancel.load(Ordering::Relaxed),
+                    )
+                };
                 *cancel_slot.lock().unwrap() = None;
                 // Both commit and rollback leave a complete set of roots in the
                 // database, so restore watching from that authoritative state.
                 let roots = load_indexed_root_paths(&db_path).unwrap_or_default();
                 let _ = watch_tx.send(WatchMessage::Reconfigure(roots));
+                if let Some((app, sid)) = notify {
+                    let _ = tauri::Emitter::emit(&app, "bg-jobs-changed", ());
+                    if sid > 0 && !was_cancelled {
+                        let scope = root_names.join("、");
+                        let notice = match error_msg {
+                            Some(err) => format!("后台文件索引（{scope}）失败：{err}"),
+                            None => format!(
+                                "后台文件索引（{scope}）已完成，共索引 {indexed} 项。现在可以继续使用 search_files 进行汇总或搜索。"
+                            ),
+                        };
+                        crate::chat_queue::post_event(&app, sid, &notice);
+                    }
+                }
             })
             .context("启动文件索引线程失败")?;
         Ok(initial)
@@ -472,9 +499,16 @@ impl FileIndex {
     ) -> Result<(ReplaySummary, u64, u64)> {
         let (snapshot, snapshot_path) =
             crate::ntfs_helper::mft_snapshot_elevated(app, volume).await?;
-        let import_result =
-            import_mft_snapshot(&self.db_path, &snapshot_path, volume, &snapshot.checkpoint);
-        let _ = std::fs::remove_file(&snapshot_path);
+        let db_path = self.db_path.clone();
+        let volume_owned = volume.to_string();
+        let checkpoint = snapshot.checkpoint.clone();
+        let import_result = tokio::task::spawn_blocking(move || {
+            let res = import_mft_snapshot(&db_path, &snapshot_path, &volume_owned, &checkpoint);
+            let _ = std::fs::remove_file(&snapshot_path);
+            res
+        })
+        .await
+        .map_err(|e| anyhow!("MFT 索引导入线程异常: {e}"))?;
         import_result?;
 
         let summary = match snapshot.catch_up {
@@ -483,9 +517,19 @@ impl FileIndex {
                 changes,
                 unresolved,
             } => {
-                let applied = apply_resolved_usn_changes(&self.db_path, volume, changes)?;
+                let db_path = self.db_path.clone();
+                let volume_owned = volume.to_string();
+                let cp_clone = checkpoint.clone();
+                let applied = tokio::task::spawn_blocking(move || -> Result<u64> {
+                    let applied = apply_resolved_usn_changes(&db_path, &volume_owned, changes)?;
+                    if unresolved == 0 {
+                        save_journal_checkpoint(&db_path, &cp_clone)?;
+                    }
+                    Ok(applied)
+                })
+                .await
+                .map_err(|e| anyhow!("USN 回放线程异常: {e}"))??;
                 if unresolved == 0 {
-                    save_journal_checkpoint(&self.db_path, &checkpoint)?;
                     ReplaySummary {
                         status: "active".into(),
                         changes: applied,
@@ -607,7 +651,19 @@ impl FileIndex {
     }
 
     pub fn search(&self, query: SearchQuery) -> Result<SearchResult> {
+        self.search_cancellable(query, &CancellationToken::new())
+    }
+
+    pub fn search_cancellable(
+        &self,
+        query: SearchQuery,
+        cancel: &CancellationToken,
+    ) -> Result<SearchResult> {
+        if cancel.is_cancelled() {
+            return Err(anyhow!("已中断"));
+        }
         let conn = Connection::open(&self.db_path)?;
+        let _interrupt_guard = attach_sqlite_cancel(&conn, cancel);
         let mut clauses: Vec<String> = Vec::new();
         let mut values: Vec<SqlValue> = Vec::new();
 
@@ -615,12 +671,19 @@ impl FileIndex {
             let mut root_parts = Vec::new();
             for root in &query.roots {
                 let normalized = normalize_input_path(root);
-                root_parts.push("(path = ? OR path LIKE ?)".to_string());
-                values.push(SqlValue::Text(normalized.clone()));
-                values.push(SqlValue::Text(format!(
-                    "{}/%",
-                    normalized.trim_end_matches('/')
-                )));
+                if let Some((lo, hi)) = canonical_prefix_range(&conn, &normalized) {
+                    root_parts.push("(path = ? OR (path >= ? AND path < ?))".to_string());
+                    values.push(SqlValue::Text(lo.trim_end_matches('/').to_string()));
+                    values.push(SqlValue::Text(lo));
+                    values.push(SqlValue::Text(hi));
+                } else {
+                    root_parts.push("(path = ? OR path LIKE ?)".to_string());
+                    values.push(SqlValue::Text(normalized.clone()));
+                    values.push(SqlValue::Text(format!(
+                        "{}/%",
+                        normalized.trim_end_matches('/')
+                    )));
+                }
             }
             clauses.push(format!("({})", root_parts.join(" OR ")));
         }
@@ -691,7 +754,18 @@ impl FileIndex {
                 modified_unix: row.get(5)?,
             })
         })?;
-        let mut items: Vec<IndexedFile> = rows.filter_map(|r| r.ok()).collect();
+        let mut items: Vec<IndexedFile> = Vec::new();
+        for r in rows {
+            if cancel.is_cancelled() {
+                return Err(anyhow!("已中断"));
+            }
+            if let Ok(item) = r {
+                items.push(item);
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(anyhow!("已中断"));
+        }
         let truncated = items.len() > limit;
         items.truncate(limit);
         Ok(SearchResult {
@@ -711,6 +785,20 @@ impl FileIndex {
         limit: usize,
         require_exact: bool,
     ) -> Result<UsageSummary> {
+        self.summarize_usage_cancellable(root, limit, require_exact, &CancellationToken::new())
+    }
+
+    /// 单遍扫描 + 主键 B-tree 范围查询，并挂接 SQLite InterruptHandle 以支持毫秒级取消。
+    pub fn summarize_usage_cancellable(
+        &self,
+        root: &str,
+        limit: usize,
+        require_exact: bool,
+        cancel: &CancellationToken,
+    ) -> Result<UsageSummary> {
+        if cancel.is_cancelled() {
+            return Err(anyhow!("已中断"));
+        }
         let root = normalize_input_path(root);
         if root.is_empty() {
             return Err(anyhow!("汇总目录不能为空"));
@@ -735,65 +823,131 @@ impl FileIndex {
             .map(|indexed| indexed.metadata_level.as_str())
             .unwrap_or("estimated");
 
-        let prefix = format!("{}/", root.trim_end_matches('/'));
-        let child_start = prefix.chars().count() as i64 + 1;
-        let pattern = format!("{}%", escape_literal_like(&prefix));
         let conn = Connection::open(&self.db_path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let (total_size_bytes, file_count, sized_file_count, directory_count): (
-            i64,
-            i64,
-            i64,
-            i64,
-        ) = conn.query_row(
-            "SELECT COALESCE(SUM(CASE WHEN is_dir=0 THEN size_bytes ELSE 0 END),0),
-                        COALESCE(SUM(CASE WHEN is_dir=0 THEN 1 ELSE 0 END),0),
-                        COALESCE(SUM(CASE WHEN is_dir=0 AND size_known=1 THEN 1 ELSE 0 END),0),
-                        COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END),0)
-                   FROM files WHERE path LIKE ?1 ESCAPE '\\'",
-            params![pattern],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
+        let _interrupt_guard = attach_sqlite_cancel(&conn, cancel);
+
+        let range = canonical_prefix_range(&conn, &root);
+        let prefix = range
+            .as_ref()
+            .map(|(lo, _)| lo.clone())
+            .unwrap_or_else(|| format!("{}/", root.trim_end_matches('/')));
+        let child_start = prefix.chars().count() as i64 + 1;
         let cap = limit.clamp(1, 100);
-        let sql = r#"
-            WITH scoped AS (
-              SELECT CASE
-                       WHEN instr(substr(path, ?1), '/') > 0
-                         THEN substr(substr(path, ?1), 1, instr(substr(path, ?1), '/') - 1)
-                       ELSE substr(path, ?1)
-                     END AS segment,
-                     is_dir,
-                     size_bytes,
-                     size_known
-                FROM files
-               WHERE path LIKE ?2 ESCAPE '\'
-            )
-            SELECT segment,
-                   COALESCE(SUM(CASE WHEN is_dir=0 THEN size_bytes ELSE 0 END),0) AS total_size,
-                   COALESCE(SUM(CASE WHEN is_dir=0 THEN 1 ELSE 0 END),0) AS file_count,
-                   COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END),0) AS directory_count,
-                   COALESCE(SUM(CASE WHEN is_dir=0 AND size_known=0 THEN 1 ELSE 0 END),0) AS missing_size_count
-              FROM scoped
-             WHERE segment <> ''
-             GROUP BY segment
-             ORDER BY total_size DESC, segment COLLATE NOCASE
-             LIMIT ?3
-        "#;
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map(params![child_start, pattern, (cap + 1) as i64], |row| {
-            let name: String = row.get(0)?;
-            Ok(DirectoryUsage {
-                path: format!("{}{}", prefix, name),
-                name,
-                size_bytes: row.get::<_, i64>(1)?.max(0) as u64,
-                file_count: row.get::<_, i64>(2)?.max(0) as u64,
-                directory_count: row.get::<_, i64>(3)?.max(0) as u64,
-                missing_size_count: row.get::<_, i64>(4)?.max(0) as u64,
-            })
-        })?;
-        let mut items: Vec<DirectoryUsage> = rows.filter_map(|row| row.ok()).collect();
-        let truncated = items.len() > cap;
-        items.truncate(cap);
+
+        let mut all_groups: Vec<(DirectoryUsage, u64)> = Vec::new();
+        if let Some((lo, hi)) = range {
+            let sql = r#"
+                WITH scoped AS (
+                  SELECT CASE
+                           WHEN instr(substr(path, ?1), '/') > 0
+                             THEN substr(substr(path, ?1), 1, instr(substr(path, ?1), '/') - 1)
+                           ELSE substr(path, ?1)
+                         END AS segment,
+                         is_dir,
+                         size_bytes,
+                         size_known
+                    FROM files
+                   WHERE path >= ?2 AND path < ?3
+                )
+                SELECT segment,
+                       COALESCE(SUM(CASE WHEN is_dir=0 THEN size_bytes ELSE 0 END),0) AS total_size,
+                       COALESCE(SUM(CASE WHEN is_dir=0 THEN 1 ELSE 0 END),0) AS file_count,
+                       COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END),0) AS directory_count,
+                       COALESCE(SUM(CASE WHEN is_dir=0 AND size_known=1 THEN 1 ELSE 0 END),0) AS sized_count
+                  FROM scoped
+                 WHERE segment <> ''
+                 GROUP BY segment
+                 ORDER BY total_size DESC, segment COLLATE NOCASE
+            "#;
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map(params![child_start, lo, hi], |row| {
+                let name: String = row.get(0)?;
+                let file_count = row.get::<_, i64>(2)?.max(0) as u64;
+                let sized_count = row.get::<_, i64>(4)?.max(0) as u64;
+                Ok((
+                    DirectoryUsage {
+                        path: format!("{}{}", prefix, name),
+                        name,
+                        size_bytes: row.get::<_, i64>(1)?.max(0) as u64,
+                        file_count,
+                        directory_count: row.get::<_, i64>(3)?.max(0) as u64,
+                        missing_size_count: file_count.saturating_sub(sized_count),
+                    },
+                    sized_count,
+                ))
+            })?;
+            for row in rows {
+                if cancel.is_cancelled() {
+                    return Err(anyhow!("已中断"));
+                }
+                all_groups.push(row?);
+            }
+        } else {
+            let pattern = format!("{}%", escape_literal_like(&prefix));
+            let sql = r#"
+                WITH scoped AS (
+                  SELECT CASE
+                           WHEN instr(substr(path, ?1), '/') > 0
+                             THEN substr(substr(path, ?1), 1, instr(substr(path, ?1), '/') - 1)
+                           ELSE substr(path, ?1)
+                         END AS segment,
+                         is_dir,
+                         size_bytes,
+                         size_known
+                    FROM files
+                   WHERE path LIKE ?2 ESCAPE '\'
+                )
+                SELECT segment,
+                       COALESCE(SUM(CASE WHEN is_dir=0 THEN size_bytes ELSE 0 END),0) AS total_size,
+                       COALESCE(SUM(CASE WHEN is_dir=0 THEN 1 ELSE 0 END),0) AS file_count,
+                       COALESCE(SUM(CASE WHEN is_dir=1 THEN 1 ELSE 0 END),0) AS directory_count,
+                       COALESCE(SUM(CASE WHEN is_dir=0 AND size_known=1 THEN 1 ELSE 0 END),0) AS sized_count
+                  FROM scoped
+                 WHERE segment <> ''
+                 GROUP BY segment
+                 ORDER BY total_size DESC, segment COLLATE NOCASE
+            "#;
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map(params![child_start, pattern], |row| {
+                let name: String = row.get(0)?;
+                let file_count = row.get::<_, i64>(2)?.max(0) as u64;
+                let sized_count = row.get::<_, i64>(4)?.max(0) as u64;
+                Ok((
+                    DirectoryUsage {
+                        path: format!("{}{}", prefix, name),
+                        name,
+                        size_bytes: row.get::<_, i64>(1)?.max(0) as u64,
+                        file_count,
+                        directory_count: row.get::<_, i64>(3)?.max(0) as u64,
+                        missing_size_count: file_count.saturating_sub(sized_count),
+                    },
+                    sized_count,
+                ))
+            })?;
+            for row in rows {
+                if cancel.is_cancelled() {
+                    return Err(anyhow!("已中断"));
+                }
+                all_groups.push(row?);
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(anyhow!("已中断"));
+        }
+
+        let mut total_size_bytes = 0u64;
+        let mut file_count = 0u64;
+        let mut sized_file_count = 0u64;
+        let mut directory_count = 0u64;
+        for (item, sized) in &all_groups {
+            total_size_bytes = total_size_bytes.saturating_add(item.size_bytes);
+            file_count = file_count.saturating_add(item.file_count);
+            sized_file_count = sized_file_count.saturating_add(*sized);
+            directory_count = directory_count.saturating_add(item.directory_count);
+        }
+        let truncated = all_groups.len() > cap;
+        let items: Vec<DirectoryUsage> = all_groups.into_iter().take(cap).map(|(u, _)| u).collect();
         let missing_size_count = file_count.saturating_sub(sized_file_count);
         Ok(UsageSummary {
             root,
@@ -802,16 +956,16 @@ impl FileIndex {
             } else {
                 "estimated".into()
             },
-            total_size_bytes: total_size_bytes.max(0) as u64,
-            file_count: file_count.max(0) as u64,
-            sized_file_count: sized_file_count.max(0) as u64,
-            missing_size_count: missing_size_count.max(0) as u64,
-            size_coverage_percent: if file_count <= 0 {
+            total_size_bytes,
+            file_count,
+            sized_file_count,
+            missing_size_count,
+            size_coverage_percent: if file_count == 0 {
                 100.0
             } else {
-                sized_file_count.max(0) as f64 * 100.0 / file_count as f64
+                sized_file_count as f64 * 100.0 / file_count as f64
             },
-            directory_count: directory_count.max(0) as u64,
+            directory_count,
             returned: items.len(),
             items,
             truncated,
@@ -1061,7 +1215,8 @@ fn import_mft_snapshot(
     let snapshot_text = snapshot_path.to_string_lossy().to_string();
     conn.execute("ATTACH DATABASE ?1 AS mft_snapshot", params![snapshot_text])?;
     let transaction_result = (|| -> Result<()> {
-        let tx = conn.transaction()?;
+        // 使用 IMMEDIATE 事务，确保写锁冲突时真正按 busy_timeout(30s) 等待而不是立刻报 database is locked。
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM files WHERE root=?1", params![volume])?;
         tx.execute("DELETE FROM indexed_roots WHERE root=?1", params![volume])?;
         tx.execute(
@@ -1604,6 +1759,67 @@ fn display_path(path: &Path) -> String {
         rest.to_string()
     } else {
         normalized
+    }
+}
+
+struct SqliteCancelGuard(CancellationToken);
+
+impl Drop for SqliteCancelGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// 将 CancellationToken 绑定到 rusqlite 的 InterruptHandle：取消时立刻中断正在跑的 SQLite 扫描。
+fn attach_sqlite_cancel(conn: &Connection, cancel: &CancellationToken) -> SqliteCancelGuard {
+    let done = CancellationToken::new();
+    let done_clone = done.clone();
+    let cancel_clone = cancel.clone();
+    let interrupt = conn.get_interrupt_handle();
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel_clone.cancelled() => {
+                    interrupt.interrupt();
+                }
+                _ = done_clone.cancelled() => {}
+            }
+        });
+    }
+    SqliteCancelGuard(done)
+}
+
+/// 解析 `root` 在 `files.path` 主键中的精确大小写前缀，构造 `[lo, hi)` B-tree 范围（`'/' + 1 == '0'`）。
+/// 只有确认磁盘/库中存在该大小写前缀时才走范围查询，否则回退 LIKE 以保留大小写无关兼容。
+fn canonical_prefix_range(conn: &Connection, root: &str) -> Option<(String, String)> {
+    let normalized = normalize_input_path(root);
+    if normalized.is_empty() {
+        return None;
+    }
+    let exact_base = if let Ok(canon) = std::fs::canonicalize(Path::new(&normalized)) {
+        display_path(&canon)
+    } else if normalized.len() == 3 && normalized.as_bytes()[1] == b':' && normalized.ends_with('/') {
+        // 盘符统一大写，检查是否存在匹配的前缀行
+        let upper = format!("{}:/", normalized.chars().next()?.to_ascii_uppercase());
+        upper
+    } else {
+        normalized.clone()
+    };
+    let prefix = format!("{}/", exact_base.trim_end_matches('/'));
+    let upper = format!("{}0", &prefix[..prefix.len() - 1]);
+    // 确认该精确范围确实命中至少一行，避免测试环境或大小写差异漏数据。
+    let has_row: bool = conn
+        .query_row(
+            "SELECT 1 FROM files WHERE path >= ?1 AND path < ?2 LIMIT 1",
+            params![&prefix, &upper],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if has_row {
+        Some((prefix, upper))
+    } else {
+        None
     }
 }
 

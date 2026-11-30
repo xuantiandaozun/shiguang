@@ -297,6 +297,14 @@ export interface BgTask {
   log_path: string;
 }
 
+export interface ActiveBgTask {
+  kind: "command" | "agent" | "subagent" | "browser_subagent" | "remote" | string;
+  id: string;
+  label: string;
+  status: string;
+  started_at: string;
+}
+
 export interface SkillInfo {
   name: string;
   description: string;
@@ -476,6 +484,10 @@ export const ipc = {
   savePastedFile: (filename: string, dataBase64: string) =>
     invoke<string>("save_pasted_file", { filename, dataBase64 }),
   stopChat: () => invoke<void>("stop_chat_message"),
+  detachChatWait: () => invoke<void>("detach_chat_wait"),
+  listActiveBgTasks: () => invoke<ActiveBgTask[]>("list_active_background_tasks"),
+  stopActiveBgTask: (kind: string, id: string) =>
+    invoke<void>("stop_active_background_task", { kind, id }),
   /** 在资源管理器中定位聊天消息里的文件（支持相对路径），返回解析后的完整路径 */
   revealInFolder: (path: string) => invoke<string>("reveal_in_folder", { path }),
   saveReplyMarkdown: (path: string, content: string) => invoke<void>("save_reply_markdown", { path, content }),
@@ -697,6 +709,7 @@ export interface AppletEntry {
   icon: string | null;
   width: number;
   height: number;
+  maximized?: boolean;
   multi: boolean;
   shortcut_path: string | null;
   shortcut_name: string | null;

@@ -2,7 +2,7 @@
   {
     "name": "delegate_to_agent",
     "label": "外派编码任务",
-    "description": "把工作区里的代码修改外派给 Claude Code、Codex、Cursor CLI 或 Pi（用户自己的订阅）。适合多文件改动、需要读懂项目再动手的任务；查数据、浏览器、跑 CLI、一两行小改仍自己做。task 写清目标、范围、背景和不要做的事；acceptance 写可核对的验收标准。智能体不能提交/推送，过程中会通过你回问（status=asking），你回答后它继续。默认挂起等到它提问或本轮结束。",
+    "description": "把工作区里的代码修改外派给 Claude Code、Codex、Cursor CLI 或 Pi（用户自己的订阅）。适合多文件改动、需要读懂项目再动手的任务；查数据、浏览器、跑 CLI、一两行小改仍自己做。task 写清目标、范围、背景和不要做的事；acceptance 写可核对的验收标准。智能体不能提交/推送，过程中会通过你回问（status=asking），你回答后它继续。默认 await=false 后台异步运行，有提问或本轮结束时系统自动发【后台通知】唤醒你，不阻塞用户聊天；启动后简短告知用户并结束本次回复，不要调用 await_agent 挂起等待。",
     "parameters": {
       "properties": {
         "acceptance": {
@@ -25,7 +25,7 @@
           "type": "boolean"
         },
         "await": {
-          "description": "默认 true；false 则立即返回 run_id",
+          "description": "默认 false：立即返回 run_id，后台异步执行并在提问/结束时自动发【后台通知】，不阻塞用户聊天；仅在明确需要原地等待时设 true",
           "type": "boolean"
         },
         "isolation": {
@@ -74,9 +74,17 @@
   {
     "name": "await_agent",
     "label": "等待外派结果",
-    "description": "挂起等待外派任务的下一个提问/关键节点，或本轮结束。不要轮询。",
+    "description": "读取已结束/提问中的外派结果，或（仅必要时）挂起等待。运行中的外派任务默认会在提问或本轮结束时自动发【后台通知】唤醒你，无需主动调用本工具阻塞用户聊天。",
     "parameters": {
       "properties": {
+        "mode": {
+          "description": "notify：不挂起，有进展时自动发【后台通知】；wait（默认）：读取当前结果或等待",
+          "enum": [
+            "wait",
+            "notify"
+          ],
+          "type": "string"
+        },
         "run_id": {
           "type": "string"
         },
@@ -93,11 +101,11 @@
   {
     "name": "agent_reply",
     "label": "回复外派智能体",
-    "description": "回复外派智能体：status=asking 时作为对它问题的回答；本轮已结束（idle/error/cancelled）时作为同一会话的追问或纠偏。不能替用户批准 push、删除、扩大范围。默认发送后继续等待。",
+    "description": "回复外派智能体：status=asking 时作为对它问题的回答；本轮已结束（idle/error/cancelled）时作为同一会话的追问或纠偏。不能替用户批准 push、删除、扩大范围。默认 await=false 后台异步继续，再次提问或本轮结束时系统自动发【后台通知】唤醒你，不阻塞用户聊天。",
     "parameters": {
       "properties": {
         "await": {
-          "description": "默认 true",
+          "description": "默认 false：后台异步继续并在有进展时自动通知；仅在明确需要原地等待时设 true",
           "type": "boolean"
         },
         "content": {

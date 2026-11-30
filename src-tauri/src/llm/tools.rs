@@ -660,7 +660,7 @@ async fn execute_inner(
             return result;
         }
         if spec.plugin == "servers" {
-            return crate::servers::dispatch(app, name, args).await;
+            return crate::servers::dispatch_in_session(app, name, args, session_id).await;
         }
     }
     if crate::plugins::authoring::TOOL_NAMES.contains(&name) {
@@ -793,7 +793,12 @@ async fn execute_inner(
                     (scanner::desktop_dir()?, skip)
                 }
             };
-            let items = scanner::scan_path(&root, depth, 300, skip)?;
+            let scan_root = root.clone();
+            let items = tokio::task::spawn_blocking(move || {
+                scanner::scan_path(&scan_root, depth, 300, skip)
+            })
+            .await
+            .map_err(|e| anyhow!("扫描线程异常: {e}"))??;
             Ok(json!({
                 "root": root.to_string_lossy().replace('\\', "/"),
                 "depth": depth,
@@ -809,17 +814,26 @@ async fn execute_inner(
             match action {
                 "status" => {
                     let roots = string_array(args, "roots");
-                    let coverage = state.file_index.coverage(&roots, false)?;
-                    let estimated_size_coverage =
-                        state.file_index.coverage_for_estimated_sizes(&roots)?;
-                    let exact_coverage = state.file_index.coverage(&roots, true)?;
+                    let app_s = app.clone();
+                    let (coverage, estimated_size_coverage, exact_coverage, status) =
+                        tokio::task::spawn_blocking(move || -> Result<_> {
+                            let st = app_s.state::<crate::AppState>();
+                            let coverage = st.file_index.coverage(&roots, false)?;
+                            let estimated_size_coverage =
+                                st.file_index.coverage_for_estimated_sizes(&roots)?;
+                            let exact_coverage = st.file_index.coverage(&roots, true)?;
+                            let status = st.file_index.status();
+                            Ok((coverage, estimated_size_coverage, exact_coverage, status))
+                        })
+                        .await
+                        .map_err(|e| anyhow!("索引状态查询线程异常: {e}"))??;
                     let needs_index = !coverage.ready;
                     let needs_estimated_size_index = !estimated_size_coverage.ready;
                     let needs_exact_index = !exact_coverage.ready;
                     let indexed_roots = coverage.indexed_roots.clone();
                     Ok(json!({
                         "ok": true,
-                        "status": state.file_index.status(),
+                        "status": status,
                         "indexed_roots": indexed_roots,
                         "coverage": coverage,
                         "estimated_size_coverage": estimated_size_coverage,
@@ -872,9 +886,35 @@ async fn execute_inner(
                     if args.get("user_confirmed").and_then(Value::as_bool) != Some(true) {
                         return Ok(ntfs_confirmation_required(volume, "同步 NTFS 索引变化"));
                     }
-                    Ok(serde_json::to_value(
-                        state.file_index.sync_usn_elevated(app, volume).await?,
-                    )?)
+                    let app_w = app.clone();
+                    let vol_w = volume.to_string();
+                    let vol_n = volume.to_string();
+                    state
+                        .bg_jobs
+                        .run_or_background(
+                            app,
+                            session_id,
+                            format!("同步 {volume} NTFS 索引"),
+                            Some(format!("ntfs_sync:{}", volume.to_ascii_lowercase())),
+                            6,
+                            cancel,
+                            move |_job_cancel| async move {
+                                let res = app_w
+                                    .state::<crate::AppState>()
+                                    .file_index
+                                    .sync_usn_elevated(&app_w, &vol_w)
+                                    .await?;
+                                Ok(serde_json::to_value(res)?)
+                            },
+                            move |res| match res {
+                                Ok(v) => format!(
+                                    "后台 NTFS 增量同步（{vol_n}）已完成：{}。现在可以继续汇总或搜索。",
+                                    truncate_notice(&v.to_string(), 600)
+                                ),
+                                Err(e) => format!("后台 NTFS 增量同步（{vol_n}）失败：{e}"),
+                            },
+                        )
+                        .await
                 }
                 "ntfs_index" => {
                     let volume = args
@@ -891,12 +931,35 @@ async fn execute_inner(
                     if args.get("user_confirmed").and_then(Value::as_bool) != Some(true) {
                         return Ok(ntfs_confirmation_required(volume, "快速建立 MFT 空间估算索引"));
                     }
-                    Ok(serde_json::to_value(
-                        state
-                            .file_index
-                            .rebuild_ntfs_elevated(app, volume)
-                            .await?,
-                    )?)
+                    let app_w = app.clone();
+                    let vol_w = volume.to_string();
+                    let vol_n = volume.to_string();
+                    state
+                        .bg_jobs
+                        .run_or_background(
+                            app,
+                            session_id,
+                            format!("建立 {volume} MFT 索引"),
+                            Some(format!("ntfs_index:{}", volume.to_ascii_lowercase())),
+                            6,
+                            cancel,
+                            move |_job_cancel| async move {
+                                let res = app_w
+                                    .state::<crate::AppState>()
+                                    .file_index
+                                    .rebuild_ntfs_elevated(&app_w, &vol_w)
+                                    .await?;
+                                Ok(serde_json::to_value(res)?)
+                            },
+                            move |res| match res {
+                                Ok(v) => format!(
+                                    "后台 MFT 快速索引（{vol_n}）已建好：{}。现在可以继续用 search_files(action=summarize) 汇总空间占用。",
+                                    truncate_notice(&v.to_string(), 600)
+                                ),
+                                Err(e) => format!("后台 MFT 快速索引（{vol_n}）失败：{e}"),
+                            },
+                        )
+                        .await
                 }
                 "index" => {
                     let raw_roots = string_array(args, "roots");
@@ -924,10 +987,14 @@ async fn execute_inner(
                             }
                         })
                         .collect();
+                    let notify = (session_id > 0).then(|| (app.clone(), session_id));
+                    let status = state.file_index.start_with_notify(roots, notify)?;
+                    let _ = app.emit("bg-jobs-changed", ());
                     Ok(json!({
                         "ok": true,
-                        "message": "文件索引已在后台启动；请稍后用 action=status 查看进度，running=false 后即可搜索",
-                        "status": state.file_index.start(roots)?,
+                        "notify": session_id > 0,
+                        "message": "文件索引已在后台异步启动，不阻塞当前对话。建好后系统会自动发来【后台通知】唤醒你继续；现在简短告知用户并结束本次回复，不要反复轮询 status。",
+                        "status": status,
                     }))
                 }
                 "summarize" => {
@@ -941,13 +1008,18 @@ async fn execute_inner(
                         args.get("accuracy").and_then(Value::as_str),
                         Some("exact")
                     );
-                    let coverage = if require_exact {
-                        state.file_index.coverage(&[root.to_string()], true)?
-                    } else {
-                        state
-                            .file_index
-                            .coverage_for_estimated_sizes(&[root.to_string()])?
-                    };
+                    let app_c = app.clone();
+                    let root_c = root.to_string();
+                    let coverage = tokio::task::spawn_blocking(move || {
+                        let st = app_c.state::<crate::AppState>();
+                        if require_exact {
+                            st.file_index.coverage(&[root_c], true)
+                        } else {
+                            st.file_index.coverage_for_estimated_sizes(&[root_c])
+                        }
+                    })
+                    .await
+                    .map_err(|e| anyhow!("索引覆盖率检查线程异常: {e}"))??;
                     if !coverage.ready {
                         return Ok(if require_exact {
                             index_required_result(
@@ -960,10 +1032,37 @@ async fn execute_inner(
                         });
                     }
                     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-                    Ok(json!({
-                        "ok": true,
-                        "summary": state.file_index.summarize_usage(root, limit, require_exact)?,
-                    }))
+                    let app_w = app.clone();
+                    let root_w = root.to_string();
+                    let root_n = root.to_string();
+                    state
+                        .bg_jobs
+                        .run_or_background(
+                            app,
+                            session_id,
+                            format!("汇总 {root} 空间占用"),
+                            Some(format!("summarize:{}", root.to_ascii_lowercase())),
+                            6,
+                            cancel,
+                            move |job_cancel| async move {
+                                let summary = tokio::task::spawn_blocking(move || {
+                                    app_w
+                                        .state::<crate::AppState>()
+                                        .file_index
+                                        .summarize_usage_cancellable(
+                                            &root_w,
+                                            limit,
+                                            require_exact,
+                                            &job_cancel,
+                                        )
+                                })
+                                .await
+                                .map_err(|e| anyhow!("空间汇总线程异常: {e}"))??;
+                                Ok(json!({ "ok": true, "summary": summary }))
+                            },
+                            move |res| format_summarize_notice(&root_n, res),
+                        )
+                        .await
                 }
                 "search" => {
                     let roots = string_array(args, "roots");
@@ -975,9 +1074,16 @@ async fn execute_inner(
                             args.get("sort").and_then(Value::as_str),
                             Some("size_asc" | "size_desc" | "modified_asc" | "modified_desc")
                         );
-                    let coverage = state
-                        .file_index
-                        .coverage(&roots, require_full_metadata)?;
+                    let app_c = app.clone();
+                    let roots_c = roots.clone();
+                    let coverage = tokio::task::spawn_blocking(move || {
+                        app_c
+                            .state::<crate::AppState>()
+                            .file_index
+                            .coverage(&roots_c, require_full_metadata)
+                    })
+                    .await
+                    .map_err(|e| anyhow!("索引覆盖率检查线程异常: {e}"))??;
                     if !coverage.ready {
                         return Ok(index_required_result(
                             coverage,
@@ -996,6 +1102,11 @@ async fn execute_inner(
                         .and_then(|v| v.as_f64())
                         .filter(|v| *v >= 0.0)
                         .map(|v| (v * mb) as u64);
+                    let label_scope = if roots.is_empty() {
+                        "全索引".to_string()
+                    } else {
+                        roots.join(",")
+                    };
                     let query = crate::file_index::SearchQuery {
                         roots,
                         text: args
@@ -1020,7 +1131,32 @@ async fn execute_inner(
                             .to_string(),
                         limit: args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize,
                     };
-                    Ok(serde_json::to_value(state.file_index.search(query)?)?)
+                    let app_w = app.clone();
+                    let label = format!("搜索文件（{label_scope}）");
+                    let label_n = label.clone();
+                    state
+                        .bg_jobs
+                        .run_or_background(
+                            app,
+                            session_id,
+                            label,
+                            None,
+                            6,
+                            cancel,
+                            move |job_cancel| async move {
+                                let result = tokio::task::spawn_blocking(move || {
+                                    app_w
+                                        .state::<crate::AppState>()
+                                        .file_index
+                                        .search_cancellable(query, &job_cancel)
+                                })
+                                .await
+                                .map_err(|e| anyhow!("文件搜索线程异常: {e}"))??;
+                                Ok(serde_json::to_value(result)?)
+                            },
+                            move |res| format_search_notice(&label_n, res),
+                        )
+                        .await
                 }
                 other => bail!(
                     "未知 action: {}（可选 search/summarize/index/status/stop/ntfs_probe/ntfs_sync/ntfs_index）",
@@ -1157,9 +1293,13 @@ async fn execute_inner(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("缺少 path"))?;
             let path = crate::reader::resolve_path(app, raw)?;
-            let state = app.state::<crate::AppState>();
-            // ONNX 推理为同步阻塞；在异步工具路径里用 block_in_place 避免卡住整 runtime
-            let result = tokio::task::block_in_place(|| state.ocr.recognize(&path))?;
+            let app_ocr = app.clone();
+            // ONNX 推理为同步阻塞；放到独立阻塞线程池，保证用户点击停止时能立刻响应取消。
+            let result = tokio::task::spawn_blocking(move || {
+                app_ocr.state::<crate::AppState>().ocr.recognize(&path)
+            })
+            .await
+            .map_err(|e| anyhow!("OCR 线程异常: {e}"))??;
             Ok(serde_json::to_value(&result)?)
         }
         "find_browser_recipes" => {
@@ -1340,7 +1480,7 @@ async fn execute_inner(
             Ok(json!({ "ok": true, "deleted_id": id }))
         }
         "run_subagent" => crate::llm::subagent::execute_in_session(app, args, cancel, session_id).await,
-        "await_subagent" => crate::llm::subagent::await_job(app, args, cancel).await,
+        "await_subagent" => crate::llm::subagent::await_job_in_session(app, args, cancel, session_id).await,
         "reply_subagent" => crate::llm::subagent::reply_job(app, args).await,
         "web_search" | "web_fetch" => {
             let settings = crate::commands::load_settings(db);
@@ -2887,7 +3027,7 @@ async fn command_tool(
                 .get("json_pointer")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let info = tasks
+            let (info, wait) = tasks
                 .run_sync(
                     app,
                     crate::tasks::CommandSpec {
@@ -2904,8 +3044,14 @@ async fn command_tool(
                     },
                     timeout,
                     cancel,
+                    session_id,
                 )
                 .await?;
+            if matches!(wait, "backgrounded_user" | "backgrounded_detached" | "backgrounded_auto") {
+                let mut result = backgrounded_task_json(&info, wait);
+                attach_input_files(&mut result, &input_files, workdir.as_deref());
+                return Ok(result);
+            }
             Ok(command_result_with_json(
                 app,
                 tasks,
@@ -2933,7 +3079,15 @@ async fn command_tool(
             let success_exit_codes = integer_array(args, "success_exit_codes")?;
             let script_args = args.get("script_args").cloned().unwrap_or(Value::Null);
             let environment = string_map(args, "environment")?;
-            let notify = args.get("notify").and_then(|v| v.as_bool()).unwrap_or(false);
+            let wait_now = args.get("await").and_then(|v| v.as_bool()).unwrap_or(false);
+            // 默认后台异步运行并在结束后自动通知，不阻塞用户与 AI 的正常交互。
+            let notify = args.get("notify").and_then(|v| v.as_bool()).unwrap_or(!wait_now);
+            let async_notify = notify && !wait_now;
+            let notify_session = if async_notify && session_id > 0 {
+                Some(session_id)
+            } else {
+                None
+            };
             let info = tasks.start_command(
                 app,
                 crate::tasks::CommandSpec {
@@ -2948,22 +3102,26 @@ async fn command_tool(
                     script_args: &script_args,
                     environment: &environment,
                 },
-                // 结束后通知的任务不随聊天停止而结束，用户可在「任务」页或让 AI stop_task 停止。
-                if notify { None } else { Some(cancel) },
+                // 结束后通知的任务不随聊天停止而结束，用户可在聊天窗后台栏、「任务」页或让 AI stop_task 停止。
+                if async_notify { None } else { Some(cancel) },
+                notify_session,
             )?;
-            if notify {
-                tasks.set_notify(&info.id, Some(session_id))?;
+            if async_notify {
+                if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
+                    tasks.suppress_duplicate_label(session_id, lbl, &info.id);
+                }
                 let mut result = json!({
+                    "ok": true,
                     "task_id": info.id,
                     "pid": info.pid,
                     "status": info.status,
+                    "notify": true,
                     "execution_context": command_execution_context(&info),
-                    "message": "命令已在后台执行，结束后系统会自动发来【后台通知】并让你继续。现在告诉用户任务已在后台运行、完成后会通知，然后结束本次回复；不要 await_task 或 check_task 等它。",
+                    "message": "命令已在后台异步执行，不阻塞当前对话。结束后系统会自动发来【后台通知】并唤醒你继续处理。现在简短告诉用户任务已在后台运行、完成后会自动通知，然后结束本次回复；不要 await_task 或 check_task 挂起等待。",
                 });
                 attach_input_files(&mut result, &input_files, workdir.as_deref());
                 return Ok(result);
             }
-            let wait_now = args.get("await").and_then(|v| v.as_bool()).unwrap_or(false);
             if wait_now {
                 let timeout = args
                     .get("timeout_secs")
@@ -2981,6 +3139,7 @@ async fn command_tool(
                     &info.id,
                     timeout,
                     cancel,
+                    session_id,
                     tail_chars,
                     json_pointer,
                     input_files,
@@ -2989,11 +3148,12 @@ async fn command_tool(
                 .await;
             }
             let mut result = json!({
+                "ok": true,
                 "task_id": info.id,
                 "pid": info.pid,
                 "status": info.status,
                 "execution_context": command_execution_context(&info),
-                "message": "命令已在后台执行。长时间任务请立刻 await_task，或下次启动时设 await=true；不要用 check_task 轮询，那会耗尽工具轮次。",
+                "message": "命令已在后台执行。需要完成后自动通知请用 await_task（mode=notify），不要用 check_task 轮询。",
             });
             attach_input_files(&mut result, &input_files, workdir.as_deref());
             Ok(result)
@@ -3016,13 +3176,15 @@ async fn command_tool(
                 .unwrap_or("");
             let notify = args.get("mode").and_then(Value::as_str) == Some("notify");
             // notify：不挂起对话，任务结束后自动通知；已结束则直接返回结果。
-            // 普通等待：取消之前的通知，避免拿到结果后又收到重复通知。
-            let still_running = tasks.set_notify(id, notify.then_some(session_id))?;
+            // 普通等待：取消之前的通知，避免拿到结果后又收到重复通知（若等待中被打断会自动重开通知）。
+            let still_running = tasks.set_notify(id, notify.then_some(session_id).filter(|&s| s > 0))?;
             if notify && still_running {
                 return Ok(json!({
+                    "ok": true,
                     "task_id": id,
                     "status": "running",
-                    "message": "已改为结束后自动通知：任务继续在后台运行，用户停止回复也不会结束它。现在告诉用户完成后会通知，然后结束本次回复。",
+                    "notify": true,
+                    "message": "已改为后台异步运行并开启完成通知：任务继续在后台跑，用户停止回复也不会结束它。现在简短告诉用户完成后会自动通知，然后结束本次回复。",
                 }));
             }
             awaited_task_result(
@@ -3031,6 +3193,7 @@ async fn command_tool(
                 id,
                 timeout,
                 cancel,
+                session_id,
                 tail_chars,
                 json_pointer,
                 Vec::new(),
@@ -3066,7 +3229,7 @@ async fn command_tool(
                         obj.insert(
                             "hint".into(),
                             json!(if info.status == "running" {
-                                "任务仍在运行。不要反复 check_task；改用 await_task 挂起直到结束。"
+                                "任务仍在后台运行。不要反复 check_task 轮询；需要完成后自动通知请用 await_task（mode=notify），不要阻塞用户聊天。"
                             } else {
                                 "任务已结束。stdout 已按 JSON 解析；只要子集时带 json_pointer 再查，不必重跑命令。"
                             }),
@@ -3102,7 +3265,7 @@ async fn command_tool(
                 "guidance": command_guidance(&info.status, info.exit_code, &output, &info.shell),
                 "log_path": info.log_path,
                 "hint": if info.status == "running" {
-                    "任务仍在运行。不要反复 check_task；改用 await_task 挂起直到结束。"
+                    "任务仍在后台运行。不要反复 check_task 轮询；需要完成后自动通知请用 await_task（mode=notify），不要阻塞用户聊天。"
                 } else {
                     "任务已结束；如需更多输出，用不同 pattern 或更大 tail_chars 再查，完整内容在日志文件中。"
                 },
@@ -3255,18 +3418,124 @@ fn command_result_with_json(
     Ok(result)
 }
 
+fn truncate_notice(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        format!("{}…", trimmed.chars().take(max_chars).collect::<String>())
+    }
+}
+
+fn format_bytes_gb(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_summarize_notice(root: &str, res: &Result<Value>) -> String {
+    match res {
+        Err(e) => format!("后台空间汇总（{root}）失败：{e}"),
+        Ok(v) => {
+            let Some(s) = v.get("summary") else {
+                return format!("后台空间汇总（{root}）已完成：{}", truncate_notice(&v.to_string(), 1200));
+            };
+            let total = s.get("total_size_bytes").and_then(Value::as_u64).unwrap_or(0);
+            let files = s.get("file_count").and_then(Value::as_u64).unwrap_or(0);
+            let dirs = s.get("directory_count").and_then(Value::as_u64).unwrap_or(0);
+            let acc = s.get("accuracy").and_then(Value::as_str).unwrap_or("estimated");
+            let cov = s.get("size_coverage_percent").and_then(Value::as_f64).unwrap_or(100.0);
+            let mut lines = vec![format!(
+                "后台空间汇总「{root}」已完成（{}，估算覆盖率 {:.1}%，合计 {}，{} 个文件 / {} 个目录）：",
+                if acc == "exact" { "精确" } else { "MFT 估算" },
+                cov,
+                format_bytes_gb(total),
+                files,
+                dirs,
+            )];
+            if let Some(items) = s.get("items").and_then(Value::as_array) {
+                for item in items.iter().take(20) {
+                    let path = item.get("path").and_then(Value::as_str).unwrap_or("");
+                    let sz = item.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+                    let fc = item.get("file_count").and_then(Value::as_u64).unwrap_or(0);
+                    lines.push(format!("- `{path}`: {}（{fc} 文件）", format_bytes_gb(sz)));
+                }
+            }
+            lines.push("请基于以上汇总结果继续向用户汇报或深入分析。".into());
+            lines.join("\n")
+        }
+    }
+}
+
+fn format_search_notice(label: &str, res: &Result<Value>) -> String {
+    match res {
+        Err(e) => format!("后台{label}失败：{e}"),
+        Ok(v) => {
+            let returned = v.get("returned").and_then(Value::as_u64).unwrap_or(0);
+            let truncated = v.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+            let mut lines = vec![format!(
+                "后台{label}已完成：匹配 {returned} 项{}：",
+                if truncated { "（已截断）" } else { "" }
+            )];
+            if let Some(items) = v.get("items").and_then(Value::as_array) {
+                for item in items.iter().take(20) {
+                    let path = item.get("path").and_then(Value::as_str).unwrap_or("");
+                    let sz = item.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+                    lines.push(format!("- `{path}` ({})", format_bytes_gb(sz)));
+                }
+            }
+            lines.push("请基于以上搜索结果继续向用户汇报或下一步处理。".into());
+            lines.join("\n")
+        }
+    }
+}
+
+fn backgrounded_task_json(info: &crate::tasks::TaskInfo, wait: &str) -> Value {
+    let note = if wait == "backgrounded_detached" {
+        "用户已将该任务切到后台异步运行，结束后系统会自动发来【后台通知】并唤醒你。不要再调用 await_task；请简短告知用户任务已在后台继续、完成后会自动通知，然后结束本次回复。"
+    } else if wait == "backgrounded_auto" {
+        "该命令执行耗时较长，已自动转入后台异步运行（不阻塞当前对话），结束后系统会自动发来【后台通知】并附带输出唤醒你继续处理。不要再调用 await_task；现在简短告知用户命令已在后台运行、完成后会自动通知，然后结束本次回复。"
+    } else {
+        "用户发来了新消息，该任务已自动转入后台异步运行，结束后系统会自动发来【后台通知】并唤醒你。不要再调用 await_task；先回应用户的新消息即可。"
+    };
+    json!({
+        "ok": true,
+        "task_id": info.id,
+        "pid": info.pid,
+        "status": info.status,
+        "backgrounded": true,
+        "notify": true,
+        "wait": wait,
+        "execution_context": command_execution_context(info),
+        "log_path": info.log_path,
+        "note": note,
+    })
+}
+
 async fn awaited_task_result(
     app: &AppHandle,
     tasks: &crate::tasks::TaskManager,
     task_id: &str,
     timeout_secs: u64,
     cancel: &tokio_util::sync::CancellationToken,
+    session_id: i64,
     tail_chars: usize,
     json_pointer: &str,
     input_files: Vec<String>,
     workdir: Option<&str>,
 ) -> Result<Value> {
-    let (info, wait) = tasks.wait_for(app, task_id, timeout_secs, cancel).await?;
+    let (info, wait) = tasks.wait_for(app, task_id, timeout_secs, cancel, session_id).await?;
+    if matches!(wait, "backgrounded_user" | "backgrounded_detached") {
+        let mut result = backgrounded_task_json(&info, wait);
+        attach_input_files(&mut result, &input_files, workdir);
+        return Ok(result);
+    }
     let mut result = command_result_with_json(
         app,
         tasks,
@@ -3284,7 +3553,7 @@ async fn awaited_task_result(
                 obj.insert("wait_timed_out".into(), json!(true));
                 obj.insert(
                     "note".into(),
-                    json!("等待超时，任务仍在运行。不要 check_task 轮询；再次 await_task，或 stop_task 结束它。"),
+                    json!("等待超时，任务仍在运行。不要 check_task 轮询；改用 await_task（mode=notify）转为后台结束后自动通知，或 stop_task 结束它。"),
                 );
             }
             "cancelled" => {
@@ -3352,7 +3621,7 @@ fn command_guidance(
 ) -> Vec<String> {
     let mut hints = Vec::new();
     if status == "timeout" {
-        hints.push("命令已超时终止。确认它是否本应长时间运行；是则改用 run_command_background 并 await=true，否则缩小任务范围。".to_string());
+        hints.push("命令已超时终止。确认它是否本应长时间运行；是则改用 run_command_background（默认后台异步运行并在结束后自动通知，不阻塞对话），否则缩小任务范围。".to_string());
     } else if matches!(status, "failed" | "cancelled") {
         hints.push(format!(
             "命令未成功{}。先根据输出定位根因并修正，再决定是否重试；不要把本次执行当作成功。",

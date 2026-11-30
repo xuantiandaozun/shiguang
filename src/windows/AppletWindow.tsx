@@ -82,6 +82,7 @@ export default function AppletWindow() {
 
   const title = appletInfo?.title ?? mounted?.title ?? mounted?.label ?? mounted?.plugin.name ?? itemId;
   const isIframe = Boolean(mounted && !mounted.plugin.builtin && mounted.entry);
+  const isFullHeightWorkspace = pluginId === "servers";
   const mountSlot = slot === "window" || isIframe ? "window" : "tab";
 
   const handleNewInstance = async () => {
@@ -161,7 +162,11 @@ export default function AppletWindow() {
         </div>
       </header>
 
-      <main className={`flex-1 min-h-0 flex flex-col ${isIframe ? "p-3" : "overflow-y-auto scrollbar-thin p-5"}`}>
+      <main
+        className={`flex-1 min-h-0 flex flex-col ${
+          isIframe ? "p-3" : isFullHeightWorkspace ? "overflow-hidden p-3.5 bg-[#f5f6f8]" : "overflow-y-auto scrollbar-thin p-5"
+        }`}
+      >
         {list === null && !loadError && <div className="text-sm text-slate-500">加载中…</div>}
         {loadError && <div className="text-sm text-rose-400">加载插件清单失败：{loadError}</div>}
         {list !== null && !mounted && (

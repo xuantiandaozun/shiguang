@@ -81,12 +81,12 @@ async fn sftp_action(
                 &sftp_label,
                 tauri::WebviewUrl::App(format!("index.html#/sftp?server={id}").into()),
             )
-            .title(format!("{} — 文件管理 (SFTP)", server.name))
-            .inner_size(1280., 760.)
-            .min_inner_size(900., 560.)
+            .title(format!("{} ({}) — 文件管理 (SFTP)", server.name, server.host))
+            .inner_size(1360., 840.)
+            .min_inner_size(940., 580.)
             .resizable(true)
             .maximizable(true)
-            .center()
+            .maximized(true)
             .build()?;
             let _ = w.set_focus();
         }
@@ -377,6 +377,73 @@ async fn sftp_action(
                     .take(131073)
                     .read_to_end(&mut bytes)?;
                 terminal_preview_text(bytes)
+            })
+            .await?
+        }
+        "write_text" => {
+            let path = payload
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.starts_with('/') && *s != "/")
+                .ok_or_else(|| anyhow!("缺少有效的远程文件路径"))?
+                .to_string();
+            let content = payload
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("缺少文件内容"))?
+                .to_string();
+            if content.len() > 262_144 {
+                bail!("在线编辑仅支持 256 KB 以内的文本文件，大文件请下载后本地编辑再上传");
+            }
+            let server = hub.get(&id)?;
+            let handle = app.clone();
+            tokio::task::spawn_blocking(move || -> Result<Value> {
+                let state = handle.state::<crate::AppState>();
+                let session = connect(&state.servers, &server)?;
+                let sftp = session.sftp()?;
+                let p = Path::new(&path);
+                if let Ok(st) = sftp.lstat(p) {
+                    if !st.is_file() {
+                        bail!("目标不是普通文件，无法写入");
+                    }
+                }
+                let mut file = sftp.open_mode(
+                    p,
+                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+                    0o644,
+                    OpenType::File,
+                )?;
+                file.write_all(content.as_bytes())?;
+                file.flush()?;
+                Ok(json!({ "saved": true, "bytes": content.len() }))
+            })
+            .await?
+        }
+        "remote_chmod" => {
+            let path = payload
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.starts_with('/') && *s != "/")
+                .ok_or_else(|| anyhow!("缺少有效的远程路径"))?
+                .to_string();
+            let mode = payload
+                .get("mode")
+                .and_then(Value::as_u64)
+                .map(|m| (m & 0o7777) as u32)
+                .ok_or_else(|| anyhow!("缺少有效的权限值"))?;
+            let server = hub.get(&id)?;
+            let handle = app.clone();
+            tokio::task::spawn_blocking(move || -> Result<Value> {
+                let state = handle.state::<crate::AppState>();
+                let session = connect(&state.servers, &server)?;
+                let sftp = session.sftp()?;
+                let mut stat = sftp.lstat(Path::new(&path))?;
+                let file_type_bits = stat.perm.unwrap_or(0) & !0o7777;
+                stat.perm = Some(file_type_bits | mode);
+                sftp.setstat(Path::new(&path), stat)?;
+                Ok(json!({ "mode": mode }))
             })
             .await?
         }

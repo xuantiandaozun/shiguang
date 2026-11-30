@@ -811,9 +811,33 @@ fn notify_background(app: &AppHandle, id: &str) {
     }
     let who = label(&run.agent);
     let line = match run.status.as_str() {
-        "asking" => format!("外派任务「{}」（{who}）在等回答：{}。可以说「回复外派 {}」或直接在运行窗口回答。", run.title, run.data.pointer("/question/text").and_then(Value::as_str).unwrap_or(""), run.id),
-        "idle" => format!("外派任务「{}」（{who}）本轮结束：{}", run.title, clip(run.data.get("last_message").and_then(Value::as_str).unwrap_or(""), 300)),
-        "error" => format!("外派任务「{}」（{who}）出错：{}", run.title, clip(run.data.get("error").and_then(Value::as_str).unwrap_or(""), 300)),
+        "asking" => format!(
+            "外派任务「{}」（{who}，run_id={}）在等回答：{}。用 agent_reply 回复，或涉及高风险决定时先 ask_user。",
+            run.title,
+            run.id,
+            run.data.pointer("/question/text").and_then(Value::as_str).unwrap_or(""),
+        ),
+        "idle" => {
+            let changed = match run.data.pointer("/result/changed_total").and_then(Value::as_u64) {
+                Some(0) => "无文件改动".to_string(),
+                Some(n) => format!("{n} 个文件有改动"),
+                None => String::new(),
+            };
+            let suffix = if changed.is_empty() { String::new() } else { format!("（{changed}）") };
+            format!(
+                "外派任务「{}」（{who}，run_id={}）本轮结束{suffix}：{}。需要完整改动详情与验证命令可用 await_agent(run_id={}) 立即读取。",
+                run.title,
+                run.id,
+                clip(run.data.get("last_message").and_then(Value::as_str).unwrap_or(""), 300),
+                run.id,
+            )
+        }
+        "error" => format!(
+            "外派任务「{}」（{who}，run_id={}）出错：{}",
+            run.title,
+            run.id,
+            clip(run.data.get("error").and_then(Value::as_str).unwrap_or(""), 300),
+        ),
         _ => return,
     };
     // AI 正忙则带进当前回复，空闲则自动开一轮处理。
@@ -974,7 +998,8 @@ impl Drop for AwaitGuard {
     }
 }
 
-pub async fn await_run(app: &AppHandle, id: &str, timeout_secs: u64, cancel: &CancellationToken) -> Result<Value> {
+pub async fn await_run(app: &AppHandle, id: &str, timeout_secs: u64, cancel: &CancellationToken, session_id: i64) -> Result<Value> {
+    let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq();
     let h = handle(app, id);
     h.inner.lock().unwrap().awaiting += 1;
     let _guard = AwaitGuard(h.clone());
@@ -985,10 +1010,26 @@ pub async fn await_run(app: &AppHandle, id: &str, timeout_secs: u64, cancel: &Ca
         if run.status != "running" {
             return Ok(view_for_main(&run));
         }
+        let state = app.state::<crate::AppState>();
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
                 let _ = stop(app, id);
                 bail!("已中断（外派任务一并停止）");
+            }
+            reason = state.chat_queue.wait_interrupted(session_id, detach_base) => {
+                let note = match reason {
+                    crate::chat_queue::WaitInterrupt::Detached => "用户已将该外派任务切到后台异步运行，有提问或结束时系统会自动发【后台通知】唤醒你。不要再 await_agent；简短告知用户任务已在后台继续、有进展会自动通知，然后结束本次回复。",
+                    crate::chat_queue::WaitInterrupt::UserMessage => "用户发来了新消息，该外派任务已自动转入后台异步运行，有提问或结束时系统会自动发【后台通知】唤醒你。不要再 await_agent；先回应用户的新消息即可。",
+                };
+                return Ok(json!({
+                    "ok": true,
+                    "run_id": id,
+                    "status": "running",
+                    "backgrounded": true,
+                    "notify": true,
+                    "note": note,
+                }));
             }
             _ = tokio::time::sleep_until(deadline) => return Ok(view_for_main(&load(app, id)?)),
             changed = rx.changed() => { if changed.is_err() { tokio::time::sleep(std::time::Duration::from_millis(500)).await; } }
@@ -1147,21 +1188,45 @@ pub async fn execute(app: &AppHandle, name: &str, args: &Value, cancel: &Cancell
         "delegate_to_agent" => {
             let started = start(app, args, session_id).await?;
             let Some(id) = started.get("run_id").and_then(Value::as_str).map(str::to_string) else { return Ok(started) };
-            if args.get("await").and_then(Value::as_bool) == Some(false) {
+            // 默认后台异步运行并在提问/结束时自动通知，不阻塞用户与 AI 的正常交互。
+            let wait_now = args.get("await").and_then(Value::as_bool).unwrap_or(false);
+            if !wait_now {
                 let mut v = started;
-                v["note"] = json!("已在后台运行。需要结果时 await_agent；它提问或结束时会在会话里提醒。");
+                v["ok"] = json!(true);
+                v["notify"] = json!(true);
+                v["note"] = json!("外派智能体已在后台异步运行，不阻塞当前对话。它提问、到达关键节点或本轮结束时，系统会自动发来【后台通知】唤醒你继续处理。现在简短告诉用户已外派并在后台运行、有进展会自动通知，然后结束本次回复；不要调用 await_agent 挂起等待。");
                 return Ok(v);
             }
-            await_run(app, &id, timeout_arg(args), cancel).await
+            await_run(app, &id, timeout_arg(args), cancel, session_id).await
         }
-        "await_agent" => await_run(app, run_id()?, timeout_arg(args), cancel).await,
+        "await_agent" => {
+            let id = run_id()?;
+            if args.get("mode").and_then(Value::as_str) == Some("notify") {
+                let run = load(app, id)?;
+                if run.status != "running" {
+                    return Ok(view_for_main(&run));
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "run_id": id,
+                    "status": "running",
+                    "notify": true,
+                    "note": "外派任务已在后台异步运行，有提问或本轮结束时系统会自动发【后台通知】唤醒你。现在简短告知用户并结束本次回复。",
+                }));
+            }
+            await_run(app, id, timeout_arg(args), cancel, session_id).await
+        }
         "agent_reply" => {
             let id = run_id()?;
-            let sent = reply(app, id, args.get("content").and_then(Value::as_str).unwrap_or(""), "main").await?;
-            if args.get("await").and_then(Value::as_bool) == Some(false) {
+            let mut sent = reply(app, id, args.get("content").and_then(Value::as_str).unwrap_or(""), "main").await?;
+            let wait_now = args.get("await").and_then(Value::as_bool).unwrap_or(false);
+            if !wait_now {
+                sent["ok"] = json!(true);
+                sent["notify"] = json!(true);
+                sent["note"] = json!("已回复，外派智能体继续在后台异步运行，不阻塞当前对话。它再次提问或本轮结束时系统会自动发【后台通知】唤醒你。现在简短告知用户并结束本次回复，不要 await_agent 挂起等待。");
                 return Ok(sent);
             }
-            await_run(app, id, timeout_arg(args), cancel).await
+            await_run(app, id, timeout_arg(args), cancel, session_id).await
         }
         "stop_agent" => stop(app, run_id()?),
         "list_agents" => {

@@ -4,6 +4,7 @@
 pub mod agents;
 pub mod applets;
 pub mod ask_user;
+pub mod bg_jobs;
 pub mod browser;
 pub mod builtin_skills;
 pub mod chat_queue;
@@ -64,6 +65,8 @@ pub struct AppState {
     pub ocr: ocr::OcrEngine,
     /// 后台命令任务管理器（输出落日志文件，不占对话上下文）
     pub tasks: tasks::TaskManager,
+    /// 通用后台异步工具任务管理器（如全盘空间汇总、索引查询等耗时工具）
+    pub bg_jobs: bg_jobs::BgJobHub,
     /// 持久化文件元数据索引（简化版 Everything）
     pub file_index: file_index::FileIndex,
     /// Agent Skills（app_data/skills/）
@@ -123,8 +126,14 @@ pub fn run() {
                     tauri_plugin_window_state::StateFlags::all()
                         ^ tauri_plugin_window_state::StateFlags::VISIBLE,
                 )
-                // 截图选区窗口每次按屏幕大小新建，不记位置
+                // 截图选区窗口、服务器管理/SSH终端/SFTP窗口每次按自身策略打开（默认最大化），不被旧窗口尺寸覆盖
                 .with_denylist(&["capture-overlay"])
+                .with_filter(|label| {
+                    label != "applet-servers-servers"
+                        && !label.starts_with("applet-servers-servers-")
+                        && !label.starts_with("terminal-")
+                        && !label.starts_with("sftp-")
+                })
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
@@ -174,6 +183,7 @@ pub fn run() {
                 browser: browser::Hub::spawn(&app_dir),
                 ocr: ocr::OcrEngine::new(&app_dir),
                 tasks: tasks::TaskManager::new(&app_dir),
+                bg_jobs: bg_jobs::BgJobHub::new(),
                 file_index: file_index::FileIndex::new(&app_dir)?,
                 skills: skills::SkillStore::new(&app_dir),
                 lookup_cache: lookup_cache::LookupCache::new(&app_dir),
@@ -285,6 +295,9 @@ pub fn run() {
             commands::import_clipboard_attachments,
             commands::save_pasted_file,
             commands::stop_chat_message,
+            commands::detach_chat_wait,
+            commands::list_active_background_tasks,
+            commands::stop_active_background_task,
             reveal::reveal_in_folder,
             commands::save_reply_markdown,
             commands::get_current_session,

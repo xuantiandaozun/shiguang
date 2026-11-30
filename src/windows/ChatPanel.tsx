@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ipc, onEvent } from "../lib/ipc";
 import type {
+  ActiveBgTask,
   Plan,
   ExecResult,
   ChatMsg,
@@ -64,6 +65,41 @@ function visibleAssistantContent(content: string): string {
 /** 后台任务/子代理结束时系统自动发给 AI 的消息前缀（与 chat_queue.rs 一致），界面按通知显示 */
 const EVENT_PREFIX = "【后台通知】";
 const eventNotice = (content: string) => `🔔 ${content.slice(EVENT_PREFIX.length).split("\n")[0]}`;
+
+const DETACHABLE_TOOLS = new Set([
+  "run_command",
+  "run_command_background",
+  "run_skill_program",
+  "await_task",
+  "search_files",
+  "delegate_to_agent",
+  "agent_reply",
+  "await_agent",
+  "run_subagent",
+  "await_subagent",
+  "wait_remote_task",
+]);
+
+function bgKindLabel(kind: string): string {
+  switch (kind) {
+    case "command":
+      return "命令";
+    case "agent":
+      return "外派";
+    case "subagent":
+      return "子代理";
+    case "browser_subagent":
+      return "浏览器";
+    case "remote":
+      return "远程";
+    case "job":
+      return "分析";
+    case "file_index":
+      return "索引";
+    default:
+      return "后台";
+  }
+}
 
 const mapRow = (r: ChatMsg): UiMessage | null => {
   if (r.role === "user" && r.content.startsWith(EVENT_PREFIX)) {
@@ -188,6 +224,8 @@ export default function ChatPanel() {
   const [attachments, setAttachments] = useState<string[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [detaching, setDetaching] = useState(false);
+  const [activeBgTasks, setActiveBgTasks] = useState<ActiveBgTask[]>([]);
   const [chatSettings, setChatSettings] = useState<Settings | null>(null);
     const [recordingSec, setRecordingSec] = useState<number | null>(null);
   const [transcribing, setTranscribing] = useState(false);
@@ -344,6 +382,10 @@ export default function ChatPanel() {
     ipc.listSessions().then(setSessions).catch(() => {});
   }, []);
 
+  const refreshActiveBgTasks = useCallback(() => {
+    ipc.listActiveBgTasks().then(setActiveBgTasks).catch(() => {});
+  }, []);
+
   useEffect(() => {
     let disposed = false;
     const cleanups: Array<() => void> = [];
@@ -454,6 +496,13 @@ export default function ChatPanel() {
       addMessage({ role: "system", content: "已取消该整理方案。" });
     });
     add("sessions-changed", refreshSessions);
+    add("task-changed", refreshActiveBgTasks);
+    add("agent-run-changed", refreshActiveBgTasks);
+    add("subagent-started", refreshActiveBgTasks);
+    add("subagent-finished", refreshActiveBgTasks);
+    add("delegation-changed", refreshActiveBgTasks);
+    add("remote-tasks-changed", refreshActiveBgTasks);
+    add("bg-jobs-changed", refreshActiveBgTasks);
     // 别的窗口（如录屏编辑）把要求填进输入框，由用户确认后发送
     add<{ text: string }>("chat-prefill", (p) => {
       setInput(p.text);
@@ -479,6 +528,7 @@ export default function ChatPanel() {
     };
     hydrate();
     refreshSessions();
+    refreshActiveBgTasks();
     ipc.getSettings().then(setChatSettings).catch(() => {});
 
     return () => {
@@ -493,9 +543,12 @@ export default function ChatPanel() {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
   }, [messages, showSessions]);
 
-  // 回复结束（完成/出错/已中断）后复位中断按钮状态
+  // 回复结束（完成/出错/已中断）后复位中断与转后台按钮状态
   useEffect(() => {
-    if (!streaming) setCancelling(false);
+    if (!streaming) {
+      setCancelling(false);
+      setDetaching(false);
+    }
   }, [streaming]);
 
   const runWorkflowFromChat = async (name: string, workflowId: number) => {
@@ -601,10 +654,45 @@ export default function ChatPanel() {
 
   const stop = async () => {
     setCancelling(true);
+    settleAsk();
+    if (queuedRef.current.length > 0) {
+      queuedRef.current = [];
+      setQueued([]);
+    }
     try {
       await ipc.stopChat();
     } catch {
+      // 后端已无进行中回复（例如恰好刚结束或已中断）：复位本地流式状态，避免按钮卡死。
+      finishStreaming();
       setCancelling(false);
+    }
+  };
+
+  const detachWait = async () => {
+    setDetaching(true);
+    try {
+      await ipc.detachChatWait();
+    } catch {
+      setDetaching(false);
+    }
+  };
+
+  const openBgTask = (task: ActiveBgTask) => {
+    if (task.kind === "agent") {
+      ipc.showAgentRunWindow(task.id).catch(() => {});
+    } else if (task.kind === "browser_subagent") {
+      ipc.showDelegationWindow(task.id).catch(() => {});
+    } else {
+      ipc.openMain().catch(() => {});
+    }
+  };
+
+  const stopBgTaskItem = async (task: ActiveBgTask) => {
+    try {
+      await ipc.stopActiveBgTask(task.kind, task.id);
+      refreshActiveBgTasks();
+    } catch (e) {
+      addMessage({ role: "system", content: `停止后台任务失败：${String(e)}` });
     }
   };
 
@@ -777,6 +865,11 @@ export default function ChatPanel() {
     .reverse()
     .find((x) => x.role === "tool" && x.streaming)?.toolName;
   const runningToolLabel = runningToolName ? (toolLabels[runningToolName] ?? runningToolName) : undefined;
+  const canDetachWait = Boolean(streaming && runningToolName && DETACHABLE_TOOLS.has(runningToolName));
+
+  useEffect(() => {
+    if (!canDetachWait) setDetaching(false);
+  }, [canDetachWait]);
 
   return (
     <div className="relative h-full flex flex-col rounded-2xl overflow-hidden bg-slate-900/95 backdrop-blur border border-slate-700/60 shadow-2xl">
@@ -886,16 +979,29 @@ export default function ChatPanel() {
             </span>
           </div>
           {streaming && (
-            <button
-              type="button"
-              onClick={stop}
-              disabled={cancelling}
-              className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 hover:border-rose-300 text-xs font-medium disabled:opacity-50 transition"
-              title="停止当前生成与任务"
-            >
-              <span className="inline-block w-2 h-2 rounded-[2px] bg-rose-500" />
-              {cancelling ? "中断中" : "停止"}
-            </button>
+            <div className="shrink-0 flex items-center gap-1.5">
+              {canDetachWait && (
+                <button
+                  type="button"
+                  onClick={detachWait}
+                  disabled={cancelling || detaching}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#e8a23a]/70 bg-white text-[#875318] hover:bg-[#fff4e2] text-xs font-medium disabled:opacity-50 transition"
+                  title="切到后台异步运行，完成后自动通知，不中断任务也不阻塞聊天"
+                >
+                  {detaching ? "切换中" : "转后台"}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={stop}
+                disabled={cancelling}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 hover:border-rose-300 text-xs font-medium disabled:opacity-50 transition"
+                title="停止当前生成与任务"
+              >
+                <span className="inline-block w-2 h-2 rounded-[2px] bg-rose-500" />
+                {cancelling ? "中断中" : "停止"}
+              </button>
+            </div>
           )}
         </div>
       )}
@@ -913,6 +1019,44 @@ export default function ChatPanel() {
         {dragOver && (
           <div className="absolute inset-0 z-10 flex items-center justify-center rounded-b-2xl bg-[#fff4e2]/90 border-2 border-dashed border-[#e8a23a] pointer-events-none">
             <span className="text-sm text-[#875318] font-medium">松开以添加文件</span>
+          </div>
+        )}
+        {activeBgTasks.length > 0 && (
+          <div className="mb-2 rounded-xl border border-sky-200/80 bg-sky-50/70 px-2.5 py-1.5">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-sky-800 mb-1">
+              <span className="inline-flex items-center gap-1.5 font-medium truncate">
+                <span className="inline-block w-2 h-2 rounded-full bg-sky-500 animate-pulse shrink-0" />
+                后台异步运行中（{activeBgTasks.length}）· 完成后自动通知，可自由聊天
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {activeBgTasks.map((t) => (
+                <span
+                  key={`${t.kind}-${t.id}`}
+                  className="inline-flex items-center gap-1.5 max-w-full px-2 py-0.5 rounded-md bg-white border border-sky-200 text-[11px] text-[#1f2329]"
+                  title={`${bgKindLabel(t.kind)} · ${t.label}`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => openBgTask(t)}
+                    className="inline-flex items-center gap-1 min-w-0 hover:text-sky-700 transition"
+                  >
+                    <span className="shrink-0 text-[10px] px-1 rounded bg-sky-100 text-sky-700">
+                      {bgKindLabel(t.kind)}
+                    </span>
+                    <span className="truncate max-w-[160px]">{t.label}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void stopBgTaskItem(t)}
+                    className="shrink-0 text-[#8c939d] hover:text-rose-600 leading-none"
+                    title="停止该后台任务"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
           </div>
         )}
         {queued.length > 0 && (

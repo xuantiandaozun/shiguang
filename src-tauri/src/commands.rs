@@ -622,7 +622,12 @@ pub async fn send_chat_message(
     let composed =
         compose_user_message(&text, attachments.as_deref().unwrap_or(&[]), native_vision)?;
     let session_id = state.db.current_session_id().map_err(|e| e.to_string())?;
-    let item = crate::chat_queue::Pending { session_id, content: composed.clone(), event: false };
+    let item = crate::chat_queue::Pending {
+        session_id,
+        content: composed.clone(),
+        event: false,
+        origin_turn_seq: 0,
+    };
     // AI 正在回复：消息排队，由主循环在下一步带进对话（追问），返回 0 表示尚未入库。
     if let crate::chat_queue::Submit::Queued = state.chat_queue.submit(&app, item) {
         return Ok(0);
@@ -663,27 +668,181 @@ pub async fn save_reply_markdown(window: tauri::WebviewWindow, path: String, con
     }).await.map_err(|e| e.to_string())?
 }
 
-/// 中断当前回复：模型连接/流式输出、正在执行的工具、子代理以及本轮启动的
-/// 后台命令都会收到取消信号；命令会强制结束整棵进程树。设了「结束后通知」的命令不受影响。
+/// 中断当前回复：模型连接/流式输出、正在执行的工具、前台子代理以及本轮启动的
+/// 同步命令都会立刻收到取消信号；设了后台异步自动通知的任务不受影响。
 #[tauri::command]
 pub fn stop_chat_message(app: AppHandle, state: State<AppState>) -> Result<(), String> {
-    let token = state.chat_cancel.lock().map_err(|e| e.to_string())?.take();
-    // 先广播取消，避免确认框或子代理的锁延迟主请求和命令进程的中断。
+    let token = state
+        .chat_cancel
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone();
+    // 先广播取消，避免确认框、SQLite 查询或子代理的锁延迟主请求和命令进程的中断。
     if let Some(t) = &token {
         t.cancel();
     }
     state.ask_user.dismiss();
-    state.subagents.cancel_all();
+    let _ = app.emit(
+        "ask-user-settled",
+        serde_json::json!({ "status": "dismissed" }),
+    );
+    state.subagents.cancel_attached();
+    state.bg_jobs.cancel_attached();
     // 还没被处理的追问照常入库，下一轮对话能看到；只是不再自动接着回复。
     for item in state.chat_queue.drain_all() {
         if let Err(e) = crate::chat_queue::persist(&app, &item, false) {
             log::warn!("排队消息入库失败: {e}");
         }
     }
-    match token {
-        Some(_) => Ok(()),
-        None => Err("当前没有进行中的回复".to_string()),
+    let busy = state.chat_busy.load(Ordering::SeqCst);
+    if token.is_some() || busy {
+        Ok(())
+    } else {
+        Err("当前没有进行中的回复".to_string())
     }
+}
+
+/// 将当前正在等待的长任务切到后台异步运行（不终止任务本身，结束后自动发【后台通知】）。
+#[tauri::command]
+pub fn detach_chat_wait(state: State<AppState>) {
+    state.chat_queue.request_detach();
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveBgTask {
+    /// command / agent / subagent / browser_subagent / remote
+    pub kind: String,
+    pub id: String,
+    pub label: String,
+    pub status: String,
+    pub started_at: String,
+}
+
+#[tauri::command]
+pub fn list_active_background_tasks(state: State<AppState>) -> Vec<ActiveBgTask> {
+    let mut out = Vec::new();
+    for t in state.tasks.list_running() {
+        out.push(ActiveBgTask {
+            kind: "command".into(),
+            id: t.id,
+            label: t.label,
+            status: t.status,
+            started_at: t.started_at,
+        });
+    }
+    if let Ok(runs) = state.db.agent_run_list(30) {
+        for r in runs {
+            if matches!(r.status.as_str(), "running" | "asking") {
+                out.push(ActiveBgTask {
+                    kind: "agent".into(),
+                    id: r.id,
+                    label: format!("{} · {}", crate::agents::label(&r.agent), r.title),
+                    status: r.status,
+                    started_at: r.created_at,
+                });
+            }
+        }
+    }
+    for job in state.subagents.list_running() {
+        let label: String = job.task.lines().next().unwrap_or(&job.task).chars().take(40).collect();
+        out.push(ActiveBgTask {
+            kind: "subagent".into(),
+            id: job.id,
+            label,
+            status: job.status,
+            started_at: job.started_at,
+        });
+    }
+    if let Ok(delegations) = state.db.list_delegations() {
+        for d in delegations {
+            if matches!(d.status.as_str(), "running" | "waiting_peer" | "waiting_user")
+                && state.db.delegation_agent(&d.id).ok().flatten().is_some()
+            {
+                out.push(ActiveBgTask {
+                    kind: "browser_subagent".into(),
+                    id: d.id,
+                    label: d.title,
+                    status: d.status,
+                    started_at: d.created_at,
+                });
+            }
+        }
+    }
+    for job in state.bg_jobs.list_running() {
+        out.push(ActiveBgTask {
+            kind: "job".into(),
+            id: job.id,
+            label: job.label,
+            status: job.status,
+            started_at: job.started_at,
+        });
+    }
+    let idx = state.file_index.status();
+    if idx.running {
+        let scope = if idx.roots.is_empty() {
+            "文件索引".to_string()
+        } else {
+            format!("文件索引 · {}", idx.roots.join("、"))
+        };
+        out.push(ActiveBgTask {
+            kind: "file_index".into(),
+            id: "file_index".into(),
+            label: scope,
+            status: "running".into(),
+            started_at: idx.started_at,
+        });
+    }
+    for rt in state.servers.list_running_tasks() {
+        let kind_cn = match rt.kind.as_str() {
+            "ssh_exec" => "远程命令",
+            "sftp_upload" => "远程上传",
+            "sftp_download" => "远程下载",
+            other => other,
+        };
+        out.push(ActiveBgTask {
+            kind: "remote".into(),
+            id: rt.id,
+            label: format!("{} · {}", rt.server_name, kind_cn),
+            status: rt.status,
+            started_at: rt.started_at,
+        });
+    }
+    out
+}
+
+#[tauri::command]
+pub async fn stop_active_background_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+    id: String,
+) -> Result<(), String> {
+    match kind.as_str() {
+        "command" => {
+            state.tasks.stop(&app, &id).map_err(|e| e.to_string())?;
+        }
+        "agent" => {
+            crate::agents::stop(&app, &id).map_err(|e| e.to_string())?;
+        }
+        "subagent" => {
+            state.subagents.stop(&id).map_err(|e| e.to_string())?;
+        }
+        "browser_subagent" => {
+            crate::delegation::cancel(&app, &id).await.map_err(|e| e.to_string())?;
+        }
+        "remote" => {
+            state.servers.cancel_task(&app, &id).map_err(|e| e.to_string())?;
+        }
+        "job" => {
+            state.bg_jobs.stop(&app, &id).map_err(|e| e.to_string())?;
+        }
+        "file_index" => {
+            state.file_index.stop();
+            let _ = app.emit("bg-jobs-changed", ());
+        }
+        other => return Err(format!("未知后台任务类型: {other}")),
+    }
+    Ok(())
 }
 
 fn messages_for_ui(messages: Vec<ChatMsg>) -> Vec<ChatMsg> {

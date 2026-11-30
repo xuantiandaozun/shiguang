@@ -69,6 +69,8 @@ struct TaskEntry {
     success_exit_codes: Vec<i32>,
     /// 结束后要通知的聊天会话。设置后用户停止聊天也不会结束该任务。
     notify_session: Option<i64>,
+    /// 发起该任务时的用户消息轮次（用于同批合并回调、识别过期回调）。
+    origin_turn_seq: u64,
 }
 
 type TaskMap = Arc<Mutex<HashMap<String, TaskEntry>>>;
@@ -94,11 +96,13 @@ impl TaskManager {
     /// 启动后台命令，输出实时写入日志文件后立即返回。
     /// 外部程序优先 argv 直启（CreateProcess，不经 shell）；
     /// cmd 命令经 cmd /c；PowerShell 脚本经 UTF-16LE Base64 EncodedCommand。
+    /// `notify_session` 在插入任务表时原子写入，避免极快结束的命令错过完成通知。
     pub fn start_command(
         &self,
         app: &AppHandle,
         spec: CommandSpec<'_>,
         cancel: Option<&CancellationToken>,
+        notify_session: Option<i64>,
     ) -> Result<TaskInfo> {
         let command = spec.command.trim();
         let argv_mode = !spec.argv.is_empty();
@@ -226,6 +230,9 @@ impl TaskManager {
             finished_at: None,
             log_path: log_path.to_string_lossy().replace('\\', "/"),
         };
+        let origin_turn_seq = notify_session
+            .map(|sid| app.state::<crate::AppState>().chat_queue.user_turn_seq(sid))
+            .unwrap_or(0);
         self.tasks
             .lock()
             .map_err(|e| anyhow!(e.to_string()))?
@@ -234,7 +241,8 @@ impl TaskManager {
                 TaskEntry {
                     info: info.clone(),
                     success_exit_codes: accepted_exit_codes,
-                    notify_session: None,
+                    notify_session,
+                    origin_turn_seq,
                 },
             );
         emit_changed(app, &info);
@@ -322,7 +330,7 @@ impl TaskManager {
                 let _ = std::fs::remove_file(path);
             }
             let finished = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-            let (snapshot, notify) = {
+            let (snapshot, notify, origin_turn_seq) = {
                 let Ok(mut guard) = tasks2.lock() else { return };
                 let Some(entry) = guard.get_mut(&id2) else {
                     return;
@@ -333,12 +341,35 @@ impl TaskManager {
                 }
                 entry.info.exit_code = code;
                 entry.info.finished_at = Some(finished);
-                (entry.info.clone(), entry.notify_session.take())
+                (
+                    entry.info.clone(),
+                    entry.notify_session.take(),
+                    entry.origin_turn_seq,
+                )
             };
             emit_changed(&app2, &snapshot);
-            if let Some(session_id) = notify {
-                let tail = app2.state::<crate::AppState>().tasks.tail(&id2, 1500).unwrap_or_default();
-                crate::chat_queue::post_event(&app2, session_id, &finish_notice(&snapshot, &tail));
+            // 用户主动停止或被新任务取代的任务（cancelled）绝不触发回调唤醒 AI。
+            if snapshot.status != "cancelled" {
+                if let Some(session_id) = notify {
+                    let tail = app2.state::<crate::AppState>().tasks.tail(&id2, 1500).unwrap_or_default();
+                    let siblings_running = crate::chat_queue::count_running_siblings(
+                        &app2,
+                        session_id,
+                        origin_turn_seq,
+                        &id2,
+                    );
+                    let urgent = snapshot.status != "done";
+                    crate::chat_queue::post_event_with_meta(
+                        &app2,
+                        crate::chat_queue::BgEvent {
+                            session_id,
+                            origin_turn_seq,
+                            urgent,
+                            siblings_running,
+                            text: finish_notice(&snapshot, &tail),
+                        },
+                    );
+                }
             }
         });
         Ok(info)
@@ -354,6 +385,54 @@ impl TaskManager {
         }
         entry.notify_session = session_id;
         Ok(true)
+    }
+
+    pub fn set_notify_with_turn(&self, id: &str, session_id: Option<i64>, turn_seq: u64) -> Result<bool> {
+        let mut guard = self.tasks.lock().map_err(|e| anyhow!(e.to_string()))?;
+        let entry = guard.get_mut(id).ok_or_else(|| anyhow!("任务不存在: {}", id))?;
+        if entry.info.status != "running" {
+            entry.notify_session = None;
+            return Ok(false);
+        }
+        entry.notify_session = session_id;
+        if turn_seq > 0 {
+            entry.origin_turn_seq = turn_seq;
+        }
+        Ok(true)
+    }
+
+    /// 若同会话里新建了同名后台命令（重试/替换），静默关闭旧任务的完成通知，防止旧任务晚到后再次触发重复分析。
+    pub fn suppress_duplicate_label(&self, session_id: i64, label: &str, keep_id: &str) {
+        let label = label.trim();
+        if session_id <= 0 || label.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.tasks.lock() {
+            for (id, entry) in guard.iter_mut() {
+                if id != keep_id
+                    && entry.info.status == "running"
+                    && entry.notify_session == Some(session_id)
+                    && entry.info.label == label
+                {
+                    entry.notify_session = None;
+                }
+            }
+        }
+    }
+
+    pub fn count_running_in_turn(&self, session_id: i64, turn_seq: u64, exclude_id: &str) -> usize {
+        let Ok(guard) = self.tasks.lock() else {
+            return 0;
+        };
+        guard
+            .iter()
+            .filter(|(id, e)| {
+                id.as_str() != exclude_id
+                    && e.info.status == "running"
+                    && e.notify_session == Some(session_id)
+                    && e.origin_turn_seq == turn_seq
+            })
+            .count()
     }
 
     pub fn get(&self, id: &str) -> Option<TaskInfo> {
@@ -373,6 +452,21 @@ impl TaskManager {
         v
     }
 
+    pub fn list_running(&self) -> Vec<TaskInfo> {
+        let Ok(guard) = self.tasks.lock() else {
+            return Vec::new();
+        };
+        let mut v: Vec<TaskInfo> = guard
+            .values()
+            .filter(|e| e.info.status == "running")
+            .map(|e| e.info.clone())
+            .collect();
+        v.sort_by_key(|t| {
+            std::cmp::Reverse(t.id.trim_start_matches('t').parse::<u64>().unwrap_or(0))
+        });
+        v
+    }
+
     /// 停止运行中的任务：taskkill /T 杀整棵进程树（cmd 拉起的子进程一并结束）
     pub fn stop(&self, app: &AppHandle, id: &str) -> Result<TaskInfo> {
         let (pid, already_finished) = {
@@ -381,18 +475,24 @@ impl TaskManager {
                 .get_mut(id)
                 .ok_or_else(|| anyhow!("任务不存在: {}", id))?;
             if entry.info.status != "running" {
+                entry.notify_session = None;
                 (entry.info.pid, true)
             } else {
                 entry.info.status = "cancelled".to_string();
+                // 主动停止的任务不再触发后台完成通知。
+                entry.notify_session = None;
                 (entry.info.pid, false)
             }
         };
         if !already_finished {
-            use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+            // 异步杀整棵进程树，避免阻塞 Tokio 工作线程或停止按钮所在的 IPC 线程。
+            tauri::async_runtime::spawn(async move {
+                let _ = tokio::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .await;
+            });
         }
         let info = self.get(id).ok_or_else(|| anyhow!("任务不存在: {}", id))?;
         emit_changed(app, &info);
@@ -470,21 +570,34 @@ impl TaskManager {
         Ok(hits)
     }
 
-    /// 同步执行命令并等待结束（带超时，超时自动杀进程树），供 run_command 工具使用
+    /// 同步执行命令并等待结束（带超时，超时自动杀进程树），供 run_command / run_skill_program 工具使用。
+    /// 在聊天会话中（session_id > 0）：
+    /// - 若 8 秒内完成则直接同步返回；
+    /// - 若超过 8 秒仍未结束、或期间用户发来新消息/点击「转后台」，命令不终止，
+    ///   自动转为后台异步执行并开启完成通知，避免阻塞用户与 AI 的正常交互。
     pub async fn run_sync(
         &self,
         app: &AppHandle,
         spec: CommandSpec<'_>,
         timeout_secs: u64,
         cancel: &CancellationToken,
-    ) -> Result<TaskInfo> {
-        let info = self.start_command(app, spec, Some(cancel))?;
+        session_id: i64,
+    ) -> Result<(TaskInfo, &'static str)> {
+        const FOREGROUND_GRACE_SECS: u64 = 8;
+        let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq();
+        let info = self.start_command(app, spec, Some(cancel), None)?;
         let id = info.id.clone();
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
+        let now = tokio::time::Instant::now();
+        let deadline = now + tokio::time::Duration::from_secs(timeout_secs);
+        let auto_bg_at = if session_id > 0 && timeout_secs > FOREGROUND_GRACE_SECS {
+            Some(now + tokio::time::Duration::from_secs(FOREGROUND_GRACE_SECS))
+        } else {
+            None
+        };
         loop {
             if let Some(cur) = self.get(&id) {
                 if cur.status != "running" {
-                    return Ok(cur);
+                    return Ok((cur, "completed"));
                 }
             }
             if tokio::time::Instant::now() >= deadline {
@@ -497,28 +610,55 @@ impl TaskManager {
                 }
                 let cur = self.get(&id).unwrap_or(info);
                 let _ = app.emit("task-changed", &cur);
-                return Ok(cur);
+                return Ok((cur, "timeout"));
             }
+            if let Some(bg_at) = auto_bg_at {
+                if tokio::time::Instant::now() >= bg_at {
+                    let turn = app.state::<crate::AppState>().chat_queue.user_turn_seq(session_id);
+                    let still_running = self.set_notify_with_turn(&id, Some(session_id), turn).unwrap_or(false);
+                    let cur = self.get(&id).unwrap_or(info);
+                    if !still_running || cur.status != "running" {
+                        return Ok((cur, "completed"));
+                    }
+                    return Ok((cur, "backgrounded_auto"));
+                }
+            }
+            let state = app.state::<crate::AppState>();
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     let _ = self.stop(app, &id);
-                    return Ok(self.get(&id).unwrap_or(info));
+                    return Ok((self.get(&id).unwrap_or(info), "cancelled"));
+                }
+                reason = state.chat_queue.wait_interrupted(session_id, detach_base) => {
+                    let turn = state.chat_queue.user_turn_seq(session_id);
+                    let still_running = self.set_notify_with_turn(&id, Some(session_id), turn).unwrap_or(false);
+                    let cur = self.get(&id).unwrap_or(info);
+                    if !still_running || cur.status != "running" {
+                        return Ok((cur, "completed"));
+                    }
+                    let tag = match reason {
+                        crate::chat_queue::WaitInterrupt::UserMessage => "backgrounded_user",
+                        crate::chat_queue::WaitInterrupt::Detached => "backgrounded_detached",
+                    };
+                    return Ok((cur, tag));
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
             }
         }
     }
 
-    /// 挂起直到后台任务结束、等待超时或用户中断。等待期间不消耗模型工具轮次。
-    /// 等待超时不杀进程；用户中断对话时会停止该任务。
+    /// 挂起直到后台任务结束、等待超时、用户发新消息/转后台，或用户中断。等待期间不消耗模型工具轮次。
+    /// 等待超时或转后台不杀进程；用户发新消息/转后台时自动开启完成通知。
     pub async fn wait_for(
         &self,
         app: &AppHandle,
         id: &str,
         timeout_secs: u64,
         cancel: &CancellationToken,
+        session_id: i64,
     ) -> Result<(TaskInfo, &'static str)> {
+        let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq();
         let timeout_secs = timeout_secs.clamp(5, 86_400);
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
         loop {
@@ -533,11 +673,25 @@ impl TaskManager {
             }
             let slice = deadline.saturating_duration_since(tokio::time::Instant::now());
             let slice = slice.min(std::time::Duration::from_millis(400));
+            let state = app.state::<crate::AppState>();
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
                     let _ = self.stop(app, id);
                     let info = self.get(id).ok_or_else(|| anyhow!("任务不存在: {}", id))?;
                     return Ok((info, "cancelled"));
+                }
+                reason = state.chat_queue.wait_interrupted(session_id, detach_base) => {
+                    let still_running = self.set_notify(id, Some(session_id)).unwrap_or(false);
+                    let info = self.get(id).ok_or_else(|| anyhow!("任务不存在: {}", id))?;
+                    if !still_running || info.status != "running" {
+                        return Ok((info, "completed"));
+                    }
+                    let tag = match reason {
+                        crate::chat_queue::WaitInterrupt::UserMessage => "backgrounded_user",
+                        crate::chat_queue::WaitInterrupt::Detached => "backgrounded_detached",
+                    };
+                    return Ok((info, tag));
                 }
                 _ = tokio::time::sleep(slice) => {}
             }

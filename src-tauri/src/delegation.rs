@@ -3,7 +3,13 @@ use crate::{commands::load_settings, db::{DelegationMessage, DelegationTask}, ll
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::{Arc, Mutex}};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Mutex,
+    },
+};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio_util::sync::CancellationToken;
 
@@ -27,6 +33,16 @@ struct Entry {
     gate: tokio::sync::Mutex<()>,
     cancel: Mutex<CancellationToken>,
     parent_cancel: Mutex<Option<CancellationToken>>,
+    awaiting: AtomicU32,
+    detached: AtomicBool,
+}
+
+pub struct BrowserAwaitGuard(Arc<Entry>);
+
+impl Drop for BrowserAwaitGuard {
+    fn drop(&mut self) {
+        self.0.awaiting.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl DelegationHub {
@@ -37,14 +53,33 @@ impl DelegationHub {
             gate: tokio::sync::Mutex::new(()),
             cancel: Mutex::new(CancellationToken::new()),
             parent_cancel: Mutex::new(None),
+            awaiting: AtomicU32::new(0),
+            detached: AtomicBool::new(false),
         })).clone()
+    }
+
+    pub fn begin_await(&self, id: &str) -> BrowserAwaitGuard {
+        let entry = self.entry(id);
+        entry.awaiting.fetch_add(1, Ordering::SeqCst);
+        BrowserAwaitGuard(entry)
+    }
+
+    /// 将浏览器子代理脱离当前聊天轮次：用户停止回复不会中断它，到达节点或结束后自动通知主对话。
+    pub fn detach(&self, id: &str) {
+        let entry = self.entry(id);
+        entry.detached.store(true, Ordering::SeqCst);
+        *entry.parent_cancel.lock().unwrap() = None;
     }
 
     fn launch(&self, app: AppHandle, id: String) {
         let entry = self.entry(&id);
         let slots = self.slots.clone();
         let browser_slots = self.browser_slots.clone();
-        let cancel = entry.parent_cancel.lock().unwrap().as_ref().map(CancellationToken::child_token).unwrap_or_default();
+        let cancel = if entry.detached.load(Ordering::SeqCst) {
+            CancellationToken::new()
+        } else {
+            entry.parent_cancel.lock().unwrap().as_ref().map(CancellationToken::child_token).unwrap_or_default()
+        };
         *entry.cancel.lock().unwrap() = cancel.clone();
         tauri::async_runtime::spawn(async move {
             let _guard = entry.gate.lock().await;
@@ -65,10 +100,46 @@ impl DelegationHub {
                     let _ = state.db.set_delegation_state(&id, "error", None, Some(&msg));
                     let _ = state.db.append_delegation_message(&id, "system", &format!("执行出错：{msg}"));
                     let _ = app.emit("delegation-changed", &id);
+                    notify_browser_subagent(&app, &id, "error", &msg);
                 }
             }
         });
     }
+}
+
+/// 浏览器子代理无人 await 时，把完成/关键节点/等待确认/出错通知主对话，由 AI 接着处理。
+fn notify_browser_subagent(app: &AppHandle, id: &str, status: &str, detail: &str) {
+    let state = app.state::<AppState>();
+    let Ok(Some((_role, session_id))) = state.db.delegation_agent(id) else {
+        return;
+    };
+    if session_id <= 0 {
+        return;
+    }
+    if state.delegations.entry(id).awaiting.load(Ordering::SeqCst) > 0 {
+        return;
+    }
+    let job_id = format!("browser:{id}");
+    let preview: String = detail.trim().chars().take(360).collect();
+    let line = match status {
+        "complete" => format!(
+            "后台浏览器子任务 {job_id} 完成：{preview}（完整结果可用 await_subagent(job_id={job_id}) 立即读取）"
+        ),
+        "waiting_peer" => format!(
+            "后台浏览器子任务 {job_id} 到达关键节点或有疑问，等待你审核/回复：{preview}（用 reply_subagent(job_id={job_id}) 继续）"
+        ),
+        "waiting_user" => format!(
+            "后台浏览器子任务 {job_id} 需要用户在独立窗口确认：{preview}"
+        ),
+        "blocked" => format!(
+            "后台浏览器子任务 {job_id} 受阻：{preview}（可用 reply_subagent(job_id={job_id}) 补充意见继续）"
+        ),
+        "error" => format!(
+            "后台浏览器子任务 {job_id} 出错：{preview}（可用 reply_subagent(job_id={job_id}) 修复后继续）"
+        ),
+        _ => return,
+    };
+    crate::chat_queue::post_event(app, session_id, &line);
 }
 
 #[derive(Serialize)]
@@ -101,18 +172,26 @@ pub fn create(app: &AppHandle, title: &str, goal: &str, origin: &str) -> Result<
     create_inner(app, title, goal, origin, None)
 }
 
-pub fn create_browser_subagent(app: &AppHandle, goal: &str, session_id: i64, parent: &CancellationToken) -> Result<DelegationTask> {
+pub fn create_browser_subagent(app: &AppHandle, goal: &str, session_id: i64, parent: &CancellationToken, detached: bool) -> Result<DelegationTask> {
     crate::commands::settings_for_subagent(&load_settings(&app.state::<AppState>().db), "browser")?;
     let task = create_inner(app, "浏览器子任务", goal, "拾光主代理", Some(session_id))?;
-    *app.state::<AppState>().delegations.entry(&task.id).parent_cancel.lock().unwrap() = Some(parent.clone());
-    let id = task.id.clone();
-    let parent = parent.clone();
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        parent.cancelled().await;
-        let still_running = get(&app, &id).is_ok_and(|view| !matches!(view.task.status.as_str(), "complete" | "cancelled"));
-        if still_running { let _ = cancel(&app, &id).await; }
-    });
+    let entry = app.state::<AppState>().delegations.entry(&task.id);
+    if detached {
+        entry.detached.store(true, Ordering::SeqCst);
+    } else {
+        *entry.parent_cancel.lock().unwrap() = Some(parent.clone());
+        let id = task.id.clone();
+        let parent = parent.clone();
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            parent.cancelled().await;
+            if app.state::<AppState>().delegations.entry(&id).detached.load(Ordering::SeqCst) {
+                return;
+            }
+            let still_running = get(&app, &id).is_ok_and(|view| !matches!(view.task.status.as_str(), "complete" | "cancelled"));
+            if still_running { let _ = cancel(&app, &id).await; }
+        });
+    }
     Ok(task)
 }
 
@@ -484,6 +563,7 @@ async fn run_task(app: &AppHandle, id: &str, cancel: &CancellationToken) -> Resu
             state.db.append_delegation_message(id, "shiguang", &answer)?;
             state.db.set_delegation_state(id, "complete", None, Some(&answer))?;
             let _ = app.emit("delegation-changed", id);
+            notify_browser_subagent(app, id, "complete", &answer);
             return Ok(());
         }
         let calls: Vec<Value> = resp.tool_calls.iter().map(|c| json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments}})).collect();
@@ -511,9 +591,11 @@ async fn run_task(app: &AppHandle, id: &str, cancel: &CancellationToken) -> Resu
             let state = app.state::<AppState>();
             state.db.save_delegation_model_messages(id, &messages)?;
             state.db.append_delegation_message(id, "shiguang", &question)?;
-            state.db.set_delegation_state(id, if target == "ask_user" { "waiting_user" } else { "waiting_peer" }, Some(&question), None)?;
+            let next_status = if target == "ask_user" { "waiting_user" } else { "waiting_peer" };
+            state.db.set_delegation_state(id, next_status, Some(&question), None)?;
             if target == "ask_user" && agent.is_some() { let _ = crate::windows::show_delegation(app, id); }
             let _ = app.emit("delegation-changed", id);
+            notify_browser_subagent(app, id, next_status, &question);
             return Ok(());
         }
         for call in &resp.tool_calls {
@@ -565,5 +647,6 @@ async fn run_task(app: &AppHandle, id: &str, cancel: &CancellationToken) -> Resu
     let state = app.state::<AppState>();
     state.db.set_delegation_state(id, "blocked", None, Some("步骤预算用完，请补充意见后继续"))?;
     let _ = app.emit("delegation-changed", id);
+    notify_browser_subagent(app, id, "blocked", "步骤预算用完，请补充意见后继续");
     Ok(())
 }

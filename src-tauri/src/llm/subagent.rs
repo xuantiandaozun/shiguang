@@ -7,8 +7,8 @@ use anyhow::{anyhow, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -59,7 +59,13 @@ pub async fn reply_job(app: &AppHandle, args: &Value) -> Result<Value> {
     if !app.state::<crate::AppState>().db.delegation_agent(id)?.is_some_and(|(role,_)| role == "browser") { return Err(anyhow!("浏览器子任务不存在")); }
     let content = args.get("content").and_then(Value::as_str).unwrap_or("");
     let task = crate::delegation::reply(app,id,"external",content).await?;
-    Ok(json!({"job_id":format!("browser:{id}"),"status":task.status,"note":"已沿用原上下文继续，请await_subagent等待下个节点或结果。"}))
+    Ok(json!({
+        "ok": true,
+        "job_id": format!("browser:{id}"),
+        "status": task.status,
+        "notify": true,
+        "note": "已沿用原上下文在后台异步继续，到达下个关键节点或完成后系统会自动发【后台通知】唤醒你；无需 await_subagent 挂起等待。",
+    }))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,6 +82,18 @@ struct JobEntry {
     info: SubagentJob,
     cancel: CancellationToken,
     done_rx: watch::Receiver<bool>,
+    detached: Arc<AtomicBool>,
+    awaiting: Arc<AtomicU32>,
+    session_id: i64,
+    origin_turn_seq: u64,
+}
+
+struct SubagentAwaitGuard(Arc<AtomicU32>);
+
+impl Drop for SubagentAwaitGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub struct SubagentHub {
@@ -95,11 +113,59 @@ impl SubagentHub {
         self.lock().get(id).map(|e| e.info.clone())
     }
 
+    pub fn list_running(&self) -> Vec<SubagentJob> {
+        let jobs = self.lock();
+        let mut out: Vec<SubagentJob> = jobs
+            .values()
+            .filter(|e| e.info.status == "running")
+            .map(|e| e.info.clone())
+            .collect();
+        out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        out
+    }
+
+    /// 停止全部子代理（含后台异步子代理）。
     pub fn cancel_all(&self) {
         let jobs = self.lock();
         for entry in jobs.values() {
             entry.cancel.cancel();
         }
+    }
+
+    /// 仅停止绑定在当前聊天轮次的同步/等待中子代理，不影响已转入后台异步运行的子代理。
+    pub fn cancel_attached(&self) {
+        let jobs = self.lock();
+        for entry in jobs.values() {
+            if !entry.detached.load(Ordering::SeqCst) {
+                entry.cancel.cancel();
+            }
+        }
+    }
+
+    pub fn stop(&self, id: &str) -> Result<()> {
+        let jobs = self.lock();
+        let entry = jobs.get(id).ok_or_else(|| anyhow!("子代理任务不存在: {id}"))?;
+        entry.cancel.cancel();
+        Ok(())
+    }
+
+    pub fn detach(&self, id: &str) {
+        if let Some(entry) = self.lock().get(id) {
+            entry.detached.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn count_running_in_turn(&self, session_id: i64, turn_seq: u64, exclude_id: &str) -> usize {
+        self.lock()
+            .iter()
+            .filter(|(id, e)| {
+                id.as_str() != exclude_id
+                    && e.info.status == "running"
+                    && e.detached.load(Ordering::SeqCst)
+                    && e.session_id == session_id
+                    && e.origin_turn_seq == turn_seq
+            })
+            .count()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, JobEntry>> {
@@ -112,11 +178,14 @@ impl SubagentHub {
         session_id: i64,
         task: String,
         context: Option<String>,
-        parent_cancel: CancellationToken,
+        parent_cancel: Option<CancellationToken>,
+        detached: bool,
         role: String,
     ) -> String {
         let id = format!("sa-{}", self.seq.fetch_add(1, Ordering::Relaxed));
-        let cancel = parent_cancel.child_token();
+        let cancel = CancellationToken::new();
+        let detached_flag = Arc::new(AtomicBool::new(detached));
+        let awaiting = Arc::new(AtomicU32::new(0));
         let (done_tx, done_rx) = watch::channel(false);
         let info = SubagentJob {
             id: id.clone(),
@@ -126,14 +195,36 @@ impl SubagentHub {
             started_at: crate::db::now_str(),
             finished_at: None,
         };
+        let origin_turn_seq = app
+            .state::<crate::AppState>()
+            .chat_queue
+            .user_turn_seq(session_id);
         self.lock().insert(
             id.clone(),
             JobEntry {
                 info: info.clone(),
                 cancel: cancel.clone(),
                 done_rx,
+                detached: detached_flag.clone(),
+                awaiting,
+                session_id,
+                origin_turn_seq,
             },
         );
+        let _ = app.emit(
+            "subagent-started",
+            json!({ "job_id": id, "session_id": session_id, "task": task }),
+        );
+        if let Some(parent) = parent_cancel {
+            let child = cancel.clone();
+            let flag = detached_flag.clone();
+            tauri::async_runtime::spawn(async move {
+                parent.cancelled().await;
+                if !flag.load(Ordering::SeqCst) {
+                    child.cancel();
+                }
+            });
+        }
         let hub_id = id.clone();
         tauri::async_runtime::spawn(async move {
             let report = run_job(&app, &task, context.as_deref(), &cancel, &role).await;
@@ -145,34 +236,61 @@ impl SubagentHub {
 
     async fn wait(
         &self,
+        app: &AppHandle,
         id: &str,
         timeout_secs: u64,
         cancel: &CancellationToken,
-    ) -> Result<SubagentJob> {
-        let (mut rx, existing) = {
+        session_id: i64,
+    ) -> Result<(SubagentJob, Option<crate::chat_queue::WaitInterrupt>)> {
+        let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq();
+        let (mut rx, existing, guard) = {
             let jobs = self.lock();
             let entry = jobs
                 .get(id)
                 .ok_or_else(|| anyhow!("子代理任务不存在: {id}"))?;
             if entry.info.status != "running" {
-                return Ok(entry.info.clone());
+                return Ok((entry.info.clone(), None));
             }
-            (entry.done_rx.clone(), entry.info.clone())
+            entry.awaiting.fetch_add(1, Ordering::SeqCst);
+            (
+                entry.done_rx.clone(),
+                entry.info.clone(),
+                SubagentAwaitGuard(entry.awaiting.clone()),
+            )
         };
         if *rx.borrow() {
-            return Ok(self.get(id).unwrap_or(existing));
+            drop(guard);
+            return Ok((self.get(id).unwrap_or(existing), None));
         }
         let timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs.max(1)));
+        let state = app.state::<crate::AppState>();
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
+                drop(guard);
                 if let Some(entry) = self.lock().get(id) {
-                    entry.cancel.cancel();
+                    if !entry.detached.load(Ordering::SeqCst) {
+                        entry.cancel.cancel();
+                    }
                 }
                 Err(anyhow!("已中断"))
             }
-            _ = rx.changed() => Ok(self.get(id).unwrap_or(existing)),
+            reason = state.chat_queue.wait_interrupted(session_id, detach_base) => {
+                self.detach(id);
+                drop(guard);
+                let current = self.get(id).unwrap_or(existing);
+                if current.status != "running" {
+                    return Ok((current, None));
+                }
+                Ok((current, Some(reason)))
+            }
+            _ = rx.changed() => {
+                drop(guard);
+                Ok((self.get(id).unwrap_or(existing), None))
+            }
             _ = timeout => {
-                self.get(id).ok_or_else(|| anyhow!("子代理任务不存在: {id}"))
+                drop(guard);
+                Ok((self.get(id).ok_or_else(|| anyhow!("子代理任务不存在: {id}"))?, None))
             }
         }
     }
@@ -189,15 +307,18 @@ async fn finish_job(app: &AppHandle, id: &str, session_id: i64, report: Value) {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    {
+    let (awaiting, origin_turn_seq) = {
         let state = app.state::<crate::AppState>();
         let mut jobs = state.subagents.lock();
         if let Some(entry) = jobs.get_mut(id) {
             entry.info.status = status.clone();
             entry.info.report = Some(report.clone());
             entry.info.finished_at = Some(crate::db::now_str());
+            (entry.awaiting.load(Ordering::SeqCst), entry.origin_turn_seq)
+        } else {
+            (0, 0)
         }
-    }
+    };
     let _ = app.emit(
         "subagent-finished",
         json!({
@@ -208,19 +329,26 @@ async fn finish_job(app: &AppHandle, id: &str, session_id: i64, report: Value) {
             "report": report,
         }),
     );
-    let busy = app
-        .state::<crate::AppState>()
-        .chat_busy
-        .load(std::sync::atomic::Ordering::SeqCst);
-    if !busy {
+    // 只要当前没有人在 await_subagent，就通过 chat_queue 通知主对话（同批其余任务在跑时自动合并，绝不丢通知）。
+    if awaiting == 0 && status != "cancelled" && session_id > 0 {
         let line = match status.as_str() {
-            "blocked" => format!("后台子任务 {id} 卡住了：{summary}"),
-            "cancelled" => format!("后台子任务 {id} 已中断。"),
+            "blocked" => format!("后台子任务 {id} 卡住了：{summary}（详情可用 await_subagent(job_id={id}) 立即读取）"),
             "error" => format!("后台子任务 {id} 出错：{summary}"),
-            _ => format!("后台子任务 {id} 完成：{summary}（完整汇报用 await_subagent 取）"),
+            _ => format!("后台子任务 {id} 完成：{summary}（完整汇报可用 await_subagent(job_id={id}) 立即读取）"),
         };
-        // 主对话空闲：自动开一轮，让 AI 根据汇报继续。
-        crate::chat_queue::post_event(app, session_id, &line);
+        let siblings_running =
+            crate::chat_queue::count_running_siblings(app, session_id, origin_turn_seq, id);
+        let urgent = matches!(status.as_str(), "blocked" | "error");
+        crate::chat_queue::post_event_with_meta(
+            app,
+            crate::chat_queue::BgEvent {
+                session_id,
+                origin_turn_seq,
+                urgent,
+                siblings_running,
+                text: line,
+            },
+        );
     }
 }
 
@@ -278,7 +406,7 @@ pub async fn execute(app: &AppHandle, args: &Value, cancel: &CancellationToken) 
 
 pub async fn execute_in_session(app: &AppHandle, args: &Value, cancel: &CancellationToken, session_id: i64) -> Result<Value> {
     if args.get("job_id").and_then(Value::as_str).is_some() {
-        return await_job(app, args, cancel).await;
+        return await_job_in_session(app, args, cancel, session_id).await;
     }
     let task = args
         .get("task")
@@ -292,23 +420,29 @@ pub async fn execute_in_session(app: &AppHandle, args: &Value, cancel: &Cancella
         .map(|s| s.to_string());
     let role = resolve_role(args.get("role").and_then(Value::as_str).unwrap_or("auto"), task)?;
     crate::commands::settings_for_subagent(&load_settings(&app.state::<crate::AppState>().db), role)?;
+    // 默认后台异步运行并在结束后自动发【后台通知】，不阻塞用户与 AI 的正常交互。
     let background = args
         .get("run_in_background")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let should_await = args.get("await").and_then(Value::as_bool).unwrap_or(false);
+        .unwrap_or(true);
+    let should_await = args
+        .get("await")
+        .and_then(Value::as_bool)
+        .unwrap_or(!background);
+    let detached = !should_await;
     if role == "browser" {
         let goal = format!("浏览器子任务：{task}\n\n主代理上下文与范围：{}\n\n主代理负责关键节点审核；指定对象、环境或上下文不足先ask_peer，不搜源码或全盘找文件。到达约定关键节点用report_checkpoint暂停回传，简单任务直接返回结果。", context.as_deref().unwrap_or("未补充"));
-        let delegated = crate::delegation::create_browser_subagent(app, &goal, session_id, cancel)?;
+        let delegated = crate::delegation::create_browser_subagent(app, &goal, session_id, cancel, detached)?;
         let job_id = format!("browser:{}", delegated.id);
-        if !background || should_await { return await_job(app, &json!({"job_id":job_id,"timeout_secs":TIMEOUT_SECS}), cancel).await; }
-        return Ok(json!({"status":"started","job_id":job_id,"note":"浏览器子代理独立执行；用await_subagent等待关键节点或结果，reply_subagent审核或纠偏，不实时监控。不要同时操作同一浏览器。"}));
-    }
-    if !background {
-        let report = run_job(app, task, context.as_deref(), cancel, role).await;
+        if should_await {
+            return await_job_in_session(app, &json!({"job_id":job_id,"timeout_secs":TIMEOUT_SECS}), cancel, session_id).await;
+        }
         return Ok(json!({
-            "report": report,
-            "note": "以上是子代理的结构化结论；中间过程未占用本对话。status=blocked 表示缺材料或权限，不要当成已完成。",
+            "ok": true,
+            "status": "started",
+            "job_id": job_id,
+            "notify": true,
+            "note": "浏览器子代理已在后台异步运行，不阻塞当前对话。到达关键节点、需要审核或完成后系统会自动发来【后台通知】唤醒你。现在简短告诉用户任务已在后台跑、有进展会自动通知，然后结束本次回复；不要调用 await_subagent 挂起等待，也不要同时操作同一浏览器。",
         }));
     }
     let id = {
@@ -318,26 +452,39 @@ pub async fn execute_in_session(app: &AppHandle, args: &Value, cancel: &Cancella
             session_id,
             task.to_string(),
             context,
-            cancel.clone(),
+            if detached { None } else { Some(cancel.clone()) },
+            detached,
             role.to_string(),
         )
     };
     if should_await {
-        return await_job(
+        return await_job_in_session(
             app,
             &json!({ "job_id": id, "timeout_secs": TIMEOUT_SECS }),
             cancel,
+            session_id,
         )
         .await;
     }
     Ok(json!({
+        "ok": true,
         "status": "started",
         "job_id": id,
-        "note": "子代理已在后台运行。主对话可以继续；需要结论时调用 await_subagent。不要轮询。",
+        "notify": true,
+        "note": "子代理已在后台异步运行，不阻塞当前对话。完成后系统会自动发来【后台通知】唤醒你继续处理。现在简短告诉用户任务已在后台跑、完成后会自动通知，然后结束本次回复；不要调用 await_subagent 挂起等待。",
     }))
 }
 
 pub async fn await_job(app: &AppHandle, args: &Value, cancel: &CancellationToken) -> Result<Value> {
+    await_job_in_session(app, args, cancel, 0).await
+}
+
+pub async fn await_job_in_session(
+    app: &AppHandle,
+    args: &Value,
+    cancel: &CancellationToken,
+    session_id: i64,
+) -> Result<Value> {
     let id = args
         .get("job_id")
         .and_then(Value::as_str)
@@ -348,26 +495,96 @@ pub async fn await_job(app: &AppHandle, args: &Value, cancel: &CancellationToken
         .get("timeout_secs")
         .and_then(Value::as_u64)
         .unwrap_or(TIMEOUT_SECS as u64);
-    if let Some(id) = id.strip_prefix("browser:") {
+    let notify_only = args.get("mode").and_then(Value::as_str) == Some("notify");
+    if let Some(browser_id) = id.strip_prefix("browser:") {
+        if notify_only {
+            let view = crate::delegation::get(app, browser_id)?;
+            if view.task.status == "running" {
+                app.state::<crate::AppState>().delegations.detach(browser_id);
+                return Ok(json!({
+                    "ok": true,
+                    "job_id": format!("browser:{browser_id}"),
+                    "status": "running",
+                    "notify": true,
+                    "note": "浏览器子代理已转为后台异步运行，到达关键节点或完成后系统会自动发【后台通知】唤醒你。现在简短告知用户并结束本次回复。",
+                }));
+            }
+            return Ok(json!({"job_id":format!("browser:{browser_id}"),"status":view.task.status,"question":view.task.question,"checkpoint":view.checkpoint,"result":view.task.result,"note":"waiting_peer用reply_subagent补充上下文或审核/纠偏；waiting_user由用户在独立窗口回答；blocked/error修复原因后用原job_id回复继续；complete仍需核对验收证据。"}));
+        }
+        let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq();
+        let _guard = app.state::<crate::AppState>().delegations.begin_await(browser_id);
         let started = tokio::time::Instant::now();
         loop {
-            if cancel.is_cancelled() { let _ = crate::delegation::cancel(app,id).await; return Err(anyhow!("已中断")); }
-            let view = crate::delegation::get(app,id)?;
-            if view.task.status != "running" || started.elapsed().as_secs() >= timeout.clamp(1,300) {
-                return Ok(json!({"job_id":format!("browser:{id}"),"status":view.task.status,"question":view.task.question,"checkpoint":view.checkpoint,"result":view.task.result,"note":"waiting_peer用reply_subagent补充上下文或审核/纠偏；waiting_user由用户在独立窗口回答；blocked/error修复原因后用原job_id回复继续；complete仍需核对验收证据。"}));
+            if cancel.is_cancelled() {
+                let _ = crate::delegation::cancel(app, browser_id).await;
+                return Err(anyhow!("已中断"));
             }
-            tokio::select! { _ = cancel.cancelled() => {}, _ = tokio::time::sleep(std::time::Duration::from_millis(750)) => {} }
+            let view = crate::delegation::get(app, browser_id)?;
+            if view.task.status != "running" || started.elapsed().as_secs() >= timeout.clamp(1, 300) {
+                return Ok(json!({"job_id":format!("browser:{browser_id}"),"status":view.task.status,"question":view.task.question,"checkpoint":view.checkpoint,"result":view.task.result,"note":"waiting_peer用reply_subagent补充上下文或审核/纠偏；waiting_user由用户在独立窗口回答；blocked/error修复原因后用原job_id回复继续；complete仍需核对验收证据。"}));
+            }
+            let state = app.state::<crate::AppState>();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                reason = state.chat_queue.wait_interrupted(session_id, detach_base) => {
+                    state.delegations.detach(browser_id);
+                    drop(_guard);
+                    let note = match reason {
+                        crate::chat_queue::WaitInterrupt::Detached => "用户已将浏览器子代理切到后台异步运行，到达关键节点或完成后系统会自动发【后台通知】唤醒你。简短告知用户并结束本次回复。",
+                        crate::chat_queue::WaitInterrupt::UserMessage => "用户发来了新消息，浏览器子代理已自动转入后台异步运行，有进展时系统会自动发【后台通知】唤醒你。先回应用户的新消息即可。",
+                    };
+                    return Ok(json!({
+                        "ok": true,
+                        "job_id": format!("browser:{browser_id}"),
+                        "status": "running",
+                        "backgrounded": true,
+                        "notify": true,
+                        "note": note,
+                    }));
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(750)) => {}
+            }
         }
     }
-    let job = {
+    if notify_only {
         let state = app.state::<crate::AppState>();
-        state.subagents.wait(id, timeout, cancel).await?
+        if let Some(job) = state.subagents.get(id) {
+            if job.status == "running" {
+                state.subagents.detach(id);
+                return Ok(json!({
+                    "ok": true,
+                    "job_id": job.id,
+                    "status": "running",
+                    "notify": true,
+                    "note": "子代理已转为后台异步运行，完成后系统会自动发【后台通知】唤醒你。现在简短告知用户并结束本次回复。",
+                }));
+            }
+        }
+    }
+    let (job, interrupted) = {
+        let state = app.state::<crate::AppState>();
+        state.subagents.wait(app, id, timeout, cancel, session_id).await?
     };
+    if let Some(reason) = interrupted {
+        let note = match reason {
+            crate::chat_queue::WaitInterrupt::Detached => "用户已将该子代理切到后台异步运行，完成后系统会自动发【后台通知】唤醒你。不要再 await_subagent；简短告知用户并结束本次回复。",
+            crate::chat_queue::WaitInterrupt::UserMessage => "用户发来了新消息，该子代理已自动转入后台异步运行，完成后系统会自动发【后台通知】唤醒你。不要再 await_subagent；先回应用户的新消息即可。",
+        };
+        return Ok(json!({
+            "ok": true,
+            "job_id": job.id,
+            "status": "running",
+            "backgrounded": true,
+            "notify": true,
+            "note": note,
+        }));
+    }
     if job.status == "running" {
         return Ok(json!({
             "status": "running",
             "job_id": job.id,
-            "note": "仍在运行。不要反复查询；再次 await_subagent，或继续做别的。",
+            "note": "仍在后台运行，完成后会自动发【后台通知】唤醒你；无需反复等待，可直接告知用户并结束本次回复。",
         }));
     }
     Ok(json!({

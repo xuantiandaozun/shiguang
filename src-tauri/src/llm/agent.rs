@@ -201,6 +201,30 @@ pub async fn run_chat(
         tail.push_str("\n\n");
         tail.push_str(&crate::session_todo::carry_over_note(todos));
     }
+    if user_goal.starts_with(crate::chat_queue::EVENT_PREFIX) {
+        tail.push_str("\n\n");
+        tail.push_str(&callback_context_note(&app));
+    } else {
+        // 用户主动发新消息时，若此前有同批暂存或空闲合并窗口内的后台完成事件，顺手带入上下文，避免再额外触发一轮打断。
+        let state = app.state::<crate::AppState>();
+        let held = state.chat_queue.take_held_events(session_id);
+        let pending_ev = state.chat_queue.take_pending_events(session_id);
+        if !held.is_empty() || !pending_ev.is_empty() {
+            tail.push_str("\n\n<background_updates>\n以下后台任务在你回复前已结束（仅供参考，优先响应用户刚刚的新消息，相关时一并带过即可）：\n");
+            for ev in held {
+                tail.push_str("- ");
+                tail.push_str(ev.text.trim());
+                tail.push('\n');
+            }
+            for ev in pending_ev {
+                let body = ev.content.strip_prefix(crate::chat_queue::EVENT_PREFIX).unwrap_or(&ev.content);
+                tail.push_str("- ");
+                tail.push_str(body.trim());
+                tail.push('\n');
+            }
+            tail.push_str("</background_updates>");
+        }
+    }
     messages.push(json!({
         "role": "system",
         "content": tail,
@@ -585,6 +609,28 @@ pub async fn run_chat(
                     Err(e) => json!({ "error": e.to_string() }),
                 },
             };
+            // 若工具内部因 cancel 返回了错误/状态且与外层 select 同时就绪，立即按取消收尾，不记为工具报错或继续下一轮。
+            if cancel.is_cancelled() {
+                let cancelled = json!({ "status": "cancelled", "error": "用户已中断" });
+                let content = model_tool_content(&app, &call.name, &call.id, &cancelled);
+                {
+                    let state = app.state::<crate::AppState>();
+                    let _ = state.db.finish_tool_call(tool_record_id, "cancelled", &content);
+                }
+                let _ = app.emit(
+                    "tool-status",
+                    json!({ "name": call.name, "status": "cancelled", "result": cancelled }),
+                );
+                finalize_cancelled(
+                    &app,
+                    session_id,
+                    request_message_id,
+                    &resp.content,
+                    &tool_log,
+                )
+                .await?;
+                return Ok(());
+            }
             let tool_status = if is_failed_tool_result(&result) {
                 "error"
             } else {
@@ -651,8 +697,11 @@ pub async fn run_chat(
     .await
 }
 
-/// 用户追问时会被打断的等待类工具。打断只停止等待，被等的任务继续运行。
-const INTERRUPTIBLE_WAITS: &[&str] = &["await_task", "await_subagent", "await_agent", "wait_remote_task", "ask_user"];
+/// 用户追问时由主循环直接打断的等待类工具（非后台任务，仅 ask_user）。
+/// 其余耗时/等待类工具（run_command、run_command_background、await_task、delegate_to_agent、
+/// agent_reply、await_agent、run_subagent、await_subagent、wait_remote_task）在工具内部监听
+/// chat_queue::wait_interrupted，被打断时自动切为后台异步运行并开启完成通知，避免漏通知。
+const INTERRUPTIBLE_WAITS: &[&str] = &["ask_user"];
 
 fn interrupted_wait_result(app: &AppHandle, tool: &str) -> Value {
     if tool == "ask_user" {
@@ -689,12 +738,33 @@ fn absorb_queued(app: &AppHandle, session_id: i64, messages: &mut Vec<Value>) ->
         messages.push(json!({ "role": "user", "content": item.content }));
     }
     let note = if has_user {
-        "用户在你工作期间发来了上面的新消息。先在本次回复正文里简短回应（一两句即可），然后结合新消息继续原任务；如果用户要求停下、改方向或补充了条件，照做。"
+        "用户在你工作期间发来了上面的新消息。先在本次回复正文里简短回应（一两句即可），然后结合新消息继续原任务；如果用户要求停下、改方向或补充了条件，照做。".to_string()
     } else {
-        "上面是后台任务结束时系统自动发来的通知，不是用户本人说的。结合它继续当前任务。"
+        callback_context_note(app)
     };
     messages.push(json!({ "role": "system", "content": note }));
     last
+}
+
+/// 构造后台回调轮次的上下文决策提示：让 AI 对照当前聊天实际情况与剩余后台任务，避免对旧任务/重复任务逐条长篇分析。
+fn callback_context_note(app: &AppHandle) -> String {
+    let running = crate::chat_queue::running_background_labels(app);
+    let running_line = if running.is_empty() {
+        "当前已无其他运行中的后台任务。".to_string()
+    } else {
+        format!(
+            "当前仍有 {} 个后台任务在运行：{}。",
+            running.len(),
+            running.join("、")
+        )
+    };
+    format!(
+        "上面是后台任务结束时系统自动发来的【后台通知】，不是用户本人说的。{running_line}\n\
+         处理原则：\n\
+         1. 先核对最近的聊天上下文：如果该任务已被更新的任务取代、结论在最新对话里已经给过、或用户已经切换到新话题，只用 1–2 句话简短同步状态即可，不要展开长篇分析，不要打断当前聊天主线；\n\
+         2. 如果同批还有其他后台任务在运行，先简短记录本条进展并告知剩余任务，等全部完成后再统一汇总分析；\n\
+         3. 如果后台任务失败，说明根因并给出替代方案请用户确认，不要擅自反复自动重建或连续重试同一个失败任务。"
+    )
 }
 
 /// 工具协议层成功返回并不等于业务动作成功；命令非零退出等情况也要让界面显示失败。

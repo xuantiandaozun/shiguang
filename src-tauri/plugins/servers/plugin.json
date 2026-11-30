@@ -36,8 +36,9 @@
         "label": "服务器",
         "title": "服务器管理",
         "icon": "server",
-        "width": 1060,
-        "height": 700,
+        "width": 1360,
+        "height": 840,
+        "maximized": true,
         "component": "builtin:ServersTab"
       }
     ],
