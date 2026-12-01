@@ -68,5 +68,51 @@
         }
       }
     }
+  },
+  {
+    "name": "manage_startup_tasks",
+    "label": "管理开机后台任务",
+    "description": "管理拾光本机「开机自动后台执行」任务（在设置 → 系统页可查看、关闭、删除或立即运行）。支持三类执行器：skill_program（直接跑外部技能的可执行脚本，零 Token、无黑窗，最推荐）、command（直接跑 PowerShell/CMD 命令）、ai_prompt（在独立后台会话由 AI 执行自然语言指令，不打扰主聊天窗）。支持每次开机仅执行一次（on_boot）或每次启动拾光执行（every_launch）、启动延迟等待联网与失败自动重试。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["list", "upsert", "toggle", "delete", "run_now"],
+          "description": "list=列出开机任务与可用技能脚本；upsert=新增或更新；toggle=启用/关闭；delete=删除；run_now=立即在后台运行一次"
+        },
+        "id": { "type": "string", "description": "任务 ID（更新/切换/删除/立即执行时传入）" },
+        "name": { "type": "string", "description": "任务显示名称，如「开机刷新安全组白名单」" },
+        "description": { "type": "string", "description": "可选备注说明" },
+        "enabled": { "type": "boolean", "description": "是否启用（默认 true）" },
+        "kind": {
+          "type": "string",
+          "enum": ["skill_program", "command", "ai_prompt"],
+          "description": "执行器类型：skill_program（技能脚本，推荐）/ command（本地命令）/ ai_prompt（AI 后台指令）"
+        },
+        "skill_name": { "type": "string", "description": "kind=skill_program 时的外部技能名" },
+        "skill_entry": { "type": "string", "description": "kind=skill_program 时的脚本相对路径，如 scripts/run.ps1" },
+        "skill_runtime": { "type": "string", "enum": ["powershell", "python", "node", "direct"] },
+        "skill_args": { "type": "array", "items": { "type": "string" } },
+        "command": { "type": "string", "description": "kind=command 时要执行的命令" },
+        "shell": { "type": "string", "enum": ["powershell", "cmd"] },
+        "workdir": { "type": "string", "description": "kind=command 时的工作目录（可选）" },
+        "prompt": { "type": "string", "description": "kind=ai_prompt 时交给后台 AI 的任务提示词" },
+        "trigger_mode": {
+          "type": "string",
+          "enum": ["on_boot", "every_launch"],
+          "description": "on_boot=每次电脑开机仅自动执行一次（默认）；every_launch=每次启动拾光都执行"
+        },
+        "delay_secs": { "type": "integer", "description": "启动后延迟秒数（0~600，默认 20，等待网络与代理就绪）" },
+        "retry_count": { "type": "integer", "description": "失败自动重试次数（0~5，默认 2）" },
+        "timeout_secs": { "type": "integer", "description": "单次超时秒数（10~600，默认 90）" },
+        "notify_mode": {
+          "type": "string",
+          "enum": ["always", "on_error", "silent"],
+          "description": "always=成功和失败都发系统通知（默认）；on_error=仅失败通知；silent=完全静默"
+        }
+      },
+      "required": ["action"]
+    }
   }
 ]

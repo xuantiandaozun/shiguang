@@ -37,6 +37,7 @@ pub mod session_todo;
 pub mod server_tools;
 pub mod servers;
 pub mod skills;
+pub mod startup_tasks;
 pub mod system_one;
 pub mod tasks;
 pub mod tempfs;
@@ -90,6 +91,8 @@ pub struct AppState {
     pub recorder: recorder::RecorderHub,
     /// 服务端模式（数据同步、自部署、远程委托、外部 CLI 与双端定时调度）
     pub cloud: cloud::CloudHub,
+    /// 开机自动后台执行任务协调器
+    pub startup_tasks: startup_tasks::StartupTaskHub,
 }
 
 pub fn notify_user(app: &tauri::AppHandle, title: &str, body: &str) {
@@ -132,8 +135,8 @@ pub fn run() {
                     tauri_plugin_window_state::StateFlags::all()
                         ^ tauri_plugin_window_state::StateFlags::VISIBLE,
                 )
-                // 截图选区窗口、服务器管理/SSH终端/SFTP窗口每次按自身策略打开（默认最大化），不被旧窗口尺寸覆盖
-                .with_denylist(&["capture-overlay"])
+                // 悬浮球由前端自主管理尺寸、贴边胶囊与位置持久化；截图选区、服务器/终端/SFTP/独立聊天窗按自身策略打开
+                .with_denylist(&["capture-overlay", "floatball"])
                 .with_filter(|label| {
                     label != "applet-servers-servers"
                         && !label.starts_with("applet-servers-servers-")
@@ -212,6 +215,7 @@ pub fn run() {
                 agents: agents::AgentHub::default(),
                 recorder: recorder::RecorderHub::default(),
                 cloud: cloud::CloudHub::default(),
+                startup_tasks: startup_tasks::StartupTaskHub::default(),
             });
             {
                 // 插件变化：补齐注册表、同步 MCP 服务、通知前端刷新界面。
@@ -265,6 +269,7 @@ pub fn run() {
             tray::create_tray(app.handle())?;
             todo::scheduler::spawn(app.handle().clone());
             cloud::spawn_background(app.handle().clone());
+            startup_tasks::spawn_on_startup(app.handle().clone());
             // 若通过桌面小程序快捷方式（--open ...）冷启动，初始化完毕后直达目标窗口
             if let Some(req) = applets::parse_launch_args(std::env::args()) {
                 applets::dispatch_launch(app.handle().clone(), req, true);
@@ -356,6 +361,9 @@ pub fn run() {
             commands::list_chat_windows,
             commands::focus_chat_window,
             commands::set_floatball_region,
+            commands::get_floatball_state,
+            commands::save_floatball_state,
+            commands::is_floatball_pointer_down,
             commands::open_main_window,
             commands::hide_chat,
             commands::open_external,
@@ -434,6 +442,12 @@ pub fn run() {
             cloud::cloud_save_scheduled_job,
             cloud::cloud_delete_scheduled_job,
             cloud::cloud_run_scheduled_job_now,
+            commands::list_startup_tasks,
+            commands::save_startup_task,
+            commands::toggle_startup_task,
+            commands::delete_startup_task,
+            commands::run_startup_task_now,
+            commands::list_skill_programs,
         ])
         .build(tauri::generate_context!())
         .expect("error while building shiguang")

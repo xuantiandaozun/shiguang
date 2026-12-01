@@ -846,6 +846,11 @@ impl Db {
               started_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_cloud_job_runs_job ON cloud_job_runs(job_id, started_at DESC);
+            CREATE TABLE IF NOT EXISTS startup_tasks(
+              id TEXT PRIMARY KEY,
+              task_json TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
             "#,
         )?;
         // 迁移前的存量消息归入「之前的会话」
@@ -3651,6 +3656,78 @@ impl Db {
             let rows = stmt.query_map(params![limit as i64], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
         }
+    }
+
+    pub fn list_startup_tasks(&self) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, task_json, updated_at FROM startup_tasks ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn get_startup_task(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT task_json FROM startup_tasks WHERE id=?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn save_startup_task(&self, id: &str, task_json: &str, updated_at: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO startup_tasks(id, task_json, updated_at) VALUES(?1, ?2, ?3)",
+            params![id, task_json, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_startup_task(&self, id: &str) -> Result<bool> {
+        let affected = self
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM startup_tasks WHERE id=?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    /// 查找或创建指定标题的独立后台会话，不切换 `current_session_id`。
+    pub fn get_or_create_named_session(&self, title: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM chat_sessions WHERE title=?1 ORDER BY id ASC LIMIT 1",
+                params![title],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let now = now_str();
+        conn.execute(
+            "INSERT INTO chat_sessions(title, created_at, updated_at) VALUES(?1, ?2, ?2)",
+            params![title, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// 读取指定会话在某条请求消息之后最新一条 assistant 回复内容。
+    pub fn latest_assistant_message_after(&self, session_id: i64, after_id: i64) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT content FROM chat_messages
+             WHERE session_id=?1 AND id>?2 AND role='assistant'
+             ORDER BY id DESC LIMIT 1",
+            params![session_id, after_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
     }
 }
 

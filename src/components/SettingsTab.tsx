@@ -1,4 +1,5 @@
 import { ProfileModelSettings, SubagentSettings } from "./ModelProfileSettings";
+import { StartupTasksSection } from "./StartupTasksSection";
 import { useEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { check, type Update } from "@tauri-apps/plugin-updater";
@@ -593,6 +594,10 @@ export default function SettingsTab() {
           />
           开机自动启动
         </label>
+        <StartupTasksSection
+          autostart={settings.autostart}
+          onEnableAutostart={() => update({ autostart: true })}
+        />
       </section>
 
       <div className="settings-system settings-group"><ManualUpdateSection /></div>

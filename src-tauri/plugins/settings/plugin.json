@@ -9,14 +9,16 @@
   ],
   "core_tools": [
     "get_app_settings",
-    "update_app_settings"
+    "update_app_settings",
+    "manage_startup_tasks"
   ],
   "categories": {
     "settings": {
       "label": "应用设置",
       "tools": [
         "get_app_settings",
-        "update_app_settings"
+        "update_app_settings",
+        "manage_startup_tasks"
       ]
     }
   },
@@ -32,7 +34,8 @@
     ],
     "tool_labels": {
       "get_app_settings": "读取拾光设置",
-      "update_app_settings": "修改拾光设置"
+      "update_app_settings": "修改拾光设置",
+      "manage_startup_tasks": "管理开机后台任务"
     }
   }
 }

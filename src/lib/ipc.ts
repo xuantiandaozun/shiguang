@@ -1,6 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+export interface FloatballState {
+  x: number;
+  y: number;
+  mode: "ball" | "bar";
+  side: "left" | "right";
+  yRatio?: number | null;
+  monitorName?: string | null;
+}
+
 export interface Todo {
   id: number;
   title: string;
@@ -569,6 +578,10 @@ export const ipc = {
   focusChatWindow: (label: string) => invoke<boolean>("focus_chat_window", { label }),
   setFloatballRegion: (x: number, y: number, w: number, h: number, shape: "circle" | "left" | "right") =>
     invoke<void>("set_floatball_region", { x, y, w, h, shape }),
+  getFloatballState: () => invoke<FloatballState | null>("get_floatball_state"),
+  saveFloatballState: (payload: FloatballState) =>
+    invoke<void>("save_floatball_state", { payload }),
+  isFloatballPointerDown: () => invoke<boolean>("is_floatball_pointer_down"),
   openMain: () => invoke<void>("open_main_window"),
   hideChat: () => invoke<void>("hide_chat"),
   /** 在系统默认浏览器/程序中打开 http(s) 链接或本地文件 */
@@ -797,6 +810,13 @@ export const ipc = {
     invoke<void>("cloud_delete_scheduled_job", { jobId }),
   cloudRunScheduledJobNow: (jobId: string) =>
     invoke<string>("cloud_run_scheduled_job_now", { jobId }),
+  listStartupTasks: () => invoke<StartupTask[]>("list_startup_tasks"),
+  saveStartupTask: (task: StartupTask) => invoke<StartupTask>("save_startup_task", { task }),
+  toggleStartupTask: (id: string, enabled: boolean) =>
+    invoke<StartupTask>("toggle_startup_task", { id, enabled }),
+  deleteStartupTask: (id: string) => invoke<boolean>("delete_startup_task", { id }),
+  runStartupTaskNow: (id: string) => invoke<string>("run_startup_task_now", { id }),
+  listSkillPrograms: () => invoke<SkillProgramOption[]>("list_skill_programs"),
 };
 
 export interface AppletEntry {
@@ -1142,4 +1162,40 @@ export interface ScheduledJobsView {
   app_mode: string;
   jobs: ScheduledJob[];
   runs: JobRunRecord[];
+}
+
+export interface StartupTask {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  kind: "skill_program" | "command" | "ai_prompt";
+  skill_name: string;
+  skill_entry: string;
+  skill_runtime: "powershell" | "python" | "node" | "direct";
+  skill_args: string[];
+  command: string;
+  shell: "powershell" | "cmd";
+  workdir: string;
+  prompt: string;
+  trigger_mode: "on_boot" | "every_launch";
+  delay_secs: number;
+  retry_count: number;
+  timeout_secs: number;
+  notify_mode: "always" | "on_error" | "silent";
+  last_status: string;
+  last_run_at: string | null;
+  last_boot_time: number | null;
+  last_summary: string;
+  last_output: string;
+  run_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SkillProgramOption {
+  skill_name: string;
+  skill_description: string;
+  entry: string;
+  runtime: "powershell" | "python" | "node" | "direct";
 }

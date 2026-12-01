@@ -1484,6 +1484,95 @@ async fn execute_inner(
         "reply_subagent" => crate::llm::subagent::reply_job(app, args).await,
         "get_app_settings" => Ok(crate::commands::get_app_settings_for_ai(app)),
         "update_app_settings" => crate::commands::patch_app_settings_for_ai(app, args),
+        "manage_startup_tasks" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("缺少 action（list/upsert/toggle/delete/run_now）"))?;
+            match action {
+                "list" => {
+                    let tasks = crate::startup_tasks::list_tasks(app)?;
+                    let programs = crate::startup_tasks::list_skill_programs(
+                        &app.state::<crate::AppState>().skills,
+                    );
+                    Ok(json!({ "tasks": tasks, "available_skill_programs": programs }))
+                }
+                "upsert" => {
+                    let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    let existing = if !id.is_empty() {
+                        crate::startup_tasks::load_task(app, &id)?
+                    } else {
+                        None
+                    };
+                    let mut task = existing.unwrap_or_else(|| crate::startup_tasks::StartupTask {
+                        id: String::new(),
+                        name: String::new(),
+                        description: String::new(),
+                        enabled: true,
+                        kind: "skill_program".into(),
+                        skill_name: String::new(),
+                        skill_entry: String::new(),
+                        skill_runtime: "powershell".into(),
+                        skill_args: vec![],
+                        command: String::new(),
+                        shell: "powershell".into(),
+                        workdir: String::new(),
+                        prompt: String::new(),
+                        trigger_mode: "on_boot".into(),
+                        delay_secs: 20,
+                        retry_count: 2,
+                        timeout_secs: 90,
+                        notify_mode: "always".into(),
+                        last_status: String::new(),
+                        last_run_at: None,
+                        last_boot_time: None,
+                        last_summary: String::new(),
+                        last_output: String::new(),
+                        run_count: 0,
+                        created_at: String::new(),
+                        updated_at: String::new(),
+                    });
+                    if let Some(v) = args.get("name").and_then(|v| v.as_str()) { task.name = v.into(); }
+                    if let Some(v) = args.get("description").and_then(|v| v.as_str()) { task.description = v.into(); }
+                    if let Some(v) = args.get("enabled").and_then(|v| v.as_bool()) { task.enabled = v; }
+                    if let Some(v) = args.get("kind").and_then(|v| v.as_str()) { task.kind = v.into(); }
+                    if let Some(v) = args.get("skill_name").and_then(|v| v.as_str()) { task.skill_name = v.into(); }
+                    if let Some(v) = args.get("skill_entry").and_then(|v| v.as_str()) { task.skill_entry = v.into(); }
+                    if let Some(v) = args.get("skill_runtime").and_then(|v| v.as_str()) { task.skill_runtime = v.into(); }
+                    if let Some(arr) = args.get("skill_args").and_then(|v| v.as_array()) {
+                        task.skill_args = arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                    }
+                    if let Some(v) = args.get("command").and_then(|v| v.as_str()) { task.command = v.into(); }
+                    if let Some(v) = args.get("shell").and_then(|v| v.as_str()) { task.shell = v.into(); }
+                    if let Some(v) = args.get("workdir").and_then(|v| v.as_str()) { task.workdir = v.into(); }
+                    if let Some(v) = args.get("prompt").and_then(|v| v.as_str()) { task.prompt = v.into(); }
+                    if let Some(v) = args.get("trigger_mode").and_then(|v| v.as_str()) { task.trigger_mode = v.into(); }
+                    if let Some(v) = args.get("delay_secs").and_then(|v| v.as_u64()) { task.delay_secs = v; }
+                    if let Some(v) = args.get("retry_count").and_then(|v| v.as_u64()) { task.retry_count = v as u32; }
+                    if let Some(v) = args.get("timeout_secs").and_then(|v| v.as_u64()) { task.timeout_secs = v; }
+                    if let Some(v) = args.get("notify_mode").and_then(|v| v.as_str()) { task.notify_mode = v.into(); }
+                    let saved = crate::startup_tasks::save_task(app, task)?;
+                    Ok(json!({ "ok": true, "task": saved }))
+                }
+                "toggle" => {
+                    let id = args.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 id"))?;
+                    let enabled = args.get("enabled").and_then(|v| v.as_bool()).ok_or_else(|| anyhow!("缺少 enabled"))?;
+                    let saved = crate::startup_tasks::toggle_task(app, id, enabled)?;
+                    Ok(json!({ "ok": true, "task": saved }))
+                }
+                "delete" => {
+                    let id = args.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 id"))?;
+                    let deleted = crate::startup_tasks::delete_task(app, id)?;
+                    Ok(json!({ "ok": true, "deleted": deleted, "id": id }))
+                }
+                "run_now" => {
+                    let id = args.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 id"))?;
+                    let status = crate::startup_tasks::trigger_now_async(app, id)?;
+                    Ok(json!({ "ok": true, "id": id, "status": status }))
+                }
+                other => bail!("未知 action: {other}（应为 list / upsert / toggle / delete / run_now）"),
+            }
+        }
         "manage_cloud_mode" => {
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
             match action {

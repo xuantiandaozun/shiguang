@@ -1286,6 +1286,63 @@ pub fn set_floatball_region(app: AppHandle, x: f64, y: f64, w: f64, h: f64, shap
     windows::set_floatball_region(&app, x, y, w, h, &shape)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FloatballState {
+    pub x: i32,
+    pub y: i32,
+    pub mode: String,
+    pub side: String,
+    #[serde(default)]
+    pub y_ratio: Option<f64>,
+    #[serde(default)]
+    pub monitor_name: Option<String>,
+}
+
+const FLOATBALL_STATE_KEY: &str = "floatball_state";
+
+fn save_floatball_state_to_db(db: &crate::db::Db, payload: &FloatballState) -> Result<(), String> {
+    if payload.mode != "ball" && payload.mode != "bar" {
+        return Err(format!("无效悬浮球模式: {}", payload.mode));
+    }
+    if payload.side != "left" && payload.side != "right" {
+        return Err(format!("无效贴边方向: {}", payload.side));
+    }
+    let json = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+    db.set_setting(FLOATBALL_STATE_KEY, &json)
+        .map_err(|e| e.to_string())
+}
+
+fn load_floatball_state_from_db(db: &crate::db::Db) -> Option<FloatballState> {
+    let raw = db.get_setting(FLOATBALL_STATE_KEY).ok().flatten()?;
+    let parsed = serde_json::from_str::<FloatballState>(&raw).ok()?;
+    if (parsed.mode == "ball" || parsed.mode == "bar")
+        && (parsed.side == "left" || parsed.side == "right")
+    {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+/// 读取持久化在 SQLite 中的悬浮球位置与胶囊贴边状态（同步落盘，重启/关机不丢失）
+#[tauri::command]
+pub fn get_floatball_state(state: State<AppState>) -> Option<FloatballState> {
+    load_floatball_state_from_db(&state.db)
+}
+
+/// 立即保存悬浮球位置与胶囊贴边状态到 SQLite
+#[tauri::command]
+pub fn save_floatball_state(state: State<AppState>, payload: FloatballState) -> Result<(), String> {
+    save_floatball_state_to_db(&state.db, &payload)
+}
+
+/// 检测鼠标左键是否仍处于按下状态，防止拖动中途停顿时误触发贴边回弹
+#[tauri::command]
+pub fn is_floatball_pointer_down() -> bool {
+    windows::is_pointer_down()
+}
+
 /// 幂等展示聊天窗（区别于 toggle_chat 的开/关切换），提醒弹窗发消息后调用
 #[tauri::command]
 pub fn show_chat_window(app: AppHandle) {
@@ -2615,6 +2672,45 @@ pub async fn regenerate_chat_message(
     Ok(user_msg.id)
 }
 
+#[tauri::command]
+pub fn list_startup_tasks(app: AppHandle) -> Result<Vec<crate::startup_tasks::StartupTask>, String> {
+    crate::startup_tasks::list_tasks(&app).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_startup_task(
+    app: AppHandle,
+    task: crate::startup_tasks::StartupTask,
+) -> Result<crate::startup_tasks::StartupTask, String> {
+    crate::startup_tasks::save_task(&app, task).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn toggle_startup_task(
+    app: AppHandle,
+    id: String,
+    enabled: bool,
+) -> Result<crate::startup_tasks::StartupTask, String> {
+    crate::startup_tasks::toggle_task(&app, &id, enabled).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_startup_task(app: AppHandle, id: String) -> Result<bool, String> {
+    crate::startup_tasks::delete_task(&app, &id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn run_startup_task_now(app: AppHandle, id: String) -> Result<String, String> {
+    crate::startup_tasks::trigger_now_async(&app, &id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_skill_programs(
+    state: State<'_, AppState>,
+) -> Vec<crate::startup_tasks::SkillProgramOption> {
+    crate::startup_tasks::list_skill_programs(&state.skills)
+}
+
 #[cfg(test)]
 mod llm_profile_tests {
     use super::*;
@@ -2753,5 +2849,47 @@ mod llm_profile_tests {
         let fallback = compose_user_message("看图", &[path], false).unwrap();
         assert!(fallback.contains("read_image"));
         let _ = std::fs::remove_file(&img);
+    }
+
+    #[test]
+    fn floatball_state_roundtrips_in_db_and_validates_fields() {
+        let (db, path) = test_db();
+        assert_eq!(load_floatball_state_from_db(&db), None);
+
+        let bar = FloatballState {
+            x: 2320,
+            y: 420,
+            mode: "bar".into(),
+            side: "right".into(),
+            y_ratio: Some(0.28),
+            monitor_name: Some("\\\\.\\DISPLAY1".into()),
+        };
+        save_floatball_state_to_db(&db, &bar).unwrap();
+        assert_eq!(load_floatball_state_from_db(&db), Some(bar));
+
+        let updated = FloatballState {
+            x: 0,
+            y: 680,
+            mode: "bar".into(),
+            side: "left".into(),
+            y_ratio: Some(0.45),
+            monitor_name: Some("\\\\.\\DISPLAY1".into()),
+        };
+        save_floatball_state_to_db(&db, &updated).unwrap();
+        assert_eq!(load_floatball_state_from_db(&db), Some(updated));
+
+        let bad_mode = FloatballState {
+            x: 100,
+            y: 100,
+            mode: "invalid".into(),
+            side: "left".into(),
+            y_ratio: None,
+            monitor_name: None,
+        };
+        assert!(save_floatball_state_to_db(&db, &bad_mode).is_err());
+
+        // 确保 floatball_state 属于本机状态，不会被云同步到其他设备
+        assert!(!crate::cloud::sync::is_syncable_setting_key(FLOATBALL_STATE_KEY));
+        cleanup(db, &path);
     }
 }
