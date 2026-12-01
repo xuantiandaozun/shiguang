@@ -1,0 +1,226 @@
+[
+  {
+    "name": "manage_cloud_mode",
+    "label": "配置云端模式",
+    "description": "直接管理拾光运行模式与服务端连接（无需操控电脑窗口）：status=查询当前本地/服务端模式与同步状态；connect=直接连接并注册服务端、执行首次同步并切到服务端模式；switch_local=切回本地模式；sync_now=立即双向同步；create_web_login_link=生成带短期 Token（默认有效期 24 小时）的 Web 控制台一键免密访问链接，用户点开即可自动登录。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["status", "connect", "switch_local", "sync_now", "create_web_login_link"],
+          "description": "要执行的云端模式操作"
+        },
+        "server_url": {
+          "type": "string",
+          "description": "action=connect 时的服务端地址，如 http://47.109.155.176:18790 或 https://sg.example.com"
+        },
+        "bootstrap_token": {
+          "type": "string",
+          "description": "action=connect 时的服务端 Bootstrap Token（sg_...）"
+        },
+        "device_name": {
+          "type": "string",
+          "description": "可选：本机设备显示名称"
+        },
+        "initial_strategy": {
+          "type": "string",
+          "enum": ["merge", "push_local", "pull_server"],
+          "description": "action=connect 时的首次同步策略，默认 merge"
+        },
+        "clear_token": {
+          "type": "boolean",
+          "description": "action=switch_local 时是否清除本机保存的服务端 Token，默认 false"
+        },
+        "force_push": {
+          "type": "boolean",
+          "description": "action=sync_now 时是否强制以本机覆盖服务端，默认 false"
+        },
+        "ttl_hours": {
+          "type": "integer",
+          "description": "action=create_web_login_link 时的免密链接有效小时数，默认 24（1 天），最大 168"
+        }
+      },
+      "required": ["action"]
+    }
+  },
+  {
+    "name": "delegate_to_server",
+    "label": "委托服务端执行",
+    "description": "将任务委托给拾光服务端后台 AI 执行，并自动打包继承当前本地会话上下文（压缩摘要 + 近期对话 + 活跃 Skills）。适合长耗时研究、离机后台执行、远程运维、以及需要服务端已同步 CLI（如 aliyun / feishu / ve / gh）的任务；涉及本机 Windows 软件/桌面整理/本机浏览器扩展的任务请留在本地。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "简短任务标题"
+        },
+        "goal": {
+          "type": "string",
+          "description": "明确的任务目标、范围与验收标准"
+        },
+        "model_override": {
+          "type": "string",
+          "description": "可选：覆盖服务端默认模型"
+        }
+      },
+      "required": ["goal"]
+    }
+  },
+  {
+    "name": "await_server_task",
+    "label": "查看服务端任务",
+    "description": "查询或读取指定服务端委托任务的最新状态、消息记录与最终结果。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "description": "服务端委托任务 ID；留空则列出最近任务"
+        }
+      }
+    }
+  },
+  {
+    "name": "reply_server_task",
+    "label": "回复服务端任务",
+    "description": "回复处于 waiting_peer 或 blocked 状态的服务端委托任务，自动附带当前会话自上次同步后的增量上下文。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string",
+          "description": "补充信息、纠偏意见或确认回复"
+        },
+        "approve_checkpoint": {
+          "type": "boolean",
+          "description": "若是检查点审批，true 表示批准，false 表示驳回"
+        }
+      },
+      "required": ["task_id", "message"]
+    }
+  },
+  {
+    "name": "cancel_server_task",
+    "label": "取消服务端任务",
+    "description": "取消正在运行的服务端委托任务。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": ["task_id"]
+    }
+  },
+  {
+    "name": "deploy_shiguang_server",
+    "label": "部署拾光服务端",
+    "description": "借助拾光现有服务器管理能力（SSH/SFTP），在指定的 Linux 服务器上探测环境或一键部署低内存拾光服务端并自动切换至服务端模式。正式部署前须征得用户确认。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["probe", "deploy"],
+          "description": "probe=先探测服务器环境；deploy=执行部署并切模式"
+        },
+        "server_id": {
+          "type": "string",
+          "description": "servers 列表中的目标服务器 ID"
+        },
+        "port": {
+          "type": "integer",
+          "description": "监听端口，默认 18790"
+        },
+        "public_url": {
+          "type": "string",
+          "description": "可选：外部访问地址（含域名/HTTPS）"
+        },
+        "local_binary_path": {
+          "type": "string",
+          "description": "可选：本机预编译的 Linux shiguang-server 路径"
+        },
+        "download_url": {
+          "type": "string",
+          "description": "可选：Linux shiguang-server 下载链接"
+        },
+        "auto_switch_mode": {
+          "type": "boolean",
+          "description": "部署后自动切换至服务端模式，默认 true"
+        }
+      },
+      "required": ["action", "server_id"]
+    }
+  },
+  {
+    "name": "manage_cli_tools",
+    "label": "管理跨端外部 CLI",
+    "description": "查看、探测或在服务端同步安装外部 CLI 工具（如 aliyun / feishu / ve / gh / tccli），以及查看服务端已就绪的 CLI 能力。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["list", "probe", "install_server"]
+        },
+        "tool_id": {
+          "type": "string",
+          "description": "工具 ID，如 aliyun / feishu / ve / gh / tccli"
+        }
+      },
+      "required": ["action"]
+    }
+  },
+  {
+    "name": "manage_scheduled_jobs",
+    "label": "管理双端定时任务",
+    "description": "管理双端定时任务。必须明确区分 execution_target：server（服务端 7×24 执行，如云账单巡检、飞书日报、网页监控）或 local_device（绑定本机执行，如桌面整理、本机软件、本机目录）。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["list", "upsert", "delete", "run_now"]
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "cron_expr": {
+          "type": "string",
+          "description": "5 段 Cron 表达式（分 时 日 月 周），例如 '0 9 * * 1-5'"
+        },
+        "timezone": {
+          "type": "string",
+          "description": "IANA 时区，默认 Asia/Shanghai"
+        },
+        "execution_target": {
+          "type": "string",
+          "enum": ["server", "local_device"],
+          "description": "server=服务端执行；local_device=绑定本机执行"
+        },
+        "misfire_policy": {
+          "type": "string",
+          "enum": ["skip", "run_once_on_online", "notify_missed"]
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": ["action"]
+    }
+  }
+]

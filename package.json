@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "web:build": "vite build --config vite.web.config.ts",
+    "server:dev": "npm run web:build && cargo run --manifest-path server/Cargo.toml --bin shiguang-server",
+    "server:build": "npm run web:build && cargo build --manifest-path server/Cargo.toml --release --bin shiguang-server",
     "preview": "vite preview",
     "test:browser-operations": "node --test scripts/test-page-operations.mjs",
     "test:browser-runtime": "node --test scripts/test-browser-runtime.mjs",

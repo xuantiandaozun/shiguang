@@ -280,7 +280,7 @@ pub struct AutomationWorkflow {
 }
 
 /// 经验证的浏览器操作配方：保存站点特征和声明式动作，不保存任意页面脚本或隐私内容。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserRecipe {
     pub id: i64,
     pub name: String,
@@ -792,6 +792,62 @@ impl Db {
                 "ALTER TABLE todos ADD COLUMN remind_mode TEXT NOT NULL DEFAULT 'notify';",
             )?;
         }
+        if !todo_cols.iter().any(|c| c == "sync_id") {
+            conn.execute_batch("ALTER TABLE todos ADD COLUMN sync_id TEXT NOT NULL DEFAULT '';")?;
+        }
+        {
+            let missing_ids: Vec<i64> = {
+                let mut stmt = conn.prepare("SELECT id FROM todos WHERE sync_id='' OR sync_id IS NULL")?;
+                let rows: Vec<i64> = stmt
+                    .query_map([], |r| r.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                rows
+            };
+            for tid in missing_ids {
+                let sid = uuid::Uuid::new_v4().to_string();
+                let _ = conn.execute("UPDATE todos SET sync_id=?1 WHERE id=?2", params![sid, tid]);
+            }
+        }
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS cloud_sync_meta(
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cloud_sync_outbox(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              namespace TEXT NOT NULL,
+              entity_id TEXT NOT NULL,
+              op TEXT NOT NULL,
+              payload_json TEXT NOT NULL DEFAULT '',
+              updated_at TEXT NOT NULL,
+              UNIQUE(namespace, entity_id)
+            );
+            CREATE TABLE IF NOT EXISTS cloud_cli_tools(
+              id TEXT PRIMARY KEY,
+              spec_json TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cloud_cli_secrets(
+              tool_id TEXT PRIMARY KEY,
+              secrets_json TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cloud_scheduled_jobs(
+              id TEXT PRIMARY KEY,
+              job_json TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cloud_job_runs(
+              id TEXT PRIMARY KEY,
+              job_id TEXT NOT NULL,
+              run_json TEXT NOT NULL,
+              started_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_cloud_job_runs_job ON cloud_job_runs(job_id, started_at DESC);
+            "#,
+        )?;
         // 迁移前的存量消息归入「之前的会话」
         let orphan: i64 = conn.query_row(
             "SELECT COUNT(*) FROM chat_messages WHERE session_id=0",
@@ -1028,6 +1084,7 @@ impl Db {
             params![title, note, due_at, repeat_rule, priority, remind_mode, now_str()],
         )?;
         let id = conn.last_insert_rowid();
+        let _ = conn.execute("UPDATE todos SET sync_id=?1 WHERE id=?2", params![uuid::Uuid::new_v4().to_string(), id]);
         let todo = conn.query_row(
             &format!("SELECT {} FROM todos WHERE id=?1", Self::TODO_COLS),
             params![id],
@@ -3295,6 +3352,305 @@ impl Db {
             params![now_str()],
         )?;
         Ok(())
+    }
+
+    // ---- 服务端模式：同步元数据、Outbox、外部 CLI 与双端定时任务存储 ----
+
+    pub fn list_all_settings(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT key, value FROM settings ORDER BY key ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM settings WHERE key=?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn cloud_meta_get(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM cloud_sync_meta WHERE key=?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn cloud_meta_set(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO cloud_sync_meta(key, value) VALUES(?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn cloud_outbox_put(
+        &self,
+        namespace: &str,
+        entity_id: &str,
+        op: &str,
+        payload_json: &str,
+        updated_at: &str,
+    ) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO cloud_sync_outbox(namespace, entity_id, op, payload_json, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(namespace, entity_id) DO UPDATE SET
+               op=excluded.op, payload_json=excluded.payload_json, updated_at=excluded.updated_at",
+            params![namespace, entity_id, op, payload_json, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn cloud_outbox_list(&self, limit: usize) -> Result<Vec<(i64, String, String, String, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, namespace, entity_id, op, payload_json, updated_at
+             FROM cloud_sync_outbox ORDER BY id ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn cloud_outbox_delete(&self, ids: &[i64]) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        for id in ids {
+            conn.execute("DELETE FROM cloud_sync_outbox WHERE id=?1", params![id])?;
+        }
+        Ok(())
+    }
+
+    pub fn cloud_outbox_count(&self) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("SELECT COUNT(*) FROM cloud_sync_outbox", [], |r| r.get(0))?)
+    }
+
+    pub fn list_todos_with_sync_id(&self) -> Result<Vec<(String, Todo)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT sync_id, id, title, note, due_at, repeat_rule, priority, status, reminded, remind_mode, created_at, done_at
+             FROM todos ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let sid: String = r.get(0)?;
+            Ok((
+                sid,
+                Todo {
+                    id: r.get(1)?,
+                    title: r.get(2)?,
+                    note: r.get(3)?,
+                    due_at: r.get(4)?,
+                    repeat_rule: r.get(5)?,
+                    priority: r.get(6)?,
+                    status: r.get(7)?,
+                    reminded: r.get::<_, i64>(8)? != 0,
+                    remind_mode: r.get(9)?,
+                    created_at: r.get(10)?,
+                    done_at: r.get(11)?,
+                },
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn upsert_todo_by_sync_id(&self, sync_id: &str, t: &Todo) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM todos WHERE sync_id=?1",
+                params![sync_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            conn.execute(
+                "UPDATE todos SET title=?1, note=?2, due_at=?3, repeat_rule=?4, priority=?5, status=?6, reminded=?7, remind_mode=?8, done_at=?9 WHERE id=?10",
+                params![
+                    t.title, t.note, t.due_at, t.repeat_rule, t.priority, t.status,
+                    if t.reminded { 1 } else { 0 }, t.remind_mode, t.done_at, id
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO todos(sync_id, title, note, due_at, repeat_rule, priority, status, reminded, remind_mode, created_at, done_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    sync_id, t.title, t.note, t.due_at, t.repeat_rule, t.priority, t.status,
+                    if t.reminded { 1 } else { 0 }, t.remind_mode, t.created_at, t.done_at
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_todo_by_sync_id(&self, sync_id: &str) -> Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM todos WHERE sync_id=?1", params![sync_id])?;
+        Ok(())
+    }
+
+    pub fn upsert_profile_entry_raw(&self, label: &str, content: &str, updated_at: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO profile_entries(label, content, created_at, updated_at) VALUES(?1, ?2, ?3, ?3)
+             ON CONFLICT(label) DO UPDATE SET content=excluded.content, updated_at=excluded.updated_at",
+            params![label, content, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_profile_entry_by_label(&self, label: &str) -> Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM profile_entries WHERE label=?1", params![label])?;
+        Ok(())
+    }
+
+    pub fn list_all_browser_recipes(&self) -> Result<Vec<BrowserRecipe>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, site_pattern, goal, recipe_json, verification_json, success_count, failure_count, last_used_at, created_at, updated_at
+             FROM browser_recipes ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], browser_recipe_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn upsert_browser_recipe_raw(&self, r: &BrowserRecipe) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO browser_recipes(name, site_pattern, goal, recipe_json, verification_json, success_count, failure_count, last_used_at, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(name) DO UPDATE SET
+               site_pattern=excluded.site_pattern, goal=excluded.goal, recipe_json=excluded.recipe_json,
+               verification_json=excluded.verification_json, updated_at=excluded.updated_at",
+            params![
+                r.name, r.site_pattern, r.goal, r.recipe_json, r.verification_json,
+                r.success_count, r.failure_count, r.last_used_at, r.created_at, r.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_browser_recipe_by_name(&self, name: &str) -> Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM browser_recipes WHERE name=?1", params![name])?;
+        Ok(())
+    }
+
+    pub fn list_cloud_cli_tools(&self) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, spec_json, updated_at FROM cloud_cli_tools ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn save_cloud_cli_tool(&self, id: &str, spec_json: &str, updated_at: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO cloud_cli_tools(id, spec_json, updated_at) VALUES(?1, ?2, ?3)",
+            params![id, spec_json, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_cloud_cli_tool(&self, id: &str) -> Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM cloud_cli_tools WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_cloud_cli_secrets(&self) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT tool_id, secrets_json, updated_at FROM cloud_cli_secrets ORDER BY tool_id ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn get_cloud_cli_secret(&self, tool_id: &str) -> Result<Option<String>> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT secrets_json FROM cloud_cli_secrets WHERE tool_id=?1",
+                params![tool_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn save_cloud_cli_secret(&self, tool_id: &str, secrets_json: &str, updated_at: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO cloud_cli_secrets(tool_id, secrets_json, updated_at) VALUES(?1, ?2, ?3)",
+            params![tool_id, secrets_json, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_cloud_scheduled_jobs(&self) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, job_json, updated_at FROM cloud_scheduled_jobs ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn save_cloud_scheduled_job(&self, id: &str, job_json: &str, updated_at: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO cloud_scheduled_jobs(id, job_json, updated_at) VALUES(?1, ?2, ?3)",
+            params![id, job_json, updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_cloud_scheduled_job(&self, id: &str) -> Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM cloud_scheduled_jobs WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn save_cloud_job_run(&self, id: &str, job_id: &str, run_json: &str, started_at: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO cloud_job_runs(id, job_id, run_json, started_at) VALUES(?1, ?2, ?3, ?4)",
+            params![id, job_id, run_json, started_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_cloud_job_runs(&self, job_id: Option<&str>, limit: usize) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(jid) = job_id {
+            let mut stmt = conn.prepare("SELECT run_json FROM cloud_job_runs WHERE job_id=?1 ORDER BY started_at DESC LIMIT ?2")?;
+            let rows = stmt.query_map(params![jid, limit as i64], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        } else {
+            let mut stmt = conn.prepare("SELECT run_json FROM cloud_job_runs ORDER BY started_at DESC LIMIT ?1")?;
+            let rows = stmt.query_map(params![limit as i64], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        }
     }
 }
 

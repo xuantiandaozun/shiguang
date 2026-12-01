@@ -1,0 +1,58 @@
+{
+  "id": "cloud",
+  "name": "服务端模式",
+  "version": "1.0.0",
+  "description": "拾光服务端模式：一键自部署、全量配置/密钥/Skill 同步、上下文继承任务委托、外部 CLI 同步安装与双端定时任务调度。",
+  "order": 58,
+  "tools": [
+    "tools.json"
+  ],
+  "core_tools": [
+    "manage_cloud_mode"
+  ],
+  "categories": {
+    "cloud": {
+      "label": "服务端模式",
+      "tools": [
+        "manage_cloud_mode",
+        "delegate_to_server",
+        "await_server_task",
+        "reply_server_task",
+        "cancel_server_task",
+        "deploy_shiguang_server",
+        "manage_cli_tools",
+        "manage_scheduled_jobs"
+      ]
+    }
+  },
+  "ui": {
+    "tabs": [
+      {
+        "id": "cloud",
+        "label": "云端模式",
+        "icon": "server",
+        "order": 52,
+        "component": "builtin:CloudTab"
+      }
+    ],
+    "tool_labels": {
+      "manage_cloud_mode": "配置云端模式",
+      "delegate_to_server": "委托服务端执行",
+      "await_server_task": "查看服务端任务",
+      "reply_server_task": "回复服务端任务",
+      "cancel_server_task": "取消服务端任务",
+      "deploy_shiguang_server": "部署拾光服务端",
+      "manage_cli_tools": "管理跨端外部 CLI",
+      "manage_scheduled_jobs": "管理双端定时任务"
+    },
+    "slash_commands": [
+      {
+        "trigger": "server",
+        "label": "server",
+        "description": "携带当前会话上下文将任务委托给拾光服务端后台执行",
+        "kind": "prompt",
+        "prompt": "请调用 delegate_to_server 工具，继承当前会话上下文将以下任务委托给拾光服务端后台执行："
+      }
+    ]
+  }
+}

@@ -727,6 +727,76 @@ export const ipc = {
       newInstance: opts?.newInstance ?? false,
     }),
   removeAppletShortcut: (key: string) => invoke<boolean>("remove_applet_shortcut", { key }),
+
+  // ---- 服务端模式（模式切换、自部署、同步、委托、CLI、双端定时任务） ----
+  cloudGetStatus: () => invoke<CloudStatusSnapshot>("cloud_get_status"),
+  cloudCreateWebLoginLink: (ttlHours = 24) =>
+    invoke<{ url: string; expires_at: string; ttl_hours: number }>("cloud_create_web_login_link", {
+      ttlHours,
+    }),
+  cloudConnectServer: (opts: {
+    serverUrl: string;
+    bootstrapToken: string;
+    deviceName?: string;
+    initialStrategy?: "merge" | "push_local" | "pull_server";
+  }) =>
+    invoke<CloudStatusSnapshot>("cloud_connect_server", {
+      serverUrl: opts.serverUrl,
+      bootstrapToken: opts.bootstrapToken,
+      deviceName: opts.deviceName ?? null,
+      initialStrategy: opts.initialStrategy ?? "merge",
+    }),
+  cloudSwitchLocal: (clearToken = false) =>
+    invoke<CloudStatusSnapshot>("cloud_switch_local", { clearToken }),
+  cloudSyncNow: (forcePush = false) =>
+    invoke<CloudSyncReport>("cloud_sync_now", { forcePush }),
+  cloudProbeDeployTarget: (serverId: string) =>
+    invoke<DeployProbeResult>("cloud_probe_deploy_target", { serverId }),
+  cloudDeployServer: (req: DeployServerRequest) =>
+    invoke<DeployServerResult>("cloud_deploy_server", { req }),
+  cloudListServerTasks: () => invoke<ServerTaskSummary[]>("cloud_list_server_tasks"),
+  cloudGetServerTask: (taskId: string) =>
+    invoke<ServerTaskDetail>("cloud_get_server_task", { taskId }),
+  cloudDelegateSessionTask: (sessionId: number, title: string, goal: string) =>
+    invoke<ServerTaskSummary>("cloud_delegate_session_task", { sessionId, title, goal }),
+  cloudReplyServerTask: (
+    taskId: string,
+    message: string,
+    sessionId?: number,
+    approveCheckpoint?: boolean
+  ) =>
+    invoke<void>("cloud_reply_server_task", {
+      taskId,
+      message,
+      sessionId: sessionId ?? null,
+      approveCheckpoint: approveCheckpoint ?? null,
+    }),
+  cloudCancelServerTask: (taskId: string) =>
+    invoke<boolean>("cloud_cancel_server_task", { taskId }),
+  cloudListCliTools: () => invoke<CliOverview>("cloud_list_cli_tools"),
+  cloudSaveCliTool: (spec: CliToolSpec) =>
+    invoke<CliToolSpec>("cloud_save_cli_tool", { spec }),
+  cloudSyncCliSecrets: (
+    toolId: string,
+    envValues: Record<string, string>,
+    captureLocalFiles = true
+  ) =>
+    invoke<unknown>("cloud_sync_cli_secrets", {
+      toolId,
+      envValues,
+      captureLocalFiles,
+    }),
+  cloudInstallServerCli: (toolId: string) =>
+    invoke<CliInstallResult>("cloud_install_server_cli", { toolId }),
+  cloudProbeCli: (toolId: string) =>
+    invoke<{ local: CliRuntimeStatus; server: CliRuntimeStatus | null }>("cloud_probe_cli", { toolId }),
+  cloudListScheduledJobs: () => invoke<ScheduledJobsView>("cloud_list_scheduled_jobs"),
+  cloudSaveScheduledJob: (job: ScheduledJob) =>
+    invoke<ScheduledJob>("cloud_save_scheduled_job", { job }),
+  cloudDeleteScheduledJob: (jobId: string) =>
+    invoke<void>("cloud_delete_scheduled_job", { jobId }),
+  cloudRunScheduledJobNow: (jobId: string) =>
+    invoke<string>("cloud_run_scheduled_job_now", { jobId }),
 };
 
 export interface AppletEntry {
@@ -894,3 +964,182 @@ export interface RemoteTask {
   id: string; server_id: string; server_name: string; kind: string; status: string; bytes: number; exit_code: number | null; error: string | null; started_at: string; finished_at: string | null; log_path: string;
 }
 export interface RemoteTaskView { task: RemoteTask; output: string; output_offset: number; next_offset: number; has_more: boolean; }
+
+export interface CloudHealthResponse {
+  status: string;
+  server_id: string;
+  version: string;
+  uptime_secs: number;
+  memory_rss_kb: number | null;
+  active_tasks: number;
+  connected_devices: number;
+}
+
+export interface CloudModeConfig {
+  app_mode: "local" | "server";
+  server_url: string;
+  device_id: string;
+  device_name: string;
+  device_token: string;
+  server_id: string;
+  auto_sync: boolean;
+  last_pulled_rev: number;
+  last_synced_at: string;
+}
+
+export interface CloudStatusSnapshot {
+  config: CloudModeConfig;
+  connected: boolean;
+  pending_outbox: number;
+  last_error: string | null;
+  server_health: CloudHealthResponse | null;
+}
+
+export interface CloudSyncReport {
+  pushed: number;
+  pulled: number;
+  conflicts: number;
+  latest_rev: number;
+}
+
+export interface DeployProbeResult {
+  server_id: string;
+  server_name: string;
+  host: string;
+  os: string;
+  arch: string;
+  mem_total_mb: number;
+  has_systemd: boolean;
+  has_cargo: boolean;
+  suggested_url: string;
+}
+
+export interface DeployServerRequest {
+  server_id: string;
+  port: number;
+  public_url: string;
+  local_binary_path: string;
+  download_url: string;
+  auto_switch_mode: boolean;
+}
+
+export interface DeployServerResult {
+  server_url: string;
+  bootstrap_token: string;
+  switched_to_server_mode: boolean;
+  steps_log: string[];
+}
+
+export interface ServerTaskSummary {
+  id: string;
+  title: string;
+  goal: string;
+  origin_device_id: string;
+  origin_session_id: number;
+  status: string;
+  question?: string | null;
+  result?: string | null;
+  last_msg_id: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ServerTaskDetail {
+  task: ServerTaskSummary;
+  messages: { id: number; task_id: string; role: string; content: string; meta_json: string; created_at: string }[];
+  checkpoint?: Record<string, unknown> | null;
+}
+
+export interface CliConfigFileMapping {
+  key: string;
+  win_path: string;
+  linux_path: string;
+}
+
+export interface CliToolSpec {
+  id: string;
+  name: string;
+  binary: string;
+  description: string;
+  sync_to_server: boolean;
+  install_strategy: "builtin_recipe" | "github_release" | "npm" | "uv_tool" | "custom_script";
+  recipe: string;
+  package_name: string;
+  github_repo: string;
+  custom_linux_cmd: string;
+  custom_win_cmd: string;
+  auth_mode: "none" | "env_vars" | "config_files" | "env_and_files" | "oauth_device";
+  env_keys: string[];
+  config_files: CliConfigFileMapping[];
+  verify_cmd: string;
+  auth_check_cmd: string;
+  updated_at: string;
+}
+
+export interface CliRuntimeStatus {
+  tool_id: string;
+  host_kind: "server" | "local";
+  installed: boolean;
+  version: string;
+  auth_ok: boolean;
+  message: string;
+  checked_at: string;
+}
+
+export interface CliOverview {
+  specs: CliToolSpec[];
+  local_statuses: CliRuntimeStatus[];
+  server_statuses: CliRuntimeStatus[];
+  configured_secret_keys: Record<string, string[]>;
+}
+
+export interface CliInstallResult {
+  tool_id: string;
+  success: boolean;
+  stdout: string;
+  stderr: string;
+  status: CliRuntimeStatus;
+}
+
+export interface ScheduledJob {
+  id: string;
+  name: string;
+  description: string;
+  prompt: string;
+  cron_expr: string;
+  timezone: string;
+  execution_target: "server" | "local_device";
+  target_device_id?: string | null;
+  target_device_name?: string | null;
+  required_capabilities: string[];
+  misfire_policy: "skip" | "run_once_on_online" | "notify_missed";
+  notify_policy: "silent" | "on_failure" | "always_desktop" | "webhook";
+  webhook_url?: string | null;
+  enabled: boolean;
+  run_count: number;
+  last_run_at?: string | null;
+  next_run_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface JobRunRecord {
+  id: string;
+  job_id: string;
+  job_name: string;
+  runner_type: "server" | "local_device";
+  device_id: string;
+  status: string;
+  summary: string;
+  output: string;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface ScheduledJobsView {
+  current_device_id: string;
+  current_device_name: string;
+  app_mode: string;
+  jobs: ScheduledJob[];
+  runs: JobRunRecord[];
+}

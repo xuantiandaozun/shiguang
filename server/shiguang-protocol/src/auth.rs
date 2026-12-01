@@ -1,0 +1,72 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterDeviceRequest {
+    pub bootstrap_token: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub arch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterDeviceResponse {
+    pub device_id: String,
+    pub device_token: String,
+    pub server_id: String,
+    pub server_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebLoginRequest {
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebLoginResponse {
+    pub session_token: String,
+    pub server_id: String,
+    pub server_version: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWebLinkTokenRequest {
+    /// 有效期（小时），默认 24（1 天），范围 1..=168
+    #[serde(default = "default_web_token_ttl_hours")]
+    pub ttl_hours: u64,
+}
+
+fn default_web_token_ttl_hours() -> u64 {
+    24
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWebLinkTokenResponse {
+    pub token: String,
+    pub expires_at: String,
+    pub ttl_hours: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub arch: String,
+    pub online: bool,
+    pub last_seen_at: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub server_id: String,
+    pub version: String,
+    pub uptime_secs: u64,
+    pub memory_rss_kb: Option<u64>,
+    pub active_tasks: usize,
+    pub connected_devices: usize,
+}

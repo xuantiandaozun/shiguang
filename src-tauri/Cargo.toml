@@ -67,6 +67,8 @@ ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 flate2 = "1"
 tar = "0.4"
+hex = "0.4"
+shiguang-protocol = { path = "../server/shiguang-protocol" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [

@@ -7,5 +7,7 @@ src-tauri/src-tauri/target-alt
 src-tauri/gen
 src-tauri/binaries
 src-tauri/resources/browser-extension.zip
+server/target
+shiguang-data
 *.log
 .DS_Store

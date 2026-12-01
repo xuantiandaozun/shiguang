@@ -1,0 +1,937 @@
+use crate::cli_mgr::CliManager;
+use crate::crypto::sha256_hex;
+use crate::llm::{resolve_llm_config, stream_chat_completion};
+use crate::store::{now_iso, Store};
+use anyhow::Result;
+use serde_json::{json, Value};
+use shiguang_protocol::*;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{broadcast, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+pub struct AgentRuntime {
+    pub store: Arc<Store>,
+    pub cli: Arc<CliManager>,
+    pub http: reqwest::Client,
+    pub ws_tx: broadcast::Sender<WsServerEvent>,
+    slots: Arc<Semaphore>,
+    cancels: Mutex<HashMap<String, CancellationToken>>,
+}
+
+impl AgentRuntime {
+    pub fn new(
+        store: Arc<Store>,
+        cli: Arc<CliManager>,
+        ws_tx: broadcast::Sender<WsServerEvent>,
+        max_concurrent_tasks: usize,
+    ) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(180))
+            .build()
+            .expect("init reqwest client");
+        Self {
+            store,
+            cli,
+            http,
+            ws_tx,
+            slots: Arc::new(Semaphore::new(max_concurrent_tasks)),
+            cancels: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn active_task_count(&self) -> usize {
+        self.cancels.lock().unwrap().len()
+    }
+
+    pub fn cancel_task(&self, task_id: &str) -> bool {
+        if let Some(tok) = self.cancels.lock().unwrap().remove(task_id) {
+            tok.cancel();
+            let _ = self.store.save_task_state(
+                task_id,
+                "cancelled",
+                None,
+                Some("任务已被用户取消"),
+                None,
+                None,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn spawn_delegated_task(self: &Arc<Self>, task_id: String) {
+        let rt = self.clone();
+        let cancel = CancellationToken::new();
+        self.cancels
+            .lock()
+            .unwrap()
+            .insert(task_id.clone(), cancel.clone());
+        tokio::spawn(async move {
+            let permit = tokio::select! {
+                _ = cancel.cancelled() => return,
+                p = rt.slots.clone().acquire_owned() => p.ok(),
+            };
+            let Some(_permit) = permit else {
+                rt.cancels.lock().unwrap().remove(&task_id);
+                return;
+            };
+            if let Err(e) = rt.run_delegated_task(&task_id, &cancel).await {
+                if !cancel.is_cancelled() {
+                    let msg = e.to_string();
+                    let _ = rt.store.save_task_state(
+                        &task_id,
+                        "error",
+                        None,
+                        Some(&msg),
+                        None,
+                        None,
+                    );
+                    let _ = rt
+                        .store
+                        .append_task_message(&task_id, "system", &format!("执行失败：{msg}"), "{}");
+                    if let Ok((task, _, _, _, _)) = rt.store.load_task_runtime(&task_id) {
+                        let _ = rt.ws_tx.send(WsServerEvent::TaskUpdated {
+                            task_id: task.id,
+                            origin_device_id: task.origin_device_id,
+                            origin_session_id: task.origin_session_id,
+                            status: "error".into(),
+                            summary: msg,
+                        });
+                    }
+                }
+            }
+            rt.cancels.lock().unwrap().remove(&task_id);
+        });
+    }
+
+    async fn run_delegated_task(&self, task_id: &str, cancel: &CancellationToken) -> Result<()> {
+        let (task, snapshot, policy, model_override, mut model_msgs) =
+            self.store.load_task_runtime(task_id)?;
+        let llm_cfg = resolve_llm_config(
+            &self.store,
+            if model_override.is_empty() {
+                None
+            } else {
+                Some(model_override.as_str())
+            },
+        )?;
+
+        self.store
+            .save_task_state(task_id, "running", None, None, None, None)?;
+        let _ = self.ws_tx.send(WsServerEvent::TaskUpdated {
+            task_id: task.id.clone(),
+            origin_device_id: task.origin_device_id.clone(),
+            origin_session_id: task.origin_session_id,
+            status: "running".into(),
+            summary: format!("开始执行：{}", task.title),
+        });
+
+        if model_msgs.is_empty() {
+            model_msgs.push(json!({
+                "role": "system",
+                "content": self.build_system_prompt(true, snapshot.as_ref())
+            }));
+            if let Some(ref snap) = snapshot {
+                model_msgs.push(json!({
+                    "role": "user",
+                    "content": render_context_snapshot(snap, &task.goal)
+                }));
+            } else {
+                model_msgs.push(json!({
+                    "role": "user",
+                    "content": format!("任务目标：\n{}", task.goal)
+                }));
+            }
+        }
+
+        let tools = server_tool_definitions(true, &policy);
+        let max_rounds = policy.max_rounds.clamp(1, 50);
+
+        for _round in 0..max_rounds {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let ws_tx = self.ws_tx.clone();
+            let tid = task_id.to_string();
+            let resp = stream_chat_completion(
+                &self.http,
+                &llm_cfg,
+                &model_msgs,
+                Some(&tools),
+                |kind, text| {
+                    let _ = ws_tx.send(WsServerEvent::TaskStreamDelta {
+                        task_id: tid.clone(),
+                        kind: kind.to_string(),
+                        text: text.to_string(),
+                    });
+                },
+            )
+            .await?;
+
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+
+            if resp.tool_calls.is_empty() {
+                let final_text = resp.content.trim().to_string();
+                let mut msg = json!({ "role": "assistant", "content": final_text });
+                if !resp.reasoning.is_empty() {
+                    msg["reasoning_content"] = json!(resp.reasoning);
+                }
+                model_msgs.push(msg);
+                self.store
+                    .append_task_message(task_id, "assistant", &final_text, "{}")?;
+                self.store.save_task_state(
+                    task_id,
+                    "complete",
+                    None,
+                    Some(&final_text),
+                    None,
+                    Some(&model_msgs),
+                )?;
+                let _ = self.ws_tx.send(WsServerEvent::TaskUpdated {
+                    task_id: task.id.clone(),
+                    origin_device_id: task.origin_device_id.clone(),
+                    origin_session_id: task.origin_session_id,
+                    status: "complete".into(),
+                    summary: final_text.chars().take(400).collect(),
+                });
+                return Ok(());
+            }
+
+            let tc_json: Vec<Value> = resp
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": { "name": c.name, "arguments": c.arguments }
+                    })
+                })
+                .collect();
+            let mut assistant_msg = json!({
+                "role": "assistant",
+                "content": resp.content,
+                "tool_calls": tc_json
+            });
+            if !resp.reasoning.is_empty() {
+                assistant_msg["reasoning_content"] = json!(resp.reasoning);
+            }
+            model_msgs.push(assistant_msg);
+
+            for call in &resp.tool_calls {
+                let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
+                // 检查点或向本地追问：暂停任务并通知桌面端与 Web 端
+                if call.name == "ask_peer" || call.name == "report_checkpoint" {
+                    let question = args
+                        .get("question")
+                        .or_else(|| args.get("summary"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("需要你确认后继续")
+                        .to_string();
+                    self.store.append_task_message(
+                        task_id,
+                        "assistant",
+                        &format!("[等待回复] {question}"),
+                        &json!({ "tool": call.name, "call_id": call.id }).to_string(),
+                    )?;
+                    self.store.save_task_state(
+                        task_id,
+                        "waiting_peer",
+                        Some(&question),
+                        None,
+                        Some(&args),
+                        Some(&model_msgs),
+                    )?;
+                    let _ = self.ws_tx.send(WsServerEvent::TaskNeedsPeer {
+                        task_id: task.id.clone(),
+                        origin_device_id: task.origin_device_id.clone(),
+                        origin_session_id: task.origin_session_id,
+                        question: question.clone(),
+                        checkpoint: Some(args),
+                    });
+                    return Ok(());
+                }
+
+                let _ = self.ws_tx.send(WsServerEvent::TaskStreamDelta {
+                    task_id: task_id.to_string(),
+                    kind: "tool".into(),
+                    text: format!("调用工具: {}", call.name),
+                });
+                let result_str = self.execute_server_tool(&call.name, &args).await;
+                self.store.append_task_message(
+                    task_id,
+                    "tool",
+                    &result_str.chars().take(2000).collect::<String>(),
+                    &json!({ "tool": call.name }).to_string(),
+                )?;
+                model_msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": result_str
+                }));
+            }
+
+            self.store
+                .save_task_state(task_id, "running", None, None, None, Some(&model_msgs))?;
+        }
+
+        let summary = "已达到服务端最大工具轮次，请查看中间过程或补充指令继续。";
+        self.store.save_task_state(
+            task_id,
+            "blocked",
+            Some(summary),
+            Some(summary),
+            None,
+            Some(&model_msgs),
+        )?;
+        let _ = self.ws_tx.send(WsServerEvent::TaskUpdated {
+            task_id: task.id,
+            origin_device_id: task.origin_device_id,
+            origin_session_id: task.origin_session_id,
+            status: "blocked".into(),
+            summary: summary.into(),
+        });
+        Ok(())
+    }
+
+    /// 收到桌面端或 Web 端对 `waiting_peer` 任务的回复后，将回复（含可选增量消息）塞回模型对话并重新拉起执行。
+    pub fn resume_delegated_task(self: &Arc<Self>, task_id: &str, req: &ReplyServerTaskRequest) -> Result<()> {
+        let (task, _, _, _, mut model_msgs) = self.store.load_task_runtime(task_id)?;
+        let mut combined_reply = String::new();
+        if !req.delta_messages.is_empty() {
+            combined_reply.push_str("【原会话新增上下文】\n");
+            let mut max_id = task.last_msg_id;
+            for m in &req.delta_messages {
+                if m.msg_id > max_id {
+                    max_id = m.msg_id;
+                }
+                combined_reply.push_str(&format!("- {}: {}\n", m.role, m.content));
+            }
+            let _ = self.store.update_task_last_msg_id(task_id, max_id);
+            combined_reply.push('\n');
+        }
+        if let Some(approved) = req.approve_checkpoint {
+            combined_reply.push_str(if approved {
+                "【检查点已批准】\n"
+            } else {
+                "【检查点被驳回/需调整】\n"
+            });
+        }
+        combined_reply.push_str(req.message.trim());
+
+        // 若上一条 assistant 挂着未回应的 ask_peer / report_checkpoint tool_call，则用 tool 角色闭合
+        let pending_call_id = model_msgs
+            .last()
+            .and_then(|m| m.get("tool_calls"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|c| c.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(call_id) = pending_call_id {
+            model_msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": combined_reply
+            }));
+        } else {
+            model_msgs.push(json!({
+                "role": "user",
+                "content": combined_reply
+            }));
+        }
+
+        self.store
+            .append_task_message(task_id, "user", &combined_reply, "{}")?;
+        self.store.save_task_state(
+            task_id,
+            "queued",
+            None,
+            None,
+            None,
+            Some(&model_msgs),
+        )?;
+        self.spawn_delegated_task(task_id.to_string());
+        Ok(())
+    }
+
+    /// Web 端直连对话（独立于桌面本地聊天库），通过 channel 输出 SSE 事件。
+    pub async fn run_direct_chat(
+        &self,
+        session_id: &str,
+        user_content: &str,
+        model_override: Option<&str>,
+        sse_tx: tokio::sync::mpsc::Sender<Value>,
+    ) -> Result<()> {
+        self.store
+            .append_chat_message(session_id, "user", user_content, "")?;
+        let llm_cfg = resolve_llm_config(&self.store, model_override)?;
+        let history = self.store.load_chat_messages(session_id, 40)?;
+
+        let mut model_msgs = vec![json!({
+            "role": "system",
+            "content": self.build_system_prompt(false, None)
+        })];
+        for m in history {
+            model_msgs.push(json!({
+                "role": m.role,
+                "content": m.content
+            }));
+        }
+
+        let policy = ServerExecutionPolicy::default();
+        let tools = server_tool_definitions(false, &policy);
+        let mut final_content = String::new();
+        let mut final_reasoning = String::new();
+
+        for _ in 0..16 {
+            let tx_clone = sse_tx.clone();
+            let resp = stream_chat_completion(
+                &self.http,
+                &llm_cfg,
+                &model_msgs,
+                Some(&tools),
+                |kind, text| {
+                    let _ = tx_clone.try_send(json!({ "type": kind, "text": text }));
+                },
+            )
+            .await?;
+
+            if !resp.reasoning.is_empty() {
+                final_reasoning.push_str(&resp.reasoning);
+            }
+            if resp.tool_calls.is_empty() {
+                final_content = resp.content;
+                break;
+            }
+
+            let tc_json: Vec<Value> = resp
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": { "name": c.name, "arguments": c.arguments }
+                    })
+                })
+                .collect();
+            let mut assistant_msg = json!({
+                "role": "assistant",
+                "content": resp.content,
+                "tool_calls": tc_json
+            });
+            if !resp.reasoning.is_empty() {
+                assistant_msg["reasoning_content"] = json!(resp.reasoning);
+            }
+            model_msgs.push(assistant_msg);
+
+            for call in &resp.tool_calls {
+                let _ = sse_tx
+                    .send(json!({ "type": "tool", "name": call.name, "status": "running" }))
+                    .await;
+                let args: Value =
+                    serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
+                let res = self.execute_server_tool(&call.name, &args).await;
+                let _ = sse_tx
+                    .send(json!({
+                        "type": "tool",
+                        "name": call.name,
+                        "status": "done",
+                        "preview": res.chars().take(240).collect::<String>()
+                    }))
+                    .await;
+                model_msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": res
+                }));
+            }
+        }
+
+        self.store
+            .append_chat_message(session_id, "assistant", &final_content, &final_reasoning)?;
+        let _ = sse_tx
+            .send(json!({ "type": "done", "content": final_content }))
+            .await;
+        Ok(())
+    }
+
+    /// 供服务端 7×24 定时任务调度器调用
+    pub async fn run_scheduled_prompt(&self, job: &ScheduledJob) -> (String, String, String) {
+        let llm_cfg = match resolve_llm_config(&self.store, None) {
+            Ok(c) => c,
+            Err(e) => return ("error".into(), e.to_string(), e.to_string()),
+        };
+        let mut model_msgs = vec![
+            json!({
+                "role": "system",
+                "content": self.build_system_prompt(false, None)
+            }),
+            json!({
+                "role": "user",
+                "content": format!(
+                    "【服务端定时任务触发】\n任务名：{}\n说明：{}\n请直接执行并输出简明中文结果摘要：\n{}",
+                    job.name, job.description, job.prompt
+                )
+            }),
+        ];
+        let policy = ServerExecutionPolicy::default();
+        let tools = server_tool_definitions(false, &policy);
+        let mut transcript = Vec::new();
+
+        for _ in 0..16 {
+            let resp = match stream_chat_completion(
+                &self.http,
+                &llm_cfg,
+                &model_msgs,
+                Some(&tools),
+                |_, _| {},
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = e.to_string();
+                    return ("error".into(), msg.clone(), msg);
+                }
+            };
+            if resp.tool_calls.is_empty() {
+                let text = resp.content.trim().to_string();
+                let summary: String = text.chars().take(320).collect();
+                transcript.push(text.clone());
+                return ("success".into(), summary, transcript.join("\n\n"));
+            }
+            let tc_json: Vec<Value> = resp
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": { "name": c.name, "arguments": c.arguments }
+                    })
+                })
+                .collect();
+            model_msgs.push(json!({
+                "role": "assistant",
+                "content": resp.content,
+                "tool_calls": tc_json
+            }));
+            for call in &resp.tool_calls {
+                let args: Value =
+                    serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
+                let res = self.execute_server_tool(&call.name, &args).await;
+                transcript.push(format!(
+                    "[工具 {}]\n{}",
+                    call.name,
+                    res.chars().take(1200).collect::<String>()
+                ));
+                model_msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": res
+                }));
+            }
+        }
+        (
+            "error".into(),
+            "定时任务超出最大工具轮次".into(),
+            transcript.join("\n\n"),
+        )
+    }
+
+    fn build_system_prompt(&self, is_delegation: bool, snapshot: Option<&SessionContextSnapshot>) -> String {
+        let mut prompt = String::from(
+            "你是「拾光（ShiGuang）」服务端常驻 AI 助手，运行在用户自部署的个人服务器上。\n\
+             你能直接使用用户同步到服务端的模型配置、Skills、服务器清单与外部 CLI 工具（如 aliyun / lark-cli / ve / gh 等）。\n\
+             工作原则：\n\
+             1. 回复简洁、结构化、先给结论再给细节；\n\
+             2. 调用外部 CLI 时直接通过 `server_shell` 执行，服务端已自动注入同步后的 PATH 与加密凭据环境变量；\n\
+             3. 沉淀可复用经验时可用 `create_skill`，它会自动同步回用户的本地拾光。\n",
+        );
+        if is_delegation {
+            prompt.push_str(
+                "\n当前处于【委托执行模式】：你正在执行来自用户桌面拾光的委托任务，并已继承原会话上下文。\n\
+                 如遇高风险操作（删除线上数据/付费变更）或缺少仅存在于用户本机的信息，请调用 `ask_peer` 或 `report_checkpoint` 暂停并向用户/桌面拾光询问，不要猜测。\n",
+            );
+        }
+
+        // 注入可用外部 Skills 目录
+        if let Ok(rows) = self.store.list_namespace_active(SyncNamespace::Skills) {
+            let enabled: Vec<String> = rows
+                .into_iter()
+                .filter_map(|(_, v, _)| serde_json::from_value::<SkillSyncManifest>(v).ok())
+                .filter(|m| m.enabled && !m.internal_only)
+                .map(|m| m.name)
+                .collect();
+            if !enabled.is_empty() {
+                prompt.push_str(&format!(
+                    "\n已同步的可用 Skills（需要时用 `load_skill` 读取正文）：{}\n",
+                    enabled.join("、")
+                ));
+            }
+        }
+
+        // 注入服务端 CLI 状态摘要
+        if let Ok(statuses) = self.store.list_cli_status() {
+            let server_clis: Vec<String> = statuses
+                .into_iter()
+                .filter(|s| s.host_kind == "server" && s.installed)
+                .map(|s| {
+                    format!(
+                        "{}({})",
+                        s.tool_id,
+                        if s.auth_ok { "已鉴权" } else { "未鉴权" }
+                    )
+                })
+                .collect();
+            if !server_clis.is_empty() {
+                prompt.push_str(&format!(
+                    "服务端已就绪的外部 CLI：{}\n",
+                    server_clis.join("、")
+                ));
+            }
+        }
+
+        if let Some(snap) = snapshot {
+            if !snap.active_skills.is_empty() {
+                prompt.push_str(&format!(
+                    "原会话推荐关注的 Skills：{}\n",
+                    snap.active_skills.join("、")
+                ));
+            }
+        }
+
+        prompt
+    }
+
+    async fn execute_server_tool(&self, name: &str, args: &Value) -> String {
+        match name {
+            "server_shell" => {
+                let cmd = args.get("command").and_then(Value::as_str).unwrap_or("").trim();
+                if cmd.is_empty() {
+                    return "错误：command 不能为空".into();
+                }
+                let envs = self.cli.materialize_secrets(&self.store).unwrap_or_default();
+                let (ok, stdout, stderr) = self.cli.run_shell(cmd, &envs).await;
+                let mut out = format!("exit_ok: {ok}\n");
+                if !stdout.trim().is_empty() {
+                    out.push_str("stdout:\n");
+                    out.push_str(&stdout.chars().take(6000).collect::<String>());
+                    out.push('\n');
+                }
+                if !stderr.trim().is_empty() {
+                    out.push_str("stderr:\n");
+                    out.push_str(&stderr.chars().take(2000).collect::<String>());
+                }
+                out
+            }
+            "web_fetch" => {
+                let url = args.get("url").and_then(Value::as_str).unwrap_or("").trim();
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    return "错误：url 必须以 http:// 或 https:// 开头".into();
+                }
+                match self.http.get(url).send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let text = resp.text().await.unwrap_or_default();
+                        let stripped = strip_html_tags(&text);
+                        format!(
+                            "HTTP {status}\n{}",
+                            stripped.chars().take(8000).collect::<String>()
+                        )
+                    }
+                    Err(e) => format!("抓取失败: {e}"),
+                }
+            }
+            "load_skill" => {
+                let skill_name = args.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                if skill_name.is_empty() || skill_name.contains("..") || skill_name.contains('/') {
+                    return "错误：无效的技能名称".into();
+                }
+                let _ = self.store.materialize_skills();
+                let path = self.store.data_dir().join("skills").join(skill_name).join("SKILL.md");
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => format!("<skill_content name=\"{skill_name}\">\n{content}\n</skill_content>"),
+                    Err(_) => format!("未找到已同步的技能 `{skill_name}`"),
+                }
+            }
+            "create_skill" => {
+                let skill_name = args.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+                if skill_name.is_empty() || skill_name.contains("..") || skill_name.contains('/') {
+                    return "错误：技能名称不合法".into();
+                }
+                let bytes = content.as_bytes();
+                let hash = sha256_hex(bytes);
+                if let Err(e) = self.store.put_blob(&hash, bytes) {
+                    return format!("写入技能文件失败: {e}");
+                }
+                let now = now_iso();
+                let manifest = SkillSyncManifest {
+                    name: skill_name.to_string(),
+                    enabled: true,
+                    synced_from: "server".into(),
+                    internal_only: false,
+                    files: vec![SkillFileEntry {
+                        rel_path: "SKILL.md".into(),
+                        sha256: hash,
+                        size: bytes.len() as u64,
+                    }],
+                    updated_at: now.clone(),
+                };
+                let push_req = SyncPushRequest {
+                    device_id: "server".into(),
+                    force_overwrite: true,
+                    mutations: vec![SyncMutation {
+                        namespace: SyncNamespace::Skills,
+                        entity_id: skill_name.to_string(),
+                        op: SyncOp::Upsert,
+                        payload: serde_json::to_value(&manifest).ok(),
+                        updated_at: now,
+                    }],
+                };
+                match self.store.push_mutations(&push_req) {
+                    Ok((resp, dirty)) => {
+                        let _ = self.store.materialize_skills();
+                        let _ = self.ws_tx.send(WsServerEvent::SyncDirty {
+                            latest_rev: resp.latest_rev,
+                            namespaces: dirty,
+                            source_device_id: "server".into(),
+                        });
+                        format!("已创建技能 `{skill_name}` 并自动加入同步队列（rev={}）", resp.latest_rev)
+                    }
+                    Err(e) => format!("同步新技能失败: {e}"),
+                }
+            }
+            "list_cli_tools" => {
+                let specs = self.cli.load_specs(&self.store);
+                let statuses = self.store.list_cli_status().unwrap_or_default();
+                let rows: Vec<Value> = specs
+                    .into_iter()
+                    .map(|s| {
+                        let st = statuses
+                            .iter()
+                            .find(|x| x.tool_id == s.id && x.host_kind == "server");
+                        json!({
+                            "id": s.id,
+                            "name": s.name,
+                            "binary": s.binary,
+                            "installed": st.map(|x| x.installed).unwrap_or(false),
+                            "auth_ok": st.map(|x| x.auth_ok).unwrap_or(false),
+                            "version": st.map(|x| x.version.clone()).unwrap_or_default(),
+                        })
+                    })
+                    .collect();
+                serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+            }
+            "install_cli_tool" => {
+                let tool_id = args.get("tool_id").and_then(Value::as_str).unwrap_or("").trim();
+                match self.cli.install_tool(&self.store, tool_id).await {
+                    Ok(res) => {
+                        let _ = self.ws_tx.send(WsServerEvent::CliStatusUpdated {
+                            status: res.status.clone(),
+                        });
+                        serde_json::to_string_pretty(&res).unwrap_or_default()
+                    }
+                    Err(e) => format!("安装 CLI 失败: {e}"),
+                }
+            }
+            "list_synced_servers" => {
+                match self.store.list_namespace_active(SyncNamespace::Servers) {
+                    Ok(rows) => {
+                        let masked: Vec<Value> = rows
+                            .into_iter()
+                            .filter_map(|(id, val, _)| {
+                                let srv = val.get("server")?;
+                                Some(json!({
+                                    "id": id,
+                                    "name": srv.get("name"),
+                                    "host": srv.get("host"),
+                                    "port": srv.get("port"),
+                                    "username": srv.get("username"),
+                                    "group": srv.get("group"),
+                                }))
+                            })
+                            .collect();
+                        serde_json::to_string_pretty(&masked).unwrap_or_else(|_| "[]".into())
+                    }
+                    Err(e) => format!("读取服务器列表失败: {e}"),
+                }
+            }
+            other => format!("未知服务端工具: {other}"),
+        }
+    }
+}
+
+fn render_context_snapshot(snap: &SessionContextSnapshot, goal: &str) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "【来自设备 {} · 会话 #{}（{}）的上下文继承】\n",
+        snap.origin_device_id, snap.origin_session_id, snap.session_title
+    ));
+    if let Some(ref summary) = snap.compacted_summary {
+        if !summary.trim().is_empty() {
+            out.push_str("\n## 历史压缩摘要\n");
+            out.push_str(summary.trim());
+            out.push('\n');
+        }
+    }
+    if let Some(ref ws) = snap.workspace_hint {
+        out.push_str(&format!("\n## 关联项目说明（{}）\n{}\n", ws.name, ws.summary));
+    }
+    if !snap.recent_messages.is_empty() {
+        out.push_str("\n## 近期对话记录\n");
+        for m in &snap.recent_messages {
+            out.push_str(&format!("- [{}] {}\n", m.role, m.content));
+            if let Some(ref ts) = m.tool_summary {
+                if !ts.trim().is_empty() {
+                    out.push_str(&format!("  (工具过程摘要: {})\n", ts.trim()));
+                }
+            }
+        }
+    }
+    if !snap.attachments.is_empty() {
+        out.push_str("\n## 附带文本资料\n");
+        for a in &snap.attachments {
+            if let Some(ref t) = a.text_content {
+                out.push_str(&format!("### {}\n{}\n", a.name, t.chars().take(4000).collect::<String>()));
+            }
+        }
+    }
+    out.push_str("\n## 本次委托目标\n");
+    out.push_str(goal);
+    out
+}
+
+fn strip_html_tags(raw: &str) -> String {
+    let re = regex::Regex::new(r"(?is)<(script|style)[^>]*>.*?</(script|style)>|<[^>]+>").unwrap();
+    let cleaned = re.replace_all(raw, " ");
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn server_tool_definitions(is_delegation: bool, policy: &ServerExecutionPolicy) -> Value {
+    let mut tools = Vec::new();
+    if policy.allow_shell {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "server_shell",
+                "description": "在服务端执行 Shell 命令（已自动注入同步的 CLI PATH 与凭据环境变量，如 aliyun/lark-cli/ve/gh）",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string", "description": "要执行的命令" } },
+                    "required": ["command"]
+                }
+            }
+        }));
+    }
+    if policy.allow_web {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "web_fetch",
+                "description": "抓取指定网页或接口的文本内容",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "url": { "type": "string" } },
+                    "required": ["url"]
+                }
+            }
+        }));
+    }
+    if policy.allow_skills {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "load_skill",
+                "description": "读取已同步的外部 Skill 正文",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "name": { "type": "string" } },
+                    "required": ["name"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "create_skill",
+                "description": "创建或更新外部 Skill（会自动同步回所有桌面端拾光）",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "content": { "type": "string", "description": "完整 SKILL.md 内容" }
+                    },
+                    "required": ["name", "content"]
+                }
+            }
+        }));
+    }
+    if policy.allow_cli_tools {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "list_cli_tools",
+                "description": "查看服务端外部 CLI 工具清单与安装/鉴权状态",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "install_cli_tool",
+                "description": "在服务端隔离目录安装指定外部 CLI 工具（如 aliyun / feishu / ve / gh）",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "tool_id": { "type": "string" } },
+                    "required": ["tool_id"]
+                }
+            }
+        }));
+    }
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "list_synced_servers",
+            "description": "查看已同步的服务器清单（脱敏，不含密码）",
+            "parameters": { "type": "object", "properties": {} }
+        }
+    }));
+    if is_delegation {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "ask_peer",
+                "description": "向本地拾光或用户提问/请求补充本机信息并暂停等待回复",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "question": { "type": "string" } },
+                    "required": ["question"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "report_checkpoint",
+                "description": "高风险操作前或到达关键节点时提交检查点并暂停等待确认",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "summary": { "type": "string" },
+                        "next_step": { "type": "string" }
+                    },
+                    "required": ["summary"]
+                }
+            }
+        }));
+    }
+    Value::Array(tools)
+}

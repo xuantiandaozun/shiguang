@@ -1825,7 +1825,235 @@ pub fn save_settings(
     } else {
         app.autolaunch().disable()
     };
+    let _ = app.emit("settings-changed", ());
+    crate::cloud::sync::notify_local_change(&app);
     Ok(())
+}
+
+fn mask_secret_status(s: &str) -> serde_json::Value {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        serde_json::json!({ "configured": false })
+    } else {
+        let tail: String = trimmed
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        serde_json::json!({ "configured": true, "tail": tail })
+    }
+}
+
+/// 供拾光 AI 直接读取自身内部设置（密钥自动脱敏）。
+pub fn get_app_settings_for_ai(app: &AppHandle) -> serde_json::Value {
+    let state = app.state::<AppState>();
+    let s = load_settings(&state.db);
+    let cloud = state.cloud.snapshot(&state.db);
+    let plugins: Vec<serde_json::Value> = crate::plugins::snapshot()
+        .plugins
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.manifest.id,
+                "name": p.manifest.name,
+                "enabled": p.enabled,
+                "builtin": p.builtin,
+            })
+        })
+        .collect();
+    let profiles: Vec<serde_json::Value> = s
+        .llm_profiles
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "base_url": p.base_url,
+                "model": p.model,
+                "thinking_enabled": p.thinking_enabled,
+                "reasoning_effort": p.reasoning_effort,
+                "api_key": mask_secret_status(&p.api_key),
+                "valid_until": p.valid_until,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "cloud_mode": {
+            "app_mode": cloud.config.app_mode,
+            "connected": cloud.connected,
+            "server_url": cloud.config.server_url,
+            "device_id": cloud.config.device_id,
+            "device_name": cloud.config.device_name,
+            "last_pulled_rev": cloud.config.last_pulled_rev,
+            "pending_outbox": cloud.pending_outbox,
+        },
+        "active_llm_profile_id": s.active_llm_profile_id,
+        "llm_profiles": profiles,
+        "thinking_enabled": s.thinking_enabled,
+        "reasoning_effort": s.reasoning_effort,
+        "permission_level": s.permission_level,
+        "command_tools_enabled": s.command_tools_enabled,
+        "auto_organize": s.auto_organize,
+        "autostart": s.autostart,
+        "organize_root": s.organize_root,
+        "read_image_enabled": s.read_image_enabled,
+        "vision_base_url": s.vision_base_url,
+        "vision_model": s.vision_model,
+        "vision_api_key": mask_secret_status(&s.vision_api_key),
+        "subagent_thinking_enabled": s.subagent_thinking_enabled,
+        "subagent_reasoning_effort": s.subagent_reasoning_effort,
+        "subagent_model": s.subagent_model,
+        "compact_model": s.compact_model,
+        "system_one_enabled": s.system_one_enabled,
+        "system_one_base_url": s.system_one_base_url,
+        "system_one_model": s.system_one_model,
+        "system_one_api_key": mask_secret_status(&s.system_one_api_key),
+        "system_one_browser_assist": s.system_one_browser_assist,
+        "system_one_context_assist": s.system_one_context_assist,
+        "deepseek_safety_check": s.deepseek_safety_check,
+        "deepseek_search_for_agent": s.deepseek_search_for_agent,
+        "deepseek_tts_voice": s.deepseek_tts_voice,
+        "deepseek_tts_filter_markdown": s.deepseek_tts_filter_markdown,
+        "profile": {
+            "name": s.profile_name,
+            "alias": s.profile_alias,
+            "gender": s.profile_gender,
+            "birth": s.profile_birth,
+            "phone": s.profile_phone,
+            "email": s.profile_email,
+            "city": s.profile_city,
+        },
+        "plugins": plugins,
+    })
+}
+
+/// 供拾光 AI 按字段局部修改拾光内部设置，修改后立即落盘、刷新 UI 并在服务端模式下自动同步。
+pub fn patch_app_settings_for_ai(
+    app: &AppHandle,
+    args: &serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    let state = app.state::<AppState>();
+    let mut s = load_settings(&state.db);
+    let mut changed: Vec<String> = Vec::new();
+
+    if let Some(p) = args.get("upsert_llm_profile").and_then(|v| v.as_object()) {
+        let id = p
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("profile_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        let activate = p.get("activate").and_then(|v| v.as_bool()).unwrap_or(false);
+        if let Some(existing) = s.llm_profiles.iter_mut().find(|item| item.id == id) {
+            if let Some(v) = p.get("name").and_then(|v| v.as_str()) { existing.name = v.trim().into(); }
+            if let Some(v) = p.get("base_url").and_then(|v| v.as_str()) { existing.base_url = v.trim().into(); }
+            if let Some(v) = p.get("api_key").and_then(|v| v.as_str()) { existing.api_key = v.trim().into(); }
+            if let Some(v) = p.get("model").and_then(|v| v.as_str()) { existing.model = v.trim().into(); }
+            if let Some(v) = p.get("thinking_enabled").and_then(|v| v.as_bool()) { existing.thinking_enabled = v; }
+            if let Some(v) = p.get("reasoning_effort").and_then(|v| v.as_str()) { existing.reasoning_effort = v.trim().into(); }
+        } else {
+            let base_url = p.get("base_url").and_then(|v| v.as_str()).unwrap_or("https://api.deepseek.com/v1").trim().to_string();
+            let model = p.get("model").and_then(|v| v.as_str()).unwrap_or("deepseek-chat").trim().to_string();
+            let name = p
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| infer_provider_name(&base_url));
+            s.llm_profiles.push(LlmProfile {
+                id: id.clone(),
+                name,
+                base_url,
+                api_key: p.get("api_key").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+                catalog_model: "__custom__".into(),
+                model,
+                thinking_enabled: p.get("thinking_enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                reasoning_effort: p.get("reasoning_effort").and_then(|v| v.as_str()).unwrap_or("high").trim().to_string(),
+                supports_vision: None,
+                models: Vec::new(),
+                valid_until: String::new(),
+            });
+        }
+        if activate {
+            s.active_llm_profile_id = id.clone();
+        }
+        changed.push(format!("llm_profile:{id}"));
+    }
+
+    if let Some(v) = args.get("active_llm_profile_id").and_then(|v| v.as_str()) {
+        if !s.llm_profiles.iter().any(|p| p.id == v) {
+            anyhow::bail!("模型档案 `{v}` 不存在");
+        }
+        s.active_llm_profile_id = v.to_string();
+        changed.push("active_llm_profile_id".into());
+    }
+    if let Some(v) = args.get("thinking_enabled").and_then(|v| v.as_bool()) {
+        s.thinking_enabled = v;
+        if let Some(p) = s.llm_profiles.iter_mut().find(|p| p.id == s.active_llm_profile_id) {
+            p.thinking_enabled = v;
+        }
+        changed.push("thinking_enabled".into());
+    }
+    if let Some(v) = args.get("reasoning_effort").and_then(|v| v.as_str()) {
+        s.reasoning_effort = v.to_string();
+        if let Some(p) = s.llm_profiles.iter_mut().find(|p| p.id == s.active_llm_profile_id) {
+            p.reasoning_effort = v.to_string();
+        }
+        changed.push("reasoning_effort".into());
+    }
+    if let Some(v) = args.get("permission_level").and_then(|v| v.as_str()) { s.permission_level = v.into(); changed.push("permission_level".into()); }
+    if let Some(v) = args.get("command_tools_enabled").and_then(|v| v.as_bool()) { s.command_tools_enabled = v; changed.push("command_tools_enabled".into()); }
+    if let Some(v) = args.get("auto_organize").and_then(|v| v.as_bool()) { s.auto_organize = v; changed.push("auto_organize".into()); }
+    if let Some(v) = args.get("autostart").and_then(|v| v.as_bool()) { s.autostart = v; changed.push("autostart".into()); }
+    if let Some(v) = args.get("organize_root").and_then(|v| v.as_str()) { s.organize_root = v.into(); changed.push("organize_root".into()); }
+    if let Some(v) = args.get("read_image_enabled").and_then(|v| v.as_bool()) { s.read_image_enabled = v; changed.push("read_image_enabled".into()); }
+    if let Some(v) = args.get("vision_base_url").and_then(|v| v.as_str()) { s.vision_base_url = v.into(); changed.push("vision_base_url".into()); }
+    if let Some(v) = args.get("vision_api_key").and_then(|v| v.as_str()) { s.vision_api_key = v.into(); changed.push("vision_api_key".into()); }
+    if let Some(v) = args.get("vision_model").and_then(|v| v.as_str()) { s.vision_model = v.into(); changed.push("vision_model".into()); }
+    if let Some(v) = args.get("subagent_thinking_enabled").and_then(|v| v.as_bool()) { s.subagent_thinking_enabled = v; changed.push("subagent_thinking_enabled".into()); }
+    if let Some(v) = args.get("subagent_reasoning_effort").and_then(|v| v.as_str()) { s.subagent_reasoning_effort = v.into(); changed.push("subagent_reasoning_effort".into()); }
+    if let Some(v) = args.get("subagent_model").and_then(|v| v.as_str()) { s.subagent_model = v.into(); changed.push("subagent_model".into()); }
+    if let Some(v) = args.get("compact_model").and_then(|v| v.as_str()) { s.compact_model = v.into(); changed.push("compact_model".into()); }
+    if let Some(v) = args.get("system_one_enabled").and_then(|v| v.as_bool()) { s.system_one_enabled = v; changed.push("system_one_enabled".into()); }
+    if let Some(v) = args.get("system_one_base_url").and_then(|v| v.as_str()) { s.system_one_base_url = v.into(); changed.push("system_one_base_url".into()); }
+    if let Some(v) = args.get("system_one_api_key").and_then(|v| v.as_str()) { s.system_one_api_key = v.into(); changed.push("system_one_api_key".into()); }
+    if let Some(v) = args.get("system_one_model").and_then(|v| v.as_str()) { s.system_one_model = v.into(); changed.push("system_one_model".into()); }
+    if let Some(v) = args.get("system_one_browser_assist").and_then(|v| v.as_bool()) { s.system_one_browser_assist = v; changed.push("system_one_browser_assist".into()); }
+    if let Some(v) = args.get("system_one_context_assist").and_then(|v| v.as_bool()) { s.system_one_context_assist = v; changed.push("system_one_context_assist".into()); }
+    if let Some(v) = args.get("deepseek_safety_check").and_then(|v| v.as_bool()) { s.deepseek_safety_check = v; changed.push("deepseek_safety_check".into()); }
+    if let Some(v) = args.get("deepseek_search_for_agent").and_then(|v| v.as_bool()) { s.deepseek_search_for_agent = v; changed.push("deepseek_search_for_agent".into()); }
+    if let Some(v) = args.get("deepseek_tts_voice").and_then(|v| v.as_str()) { s.deepseek_tts_voice = v.into(); changed.push("deepseek_tts_voice".into()); }
+    if let Some(v) = args.get("deepseek_tts_filter_markdown").and_then(|v| v.as_bool()) { s.deepseek_tts_filter_markdown = v; changed.push("deepseek_tts_filter_markdown".into()); }
+    if let Some(v) = args.get("profile_name").and_then(|v| v.as_str()) { s.profile_name = v.into(); changed.push("profile_name".into()); }
+    if let Some(v) = args.get("profile_alias").and_then(|v| v.as_str()) { s.profile_alias = v.into(); changed.push("profile_alias".into()); }
+    if let Some(v) = args.get("profile_gender").and_then(|v| v.as_str()) { s.profile_gender = v.into(); changed.push("profile_gender".into()); }
+    if let Some(v) = args.get("profile_birth").and_then(|v| v.as_str()) { s.profile_birth = v.into(); changed.push("profile_birth".into()); }
+    if let Some(v) = args.get("profile_phone").and_then(|v| v.as_str()) { s.profile_phone = v.into(); changed.push("profile_phone".into()); }
+    if let Some(v) = args.get("profile_email").and_then(|v| v.as_str()) { s.profile_email = v.into(); changed.push("profile_email".into()); }
+    if let Some(v) = args.get("profile_city").and_then(|v| v.as_str()) { s.profile_city = v.into(); changed.push("profile_city".into()); }
+
+    save_settings(app.clone(), state.clone(), s).map_err(|e| anyhow::anyhow!(e))?;
+
+    if let Some(map) = args.get("plugin_enabled").and_then(|v| v.as_object()) {
+        for (pid, val) in map {
+            if let Some(en) = val.as_bool() {
+                crate::plugins::authoring::set_enabled(app, pid, en)?;
+                changed.push(format!("plugin:{pid}={en}"));
+            }
+        }
+        crate::cloud::sync::notify_local_change(app);
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "changed": changed,
+        "settings": get_app_settings_for_ai(app),
+    }))
 }
 
 // ---------- desktop ----------

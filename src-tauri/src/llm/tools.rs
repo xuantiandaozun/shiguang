@@ -1482,6 +1482,228 @@ async fn execute_inner(
         "run_subagent" => crate::llm::subagent::execute_in_session(app, args, cancel, session_id).await,
         "await_subagent" => crate::llm::subagent::await_job_in_session(app, args, cancel, session_id).await,
         "reply_subagent" => crate::llm::subagent::reply_job(app, args).await,
+        "get_app_settings" => Ok(crate::commands::get_app_settings_for_ai(app)),
+        "update_app_settings" => crate::commands::patch_app_settings_for_ai(app, args),
+        "manage_cloud_mode" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+            match action {
+                "status" => {
+                    let state = app.state::<crate::AppState>();
+                    Ok(serde_json::to_value(state.cloud.snapshot(&state.db))?)
+                }
+                "connect" => {
+                    let server_url = args
+                        .get("server_url")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("缺少 server_url 参数"))?;
+                    let bootstrap_token = args
+                        .get("bootstrap_token")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("缺少 bootstrap_token 参数"))?;
+                    let device_name = args.get("device_name").and_then(|v| v.as_str());
+                    let strategy = args
+                        .get("initial_strategy")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("merge");
+                    let snap = crate::cloud::connect_and_switch_mode(
+                        app,
+                        server_url,
+                        bootstrap_token,
+                        device_name,
+                        strategy,
+                    )
+                    .await?;
+                    Ok(json!({
+                        "ok": true,
+                        "message": "已成功连接拾光服务端并切换至服务端模式",
+                        "status": snap
+                    }))
+                }
+                "switch_local" => {
+                    let clear = args.get("clear_token").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let snap = crate::cloud::switch_to_local_mode(app, clear)?;
+                    Ok(json!({
+                        "ok": true,
+                        "message": "已切回本地模式（本机配置与 Skills 已完整保留）",
+                        "status": snap
+                    }))
+                }
+                "sync_now" => {
+                    let force = args.get("force_push").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let rep = crate::cloud::sync::sync_now(app, force).await?;
+                    Ok(serde_json::to_value(rep)?)
+                }
+                "create_web_login_link" => {
+                    let ttl_hours = args.get("ttl_hours").and_then(|v| v.as_u64()).unwrap_or(24);
+                    let link = crate::cloud::create_web_login_link(app, ttl_hours).await?;
+                    Ok(json!({
+                        "ok": true,
+                        "url": link.url,
+                        "expires_at": link.expires_at,
+                        "ttl_hours": link.ttl_hours,
+                        "note": "直接把 url 发给用户，点击即可自动免密登录 Web 控制台，无需手动输入 Token。"
+                    }))
+                }
+                other => bail!("未知 manage_cloud_mode action: {other}"),
+            }
+        }
+        "delegate_to_server" => {
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let goal = args
+                .get("goal")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("缺少 goal 参数"))?;
+            let model_override = args
+                .get("model_override")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let task = crate::cloud::delegation::delegate_to_server(
+                app,
+                session_id,
+                title,
+                goal,
+                None,
+                model_override,
+            )
+            .await?;
+            Ok(json!({
+                "ok": true,
+                "task_id": task.id,
+                "status": task.status,
+                "message": "已携带当前会话上下文提交至拾光服务端后台执行；完成或需要确认时会自动通过【后台通知】回传本会话。"
+            }))
+        }
+        "await_server_task" => {
+            let task_id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if task_id.is_empty() {
+                let list = crate::cloud::delegation::list_server_tasks(app).await?;
+                Ok(json!({ "tasks": list }))
+            } else {
+                let detail = crate::cloud::delegation::get_server_task(app, task_id).await?;
+                Ok(serde_json::to_value(detail)?)
+            }
+        }
+        "reply_server_task" => {
+            let task_id = args
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("缺少 task_id"))?;
+            let message = args
+                .get("message")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("缺少 message"))?;
+            let approve = args.get("approve_checkpoint").and_then(|v| v.as_bool());
+            crate::cloud::delegation::reply_server_task(app, task_id, message, Some(session_id), approve).await?;
+            Ok(json!({ "ok": true, "task_id": task_id, "message": "已附带最新会话增量上下文回复服务端任务" }))
+        }
+        "cancel_server_task" => {
+            let task_id = args
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("缺少 task_id"))?;
+            let cancelled = crate::cloud::delegation::cancel_server_task(app, task_id).await?;
+            Ok(json!({ "cancelled": cancelled, "task_id": task_id }))
+        }
+        "deploy_shiguang_server" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("probe");
+            let server_id = args
+                .get("server_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("缺少 server_id"))?;
+            if action == "probe" {
+                let res = crate::cloud::deploy::probe_deploy_target(app, server_id).await?;
+                Ok(serde_json::to_value(res)?)
+            } else {
+                let req = crate::cloud::deploy::DeployServerRequest {
+                    server_id: server_id.to_string(),
+                    port: args.get("port").and_then(|v| v.as_u64()).unwrap_or(18790) as u16,
+                    public_url: args.get("public_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    local_binary_path: args.get("local_binary_path").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    download_url: args.get("download_url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    auto_switch_mode: args.get("auto_switch_mode").and_then(|v| v.as_bool()).unwrap_or(true),
+                };
+                let res = crate::cloud::deploy::deploy_server_to_host(app, req).await?;
+                Ok(serde_json::to_value(res)?)
+            }
+        }
+        "manage_cli_tools" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            match action {
+                "list" => {
+                    let ov = crate::cloud::cli_sync::get_cli_overview(app).await?;
+                    Ok(serde_json::to_value(ov)?)
+                }
+                "probe" => {
+                    let tool_id = args.get("tool_id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 tool_id"))?;
+                    let res = crate::cloud::cli_sync::probe_both(app, tool_id).await?;
+                    Ok(serde_json::to_value(res)?)
+                }
+                "install_server" => {
+                    let tool_id = args.get("tool_id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 tool_id"))?;
+                    let res = crate::cloud::cli_sync::install_on_server(app, tool_id).await?;
+                    Ok(serde_json::to_value(res)?)
+                }
+                other => bail!("未知 action: {other}"),
+            }
+        }
+        "manage_scheduled_jobs" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            match action {
+                "list" => {
+                    let view = crate::cloud::scheduler::list_jobs_and_runs(app).await?;
+                    Ok(serde_json::to_value(view)?)
+                }
+                "upsert" => {
+                    let prompt = args.get("prompt").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 prompt"))?;
+                    let name = args.get("name").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 name"))?;
+                    let cron_expr = args.get("cron_expr").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 cron_expr"))?;
+                    let target = match args.get("execution_target").and_then(|v| v.as_str()) {
+                        Some("local_device") => shiguang_protocol::ExecutionTarget::LocalDevice,
+                        Some("server") => shiguang_protocol::ExecutionTarget::Server,
+                        _ => shiguang_protocol::suggest_execution_target(prompt, &[]),
+                    };
+                    let misfire = match args.get("misfire_policy").and_then(|v| v.as_str()) {
+                        Some("run_once_on_online") => shiguang_protocol::MisfirePolicy::RunOnceOnOnline,
+                        Some("notify_missed") => shiguang_protocol::MisfirePolicy::NotifyMissed,
+                        _ => shiguang_protocol::MisfirePolicy::Skip,
+                    };
+                    let job = shiguang_protocol::ScheduledJob {
+                        id: args.get("job_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        name: name.to_string(),
+                        description: args.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        prompt: prompt.to_string(),
+                        cron_expr: cron_expr.to_string(),
+                        timezone: args.get("timezone").and_then(|v| v.as_str()).unwrap_or("Asia/Shanghai").to_string(),
+                        execution_target: target,
+                        target_device_id: None,
+                        target_device_name: None,
+                        required_capabilities: vec![],
+                        misfire_policy: misfire,
+                        notify_policy: shiguang_protocol::NotifyPolicy::AlwaysDesktop,
+                        webhook_url: None,
+                        enabled: args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                        run_count: 0,
+                        last_run_at: None,
+                        next_run_at: None,
+                        created_at: String::new(),
+                        updated_at: String::new(),
+                    };
+                    let saved = crate::cloud::scheduler::save_scheduled_job(app, job).await?;
+                    Ok(serde_json::to_value(saved)?)
+                }
+                "delete" => {
+                    let job_id = args.get("job_id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 job_id"))?;
+                    crate::cloud::scheduler::delete_scheduled_job(app, job_id).await?;
+                    Ok(json!({ "ok": true, "deleted": job_id }))
+                }
+                "run_now" => {
+                    let job_id = args.get("job_id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 job_id"))?;
+                    let run_id = crate::cloud::scheduler::run_job_now(app, job_id).await?;
+                    Ok(json!({ "ok": true, "run_id": run_id }))
+                }
+                other => bail!("未知 action: {other}"),
+            }
+        }
         "web_search" | "web_fetch" => {
             let settings = crate::commands::load_settings(db);
             let creds = if settings.deepseek_search_for_agent {

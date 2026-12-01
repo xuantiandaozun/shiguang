@@ -11,6 +11,7 @@ pub mod chat_queue;
 pub mod chat_windows;
 pub mod cli_json;
 pub mod clipboard;
+pub mod cloud;
 pub mod commands;
 pub mod compact;
 pub mod db;
@@ -87,6 +88,8 @@ pub struct AppState {
     pub agents: agents::AgentHub,
     /// 操作录屏（录制会话与导出）
     pub recorder: recorder::RecorderHub,
+    /// 服务端模式（数据同步、自部署、远程委托、外部 CLI 与双端定时调度）
+    pub cloud: cloud::CloudHub,
 }
 
 pub fn notify_user(app: &tauri::AppHandle, title: &str, body: &str) {
@@ -208,6 +211,7 @@ pub fn run() {
                 delegations: delegation::DelegationHub::default(),
                 agents: agents::AgentHub::default(),
                 recorder: recorder::RecorderHub::default(),
+                cloud: cloud::CloudHub::default(),
             });
             {
                 // 插件变化：补齐注册表、同步 MCP 服务、通知前端刷新界面。
@@ -260,6 +264,7 @@ pub fn run() {
             }
             tray::create_tray(app.handle())?;
             todo::scheduler::spawn(app.handle().clone());
+            cloud::spawn_background(app.handle().clone());
             // 若通过桌面小程序快捷方式（--open ...）冷启动，初始化完毕后直达目标窗口
             if let Some(req) = applets::parse_launch_args(std::env::args()) {
                 applets::dispatch_launch(app.handle().clone(), req, true);
@@ -408,6 +413,27 @@ pub fn run() {
             commands::regenerate_chat_message,
             commands::get_browser_extension_info,
             commands::open_browser_extension_dir,
+            cloud::cloud_get_status,
+            cloud::cloud_create_web_login_link,
+            cloud::cloud_connect_server,
+            cloud::cloud_switch_local,
+            cloud::cloud_sync_now,
+            cloud::cloud_probe_deploy_target,
+            cloud::cloud_deploy_server,
+            cloud::cloud_list_server_tasks,
+            cloud::cloud_get_server_task,
+            cloud::cloud_delegate_session_task,
+            cloud::cloud_reply_server_task,
+            cloud::cloud_cancel_server_task,
+            cloud::cloud_list_cli_tools,
+            cloud::cloud_save_cli_tool,
+            cloud::cloud_sync_cli_secrets,
+            cloud::cloud_install_server_cli,
+            cloud::cloud_probe_cli,
+            cloud::cloud_list_scheduled_jobs,
+            cloud::cloud_save_scheduled_job,
+            cloud::cloud_delete_scheduled_job,
+            cloud::cloud_run_scheduled_job_now,
         ])
         .build(tauri::generate_context!())
         .expect("error while building shiguang")

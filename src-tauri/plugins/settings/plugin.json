@@ -2,8 +2,24 @@
   "id": "settings",
   "name": "设置",
   "version": "1.0.0",
-  "description": "应用设置。",
+  "description": "应用设置读取与修改。",
   "order": 100,
+  "tools": [
+    "tools.json"
+  ],
+  "core_tools": [
+    "get_app_settings",
+    "update_app_settings"
+  ],
+  "categories": {
+    "settings": {
+      "label": "应用设置",
+      "tools": [
+        "get_app_settings",
+        "update_app_settings"
+      ]
+    }
+  },
   "ui": {
     "tabs": [
       {
@@ -13,6 +29,10 @@
         "order": 60,
         "component": "builtin:SettingsTab"
       }
-    ]
+    ],
+    "tool_labels": {
+      "get_app_settings": "读取拾光设置",
+      "update_app_settings": "修改拾光设置"
+    }
   }
 }

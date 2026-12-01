@@ -309,6 +309,101 @@ impl ServerHub {
         Ok(())
     }
 
+    pub(crate) fn export_for_sync(&self) -> Result<Vec<(Server, String)>> {
+        let list = self.list()?;
+        let mut out = Vec::with_capacity(list.len());
+        for s in list {
+            let sec = self.secret(&s.id).unwrap_or_default();
+            out.push((s, sec));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn import_from_sync(&self, server: &Server, secret: Option<&str>) -> Result<()> {
+        self.save_with_secret(server, secret)
+    }
+
+    pub(crate) fn delete_from_sync(&self, id: &str) -> Result<()> {
+        self.delete(id)
+    }
+
+    pub(crate) fn get_server_info(&self, id: &str) -> Result<Server> {
+        self.get(id)
+    }
+
+    pub(crate) fn exec_blocking(&self, server_id: &str, command: &str) -> Result<(i32, String, String)> {
+        self.with_deploy_session(server_id, |session| Self::session_exec(session, command))
+    }
+
+    /// 复用单条 SSH 会话执行部署全流程：对偶发 KEX 协商错误（Session(-8)）自动重试，并放大 SFTP 传输超时。
+    pub(crate) fn with_deploy_session<T>(
+        &self,
+        server_id: &str,
+        f: impl FnOnce(&Session) -> Result<T>,
+    ) -> Result<T> {
+        let server = self.get(server_id)?;
+        let mut last_err = None;
+        let mut connected = None;
+        for attempt in 0..3 {
+            match connect(self, &server) {
+                Ok(session) => {
+                    // 部署阶段包含 8MB+ 二进制 SFTP 上传与 curl 下载，放宽至 120s
+                    session.set_timeout(120_000);
+                    connected = Some(session);
+                    break;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    last_err = Some(e);
+                    let transient = msg.contains("Session(-8)")
+                        || msg.contains("exchange encryption keys")
+                        || msg.contains("timed out")
+                        || msg.contains("WouldBlock");
+                    if transient && attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(600 * (attempt as u64 + 1)));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        let session = connected.ok_or_else(|| {
+            last_err.unwrap_or_else(|| anyhow!("无法建立 SSH 会话"))
+        })?;
+        f(&session)
+    }
+
+    pub(crate) fn session_exec(session: &Session, command: &str) -> Result<(i32, String, String)> {
+        let mut channel = session.channel_session()?;
+        channel.exec(command)?;
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        channel.read_to_string(&mut stdout)?;
+        channel.stderr().read_to_string(&mut stderr)?;
+        channel.wait_close()?;
+        let code = channel.exit_status().unwrap_or(-1);
+        Ok((code, stdout, stderr))
+    }
+
+    pub(crate) fn session_upload_bytes(
+        session: &Session,
+        remote_path: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let sftp = session.sftp()?;
+        let mut file = sftp.open_mode(
+            Path::new(remote_path),
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+            0o755,
+            ssh2::OpenType::File,
+        )?;
+        for chunk in bytes.chunks(64 * 1024) {
+            file.write_all(chunk)?;
+        }
+        file.flush()?;
+        Ok(())
+    }
+
     fn task(&self, id: &str, offset: Option<u64>) -> Result<Value> {
         let info = self
             .tasks

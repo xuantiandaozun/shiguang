@@ -20,6 +20,7 @@ import RecorderEditor from "../components/RecorderEditor";
 import SkillsTab from "../components/SkillsTab";
 import UsageTab from "../components/UsageTab";
 import SettingsTab from "../components/SettingsTab";
+import CloudTab from "../components/CloudTab";
 import PluginsTab from "./PluginsTab";
 
 const ServerTerminal = React.lazy(() => import("../windows/ServerTerminal"));
@@ -48,6 +49,7 @@ const table = (): Record<string, React.ComponentType> => ({
   SkillsTab,
   UsageTab,
   SettingsTab,
+  CloudTab,
   PluginsTab,
 });
 let cached: Record<string, React.ComponentType> | null = null;

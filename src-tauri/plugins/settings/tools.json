@@ -1,0 +1,72 @@
+[
+  {
+    "name": "get_app_settings",
+    "label": "读取拾光设置",
+    "description": "直接读取拾光当前内部设置（模型档案、思考模式、权限级别、命令执行开关、子代理、System One、DeepSeek 选项、个人信息、云端模式状态与插件启停）。API Key 自动脱敏仅显示是否已配置。禁止用桌面键鼠/UIA 去查看拾光自身设置窗口。",
+    "parameters": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "update_app_settings",
+    "label": "修改拾光设置",
+    "description": "直接按字段局部修改拾光内部设置并立即生效（服务端模式下自动同步到服务端）。支持修改通用开关、权限级别、思考模式、模型档案切换或新增/更新、个人信息、插件启停。严禁通过模拟点击/UIA/PowerShell 操作拾光自己的窗口来改设置。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "active_llm_profile_id": { "type": "string", "description": "切换当前激活的模型档案 ID" },
+        "upsert_llm_profile": {
+          "type": "object",
+          "description": "新增或按 id 更新一套大模型档案",
+          "properties": {
+            "id": { "type": "string" },
+            "name": { "type": "string" },
+            "base_url": { "type": "string" },
+            "api_key": { "type": "string" },
+            "model": { "type": "string" },
+            "thinking_enabled": { "type": "boolean" },
+            "reasoning_effort": { "type": "string", "enum": ["low", "high", "max"] },
+            "activate": { "type": "boolean", "description": "保存后是否立即切为当前激活档案" }
+          }
+        },
+        "thinking_enabled": { "type": "boolean" },
+        "reasoning_effort": { "type": "string", "enum": ["low", "high", "max"] },
+        "permission_level": { "type": "string", "enum": ["confirmation", "balanced", "autopilot"] },
+        "command_tools_enabled": { "type": "boolean" },
+        "auto_organize": { "type": "boolean" },
+        "autostart": { "type": "boolean" },
+        "organize_root": { "type": "string" },
+        "read_image_enabled": { "type": "boolean" },
+        "vision_base_url": { "type": "string" },
+        "vision_api_key": { "type": "string" },
+        "vision_model": { "type": "string" },
+        "subagent_thinking_enabled": { "type": "boolean" },
+        "subagent_reasoning_effort": { "type": "string", "enum": ["low", "high", "max"] },
+        "subagent_model": { "type": "string" },
+        "compact_model": { "type": "string" },
+        "system_one_enabled": { "type": "boolean" },
+        "system_one_base_url": { "type": "string" },
+        "system_one_api_key": { "type": "string" },
+        "system_one_model": { "type": "string" },
+        "system_one_browser_assist": { "type": "boolean" },
+        "system_one_context_assist": { "type": "boolean" },
+        "deepseek_safety_check": { "type": "boolean" },
+        "deepseek_search_for_agent": { "type": "boolean" },
+        "deepseek_tts_voice": { "type": "string", "enum": ["stella", "tide"] },
+        "deepseek_tts_filter_markdown": { "type": "boolean" },
+        "profile_name": { "type": "string" },
+        "profile_alias": { "type": "string" },
+        "profile_gender": { "type": "string" },
+        "profile_birth": { "type": "string" },
+        "profile_phone": { "type": "string" },
+        "profile_email": { "type": "string" },
+        "profile_city": { "type": "string" },
+        "plugin_enabled": {
+          "type": "object",
+          "description": "按插件 ID 启停插件，例如 { \"recorder\": false }"
+        }
+      }
+    }
+  }
+]
