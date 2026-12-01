@@ -138,7 +138,9 @@ pub fn run() {
                 // 悬浮球由前端自主管理尺寸、贴边胶囊与位置持久化；截图选区、服务器/终端/SFTP/独立聊天窗按自身策略打开
                 .with_denylist(&["capture-overlay", "floatball"])
                 .with_filter(|label| {
-                    label != "applet-servers-servers"
+                    label != "floatball"
+                        && label != "capture-overlay"
+                        && label != "applet-servers-servers"
                         && !label.starts_with("applet-servers-servers-")
                         && !label.starts_with("terminal-")
                         && !label.starts_with("sftp-")

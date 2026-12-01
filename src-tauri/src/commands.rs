@@ -1325,15 +1325,23 @@ fn load_floatball_state_from_db(db: &crate::db::Db) -> Option<FloatballState> {
     }
 }
 
-/// 读取持久化在 SQLite 中的悬浮球位置与胶囊贴边状态（同步落盘，重启/关机不丢失）
+/// 读取持久化在 SQLite 中的悬浮球位置与胶囊贴边状态（同步落盘，重启/关机不丢失）。
+/// 若前端在 setup 完成 app.manage(AppState) 前抢先调用，返回 APP_STARTING 供前端重试，
+/// 避免把启动竞态误判为“无记录”而回退旧 localStorage 并覆盖数据库。
 #[tauri::command]
-pub fn get_floatball_state(state: State<AppState>) -> Option<FloatballState> {
-    load_floatball_state_from_db(&state.db)
+pub fn get_floatball_state(app: AppHandle) -> Result<Option<FloatballState>, String> {
+    let Some(state) = app.try_state::<AppState>() else {
+        return Err("APP_STARTING".to_string());
+    };
+    Ok(load_floatball_state_from_db(&state.db))
 }
 
 /// 立即保存悬浮球位置与胶囊贴边状态到 SQLite
 #[tauri::command]
-pub fn save_floatball_state(state: State<AppState>, payload: FloatballState) -> Result<(), String> {
+pub fn save_floatball_state(app: AppHandle, payload: FloatballState) -> Result<(), String> {
+    let Some(state) = app.try_state::<AppState>() else {
+        return Err("APP_STARTING".to_string());
+    };
     save_floatball_state_to_db(&state.db, &payload)
 }
 

@@ -19,8 +19,10 @@ const LOGO_SIZE = 64;
 const CAPSULE_W = 28;
 const DOCK_DIST = 64;
 const UNDOCK_DIST = 48;
-const SETTLE_MS = 260;
+const SETTLE_MS = 200;
 const POS_KEY = "floatball.position";
+const DB_LOAD_MAX_ATTEMPTS = 40;
+const DB_LOAD_RETRY_MS = 150;
 type Mode = "ball" | "bar";
 type Side = "left" | "right";
 
@@ -32,6 +34,8 @@ type SavedCandidate = {
   yRatio?: number | null;
   monitorName?: string | null;
   fromDb: boolean;
+  /** 仅当数据库查询成功且返回空值时才允许将旧 localStorage 迁移写入 SQLite，防止启动竞态用旧缓存覆盖数据库 */
+  canMigrateToDb: boolean;
 };
 
 function clamp(v: number, min: number, max: number): number {
@@ -44,7 +48,7 @@ function computeYRatio(y: number, monitor: Monitor, height: number): number {
 }
 
 // 兼容旧版 localStorage（仅存 { x, y } 或新版完整结构），并作为本地热备份
-function loadLocalState(): SavedCandidate | null {
+function loadLocalState(canMigrateToDb: boolean): SavedCandidate | null {
   try {
     const v = JSON.parse(localStorage.getItem(POS_KEY) ?? "null");
     if (!v || !Number.isFinite(v.x) || !Number.isFinite(v.y)) return null;
@@ -52,7 +56,16 @@ function loadLocalState(): SavedCandidate | null {
     const side: Side | undefined = v.side === "left" || v.side === "right" ? v.side : undefined;
     const yRatio = typeof v.yRatio === "number" && Number.isFinite(v.yRatio) ? v.yRatio : null;
     const monitorName = typeof v.monitorName === "string" ? v.monitorName : null;
-    return { x: Math.round(v.x), y: Math.round(v.y), mode, side, yRatio, monitorName, fromDb: false };
+    return {
+      x: Math.round(v.x),
+      y: Math.round(v.y),
+      mode,
+      side,
+      yRatio,
+      monitorName,
+      fromDb: false,
+      canMigrateToDb,
+    };
   } catch {
     return null;
   }
@@ -66,24 +79,43 @@ function saveLocalState(state: FloatballState) {
   }
 }
 
-async function loadSavedState(): Promise<SavedCandidate | null> {
-  try {
-    const dbState = await ipc.getFloatballState();
-    if (dbState && Number.isFinite(dbState.x) && Number.isFinite(dbState.y)) {
-      return {
-        x: Math.round(dbState.x),
-        y: Math.round(dbState.y),
-        mode: dbState.mode === "bar" ? "bar" : "ball",
-        side: dbState.side === "left" ? "left" : "right",
-        yRatio: typeof dbState.yRatio === "number" && Number.isFinite(dbState.yRatio) ? dbState.yRatio : null,
-        monitorName: dbState.monitorName ?? null,
-        fromDb: true,
-      };
+// Tauri 2 会先创建配置文件中的窗口再执行 Rust setup()（期间可能正在打开大文件索引库）。
+// 因此前端首次调用 get_floatball_state 时 AppState 可能尚未就绪，必须等待重试，
+// 绝不能在报错时立刻回退到旧/损坏的 localStorage 并反写覆盖 SQLite。
+async function loadSavedState(isCancelled: () => boolean): Promise<{
+  candidate: SavedCandidate | null;
+  dbReady: boolean;
+}> {
+  for (let attempt = 0; attempt < DB_LOAD_MAX_ATTEMPTS; attempt++) {
+    if (isCancelled()) return { candidate: null, dbReady: false };
+    try {
+      const dbState = await ipc.getFloatballState();
+      if (dbState && Number.isFinite(dbState.x) && Number.isFinite(dbState.y)) {
+        return {
+          dbReady: true,
+          candidate: {
+            x: Math.round(dbState.x),
+            y: Math.round(dbState.y),
+            mode: dbState.mode === "bar" ? "bar" : "ball",
+            side: dbState.side === "left" ? "left" : "right",
+            yRatio: typeof dbState.yRatio === "number" && Number.isFinite(dbState.yRatio) ? dbState.yRatio : null,
+            monitorName: dbState.monitorName ?? null,
+            fromDb: true,
+            canMigrateToDb: false,
+          },
+        };
+      }
+      // 数据库已就绪且确无记录：允许从旧版 localStorage 一次性迁移
+      return { dbReady: true, candidate: loadLocalState(true) };
+    } catch (error) {
+      if (attempt === DB_LOAD_MAX_ATTEMPTS - 1) {
+        console.error("多次等待后仍无法读取悬浮球数据库状态，仅临时使用 localStorage（不覆盖数据库）", error);
+      } else {
+        await new Promise((r) => setTimeout(r, DB_LOAD_RETRY_MS));
+      }
     }
-  } catch (error) {
-    console.error("读取悬浮球数据库状态失败，回退 localStorage", error);
   }
-  return loadLocalState();
+  return { dbReady: false, candidate: loadLocalState(false) };
 }
 
 function sameState(a: FloatballState | null, b: FloatballState): boolean {
@@ -152,6 +184,7 @@ export default function FloatBall() {
     let observed: { x: number; y: number; changedAt: number } | undefined;
     let settledObserved = false;
     let lastSaved: FloatballState | null = null;
+    let saveSeq = 0;
 
     const changeMode = (next: Mode) => {
       modeRef.current = next;
@@ -172,11 +205,25 @@ export default function FloatBall() {
         monitorName: monitor.name ?? null,
       };
       if (sameState(lastSaved, payload)) return;
+      const seq = ++saveSeq;
       lastSaved = payload;
       saveLocalState(payload);
-      void ipc.saveFloatballState(payload).catch((error) => {
-        console.error("保存悬浮球位置失败", error);
-      });
+      void (async () => {
+        for (let attempt = 0; attempt < 6; attempt++) {
+          if (cancelled || seq !== saveSeq) return;
+          try {
+            await ipc.saveFloatballState(payload);
+            return;
+          } catch (error) {
+            if (attempt === 5) {
+              console.error("保存悬浮球位置失败", error);
+              if (seq === saveSeq) lastSaved = null;
+            } else {
+              await new Promise((r) => setTimeout(r, 200));
+            }
+          }
+        }
+      })();
     };
 
     const evaluate = async (settled: boolean): Promise<boolean> => {
@@ -299,7 +346,7 @@ export default function FloatBall() {
     }, 150);
 
     void (async () => {
-      const [stopMoved, stopScale, saved] = await Promise.all([
+      const [stopMoved, stopScale, loaded] = await Promise.all([
         win.onMoved(() => {
           if (!ready || cancelled) return;
           settledObserved = false;
@@ -323,8 +370,9 @@ export default function FloatBall() {
             if (!cancelled) void schedule(true);
           }, SETTLE_MS);
         }),
-        loadSavedState(),
+        loadSavedState(() => cancelled),
       ]);
+      const { candidate: saved, dbReady } = loaded;
       if (cancelled) {
         stopMoved();
         stopScale();
@@ -449,9 +497,11 @@ export default function FloatBall() {
         if (saved?.fromDb) {
           lastSaved = restoredState;
           saveLocalState(restoredState);
-        } else {
-          // 首次从 localStorage 迁移或全新安装，立即落库 SQLite
+        } else if (dbReady && (!saved || saved.canMigrateToDb)) {
+          // 仅在数据库已就绪且确无记录（首次从 localStorage 迁移或全新安装）时落库 SQLite
           persistState(restoredX, restoredY, restoredMode, restoredSide, targetMonitor, actual.height);
+        } else {
+          lastSaved = restoredState;
         }
       }
 
