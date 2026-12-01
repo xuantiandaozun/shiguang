@@ -1135,6 +1135,7 @@ pub async fn execute(
     name: &str,
     args: &Value,
     cancel: &tokio_util::sync::CancellationToken,
+    session_id: i64,
 ) -> Result<Value> {
     let state = app.state::<crate::AppState>();
     let hub = &state.recorder;
@@ -1170,7 +1171,7 @@ pub async fn execute(
                 "details": format!("时长 {:.1} 秒。已导出的 MP4 不会删除。", meta.duration_ms / 1000.0),
                 "options": [{"label": "删除"}, {"label": "保留"}],
             }]});
-            let outcome = crate::ask_user::execute(app, &prompt, cancel).await?;
+            let outcome = crate::ask_user::execute(app, session_id, &prompt, cancel).await?;
             let ok = outcome
                 .pointer("/answers/0/selected")
                 .and_then(Value::as_array)

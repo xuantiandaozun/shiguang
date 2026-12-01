@@ -37,7 +37,9 @@ export default function ReplyReader() {
     }).then(async (unlisten) => {
       if (disposed) { unlisten(); return; }
       stop = unlisten;
-      await emitTo("chat", "reply-reader-ready", getCurrentWindow().label);
+      const hash = window.location.hash.replace(/^#\/?/, "");
+      const owner = new URLSearchParams(hash.split("?")[1] ?? "").get("owner") || "chat";
+      await emitTo(owner, "reply-reader-ready", getCurrentWindow().label);
     }).catch(() => { if (!disposed) setError("无法加载回复，请关闭窗口后重试。"); });
     return () => { disposed = true; clearTimeout(timer); stop?.(); };
   }, []);

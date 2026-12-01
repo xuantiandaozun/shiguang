@@ -488,7 +488,7 @@ pub async fn execute(
                 "details": preview(ws_name, &root, &merged, &appended),
                 "options": [{"label": verb}, {"label": "先不要"}],
             }]});
-            let outcome = crate::ask_user::execute(app, &prompt, cancel).await?;
+            let outcome = crate::ask_user::execute(app, session_id, &prompt, cancel).await?;
             let answer = outcome.pointer("/answers/0");
             let accepted = answer
                 .and_then(|a| a.get("selected"))

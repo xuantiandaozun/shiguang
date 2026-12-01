@@ -2,8 +2,8 @@
 //! 主循环每轮开头取走当前会话的排队消息；一轮回复结束时还有剩余，就接着开新一轮。
 //! 排队消息在被取走时才入库，保证数据库里的消息顺序和模型实际看到的一致。
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use serde_json::json;
@@ -47,7 +47,8 @@ pub struct Pending {
 
 #[derive(Default)]
 struct Inner {
-    running: bool,
+    /// 正在运行中的会话集合（多聊天窗口支持不同会话并发执行）
+    running_sessions: HashSet<i64>,
     pending: Vec<Pending>,
     /// 同批其他任务仍在跑时暂存的已完成事件，待同批全部完成或用户发新消息时一并带给 AI。
     held_events: HashMap<i64, Vec<BgEvent>>,
@@ -56,13 +57,14 @@ struct Inner {
     user_turn_seq: HashMap<i64, u64>,
     /// 空闲态合并窗口代次，取消或用户发消息时递增使旧定时器失效
     coalesce_gen: HashMap<i64, u64>,
+    /// 每个会话独立的「转后台」序号，防止窗口 A 点转后台误触窗口 B 的等待工具
+    detach_seq: HashMap<i64, u64>,
 }
 
 #[derive(Default)]
 pub struct ChatQueue {
     inner: Mutex<Inner>,
     user_wake: tokio::sync::Notify,
-    detach_seq: AtomicU64,
     detach_wake: tokio::sync::Notify,
 }
 
@@ -89,7 +91,18 @@ impl ChatQueue {
         *self.lock().user_turn_seq.get(&session_id).unwrap_or(&0)
     }
 
-    /// 空闲则占用（返回 Start），忙则排队（返回 Queued）。判断与排队在同一把锁里，不会漏消息。
+    /// 当前会话是否正在运行回复。
+    pub fn is_session_running(&self, session_id: i64) -> bool {
+        self.lock().running_sessions.contains(&session_id)
+    }
+
+    /// 是否存在任意运行中的会话。
+    pub fn any_running(&self) -> bool {
+        !self.lock().running_sessions.is_empty()
+    }
+
+    /// 空闲则占用本会话槽位（返回 Start），本会话忙则排队（返回 Queued）。
+    /// 不同会话之间可完全并发执行，互不阻塞。
     pub fn submit(&self, app: &AppHandle, item: Pending) -> Submit {
         let mut inner = self.lock();
         if !item.event {
@@ -98,7 +111,7 @@ impl ChatQueue {
             // 用户发了新消息：作废空闲合并定时器，并把暂存的同批已完成事件顺手附带进本轮上下文（不另开轮）。
             *inner.coalesce_gen.entry(item.session_id).or_default() += 1;
         }
-        if inner.running {
+        if inner.running_sessions.contains(&item.session_id) {
             let user = !item.event;
             inner.pending.push(item);
             drop(inner);
@@ -107,7 +120,7 @@ impl ChatQueue {
             }
             return Submit::Queued;
         }
-        inner.running = true;
+        inner.running_sessions.insert(item.session_id);
         app.state::<crate::AppState>().chat_busy.store(true, Ordering::SeqCst);
         Submit::Start
     }
@@ -160,14 +173,24 @@ impl ChatQueue {
         }
     }
 
-    /// 当前「转后台」序号。进入等待前先读取，避免历史点击误触发新等待。
-    pub fn detach_seq(&self) -> u64 {
-        self.detach_seq.load(Ordering::SeqCst)
+    /// 当前会话的「转后台」序号。进入等待前先读取，避免历史点击误触发新等待。
+    pub fn detach_seq(&self, session_id: i64) -> u64 {
+        if session_id <= 0 {
+            return 0;
+        }
+        *self.lock().detach_seq.get(&session_id).unwrap_or(&0)
     }
 
-    /// 用户点击「转后台」：通知当前正在等待的工具立刻脱离对话并转入后台自动通知。
-    pub fn request_detach(&self) {
-        self.detach_seq.fetch_add(1, Ordering::SeqCst);
+    /// 用户在指定会话点击「转后台」：仅通知该会话正在等待的工具脱离对话并转入后台自动通知。
+    pub fn request_detach(&self, session_id: i64) {
+        if session_id <= 0 {
+            return;
+        }
+        {
+            let mut inner = self.lock();
+            let entry = inner.detach_seq.entry(session_id).or_default();
+            *entry = entry.wrapping_add(1);
+        }
         self.detach_wake.notify_waiters();
     }
 
@@ -187,7 +210,7 @@ impl ChatQueue {
             if self.has_user_message(session_id) {
                 return WaitInterrupt::UserMessage;
             }
-            if self.detach_seq.load(Ordering::SeqCst) != detach_base {
+            if self.detach_seq(session_id) != detach_base {
                 return WaitInterrupt::Detached;
             }
             tokio::select! {
@@ -197,39 +220,61 @@ impl ChatQueue {
         }
     }
 
-    /// 一轮结束：还有排队消息就返回下一批（保持占用），否则释放。
-    fn next_or_idle(&self, app: &AppHandle) -> Option<(i64, Vec<Pending>)> {
+    /// 一轮结束：本会话还有排队消息就返回下一批（保持占用），否则释放本会话槽位。
+    fn next_or_idle(&self, app: &AppHandle, session_id: i64) -> Option<Vec<Pending>> {
         let mut inner = self.lock();
-        if let Some(first) = inner.pending.first() {
-            let session_id = first.session_id;
-            let (mine, rest): (Vec<_>, Vec<_>) =
-                inner.pending.drain(..).partition(|p| p.session_id == session_id);
-            inner.pending = rest;
-            return Some((session_id, coalesce_pending(mine)));
+        let (mine, rest): (Vec<_>, Vec<_>) = inner
+            .pending
+            .drain(..)
+            .partition(|p| p.session_id == session_id);
+        inner.pending = rest;
+        if !mine.is_empty() {
+            return Some(coalesce_pending(mine));
         }
-        inner.running = false;
-        app.state::<crate::AppState>().chat_busy.store(false, Ordering::SeqCst);
+        inner.running_sessions.remove(&session_id);
+        let any_busy = !inner.running_sessions.is_empty();
+        app.state::<crate::AppState>()
+            .chat_busy
+            .store(any_busy, Ordering::SeqCst);
         None
     }
 
-    /// 放弃本次占用（开轮前出错时用）。
-    pub fn release(&self, app: &AppHandle) {
-        self.lock().running = false;
-        app.state::<crate::AppState>().chat_busy.store(false, Ordering::SeqCst);
+    /// 放弃指定会话的占用（开轮前出错或中断时用）。
+    pub fn release(&self, app: &AppHandle, session_id: i64) {
+        let mut inner = self.lock();
+        inner.running_sessions.remove(&session_id);
+        let any_busy = !inner.running_sessions.is_empty();
+        app.state::<crate::AppState>()
+            .chat_busy
+            .store(any_busy, Ordering::SeqCst);
     }
 
-    /// 尝试占用对话槽位（供续写/重新生成等操作使用）。
-    pub fn try_acquire(&self, app: &AppHandle) -> bool {
+    /// 尝试占用指定会话的对话槽位（供续写/重新生成等操作使用）。
+    pub fn try_acquire(&self, app: &AppHandle, session_id: i64) -> bool {
         let mut inner = self.lock();
-        if inner.running {
+        if !inner.running_sessions.insert(session_id) {
             return false;
         }
-        inner.running = true;
-        app.state::<crate::AppState>().chat_busy.store(true, Ordering::SeqCst);
+        app.state::<crate::AppState>()
+            .chat_busy
+            .store(true, Ordering::SeqCst);
         true
     }
 
-    /// 用户点停止：取消待触发的合并定时器，只把真实用户追问交回入库，丢弃尚未发出的后台事件避免刚停又弹。
+    /// 用户在指定会话点停止：仅取消该会话的合并定时器并取出该会话的真实追问，不影响其他窗口会话。
+    pub fn drain_user_and_clear_session(&self, session_id: i64) -> Vec<Pending> {
+        let mut inner = self.lock();
+        let g = inner.coalesce_gen.entry(session_id).or_default();
+        *g = g.wrapping_add(1);
+        let (mine, rest): (Vec<_>, Vec<_>) = inner
+            .pending
+            .drain(..)
+            .partition(|p| p.session_id == session_id);
+        inner.pending = rest;
+        mine.into_iter().filter(|p| !p.event).collect()
+    }
+
+    /// 用户点停止：取消全部待触发的合并定时器，只把真实用户追问交回入库。
     pub fn drain_user_and_clear(&self) -> Vec<Pending> {
         let mut inner = self.lock();
         for g in inner.coalesce_gen.values_mut() {
@@ -273,45 +318,55 @@ pub fn persist(app: &AppHandle, item: &Pending, answering: bool) -> anyhow::Resu
     Ok(id)
 }
 
-/// 启动一轮回复，结束后若还有排队消息就接着下一轮，直到队列清空。
-/// 调用前必须已通过 submit 拿到 Start。
-/// 在 spawn 之前就同步安装 CancellationToken，消除「刚发出去立刻点停止」的空窗。
+/// 启动指定会话的一轮回复，结束后若该会话还有排队消息就接着下一轮，直到该会话队列清空。
+/// 调用前必须已通过 submit 拿到 Start（或 try_acquire 成功）。
+/// 在 spawn 之前就同步安装该会话专属的 CancellationToken，消除「刚发出去立刻点停止」的空窗。
 pub fn start_runner(app: AppHandle, session_id: i64, request_message_id: i64) {
     let initial_cancel = tokio_util::sync::CancellationToken::new();
     {
         let state = app.state::<crate::AppState>();
-        let mut guard = state.chat_cancel.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(initial_cancel.clone());
+        let mut guard = state.chat_cancels.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(session_id, initial_cancel.clone());
     }
     tauri::async_runtime::spawn(async move {
-        let (mut sid, mut mid) = (session_id, request_message_id);
+        let sid = session_id;
+        let mut mid = request_message_id;
         let mut first_cancel = Some(initial_cancel);
         loop {
             let cancel = first_cancel.take().unwrap_or_else(|| {
                 let c = tokio_util::sync::CancellationToken::new();
                 let state = app.state::<crate::AppState>();
-                let mut guard = state.chat_cancel.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some(c.clone());
+                let mut guard = state.chat_cancels.lock().unwrap_or_else(|e| e.into_inner());
+                guard.insert(sid, c.clone());
                 c
             });
             let _ = app.emit("chat-turn-started", json!({ "session_id": sid }));
+            let _ = app.emit("chat-windows-changed", ());
             // 统一走 agent：本地 skill / 工具优先，DeepSeek 能力只做兜底和特定场景。
             let result = crate::llm::agent::run_chat(app.clone(), sid, mid, cancel.clone()).await;
             if let Err(e) = result {
-                let _ = app.emit("llm-error", json!({ "message": e.to_string() }));
+                let _ = app.emit(
+                    "llm-error",
+                    json!({ "session_id": sid, "message": e.to_string() }),
+                );
             }
             let state = app.state::<crate::AppState>();
             {
-                let mut guard = state.chat_cancel.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.as_ref().is_some_and(|cur| cur.is_cancelled()) || !cancel.is_cancelled() {
-                    *guard = None;
+                let mut guard = state.chat_cancels.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .get(&sid)
+                    .is_some_and(|cur| cur.is_cancelled() || !cancel.is_cancelled())
+                {
+                    guard.remove(&sid);
                 }
             }
+            state.chat_windows.set_turn_finished(sid);
+            let _ = app.emit("chat-windows-changed", ());
             if cancel.is_cancelled() {
-                state.chat_queue.release(&app);
+                state.chat_queue.release(&app, sid);
                 break;
             }
-            let Some((next_sid, batch)) = state.chat_queue.next_or_idle(&app) else {
+            let Some(batch) = state.chat_queue.next_or_idle(&app, sid) else {
                 break;
             };
             let mut last = None;
@@ -323,16 +378,15 @@ pub fn start_runner(app: AppHandle, session_id: i64, request_message_id: i64) {
             }
             let Some(id) = last else {
                 // 入库全部失败：释放占用，避免卡死。
-                state.chat_queue.release(&app);
+                state.chat_queue.release(&app, sid);
                 break;
             };
             // 有用户新消息才算新的一轮任务；纯后台通知接着当前进度走。
             if batch.iter().any(|p| !p.event) {
-                let snapshot = state.session_todos.begin_turn(next_sid);
+                let snapshot = state.session_todos.begin_turn(sid);
                 let _ = app.emit("session-todos", &snapshot);
             }
             let _ = app.emit("sessions-changed", ());
-            sid = next_sid;
             mid = id;
         }
     });
@@ -400,7 +454,8 @@ pub fn post_event_with_meta(app: &AppHandle, event: BgEvent) {
     let state = app.state::<crate::AppState>();
     let session_id = event.session_id;
     let current = state.db.current_session_id().ok();
-    if session_id <= 0 || current != Some(session_id) {
+    let is_open = state.chat_windows.is_session_open(session_id) || current == Some(session_id);
+    if session_id <= 0 || !is_open {
         let _ = state.db.save_chat(session_id, "system", &event.text);
         let _ = app.emit("subagent-chat", json!({ "session_id": session_id, "content": event.text }));
         return;
@@ -458,10 +513,10 @@ pub fn post_event_with_meta(app: &AppHandle, event: BgEvent) {
         origin_turn_seq: min_origin,
     };
 
-    // 如果 AI 正忙：直接入队等待本轮吸收/结束时合并；如果 AI 空闲：走短合并窗口，把 1.2 秒内接连完成的任务合成一轮。
+    // 如果该会话 AI 正忙：直接入队等待本轮吸收/结束时合并；如果该会话空闲：走短合并窗口，把 1.2 秒内接连完成的任务合成一轮。
     let schedule_gen = {
         let mut inner = state.chat_queue.lock();
-        if inner.running {
+        if inner.running_sessions.contains(&session_id) {
             inner.pending.push(item);
             None
         } else {
@@ -480,7 +535,7 @@ pub fn post_event_with_meta(app: &AppHandle, event: BgEvent) {
             let batch = {
                 let mut inner = state.chat_queue.lock();
                 let current_gen = *inner.coalesce_gen.get(&session_id).unwrap_or(&0);
-                if current_gen != expected_gen || inner.running {
+                if current_gen != expected_gen || inner.running_sessions.contains(&session_id) {
                     return;
                 }
                 let (mine, rest): (Vec<_>, Vec<_>) =
@@ -489,7 +544,7 @@ pub fn post_event_with_meta(app: &AppHandle, event: BgEvent) {
                 if mine.is_empty() {
                     return;
                 }
-                inner.running = true;
+                inner.running_sessions.insert(session_id);
                 state.chat_busy.store(true, Ordering::SeqCst);
                 coalesce_pending(mine)
             };
@@ -503,7 +558,7 @@ pub fn post_event_with_meta(app: &AppHandle, event: BgEvent) {
             if let Some(id) = last {
                 start_runner(app_clone.clone(), session_id, id);
             } else {
-                state.chat_queue.release(&app_clone);
+                state.chat_queue.release(&app_clone, session_id);
             }
         });
     }
@@ -560,15 +615,22 @@ mod tests {
     #[tokio::test]
     async fn wait_interrupted_wakes_on_detach_without_spurious_reuse() {
         let queue = Arc::new(ChatQueue::default());
-        let base = queue.detach_seq();
+        let base = queue.detach_seq(1);
+        let base_other = queue.detach_seq(2);
         let q2 = queue.clone();
         let handle = tokio::spawn(async move { q2.wait_interrupted(1, base).await });
         tokio::task::yield_now().await;
-        queue.request_detach();
+        // Detaching another session must NOT wake session 1.
+        queue.request_detach(2);
+        tokio::task::yield_now().await;
+        assert_eq!(queue.detach_seq(1), base);
+        assert_ne!(queue.detach_seq(2), base_other);
+
+        queue.request_detach(1);
         assert_eq!(handle.await.unwrap(), WaitInterrupt::Detached);
 
         // New wait captures updated base and should NOT wake immediately.
-        let next_base = queue.detach_seq();
+        let next_base = queue.detach_seq(1);
         let res = tokio::time::timeout(
             std::time::Duration::from_millis(30),
             queue.wait_interrupted(1, next_base),
@@ -580,7 +642,7 @@ mod tests {
     #[tokio::test]
     async fn wait_interrupted_wakes_on_user_message_for_same_session() {
         let queue = Arc::new(ChatQueue::default());
-        let base = queue.detach_seq();
+        let base = queue.detach_seq(7);
         let q2 = queue.clone();
         let handle = tokio::spawn(async move { q2.wait_interrupted(7, base).await });
         tokio::task::yield_now().await;
@@ -600,8 +662,8 @@ mod tests {
     #[tokio::test]
     async fn wait_interrupted_ignores_non_chat_session() {
         let queue = Arc::new(ChatQueue::default());
-        let base = queue.detach_seq();
-        queue.request_detach();
+        let base = queue.detach_seq(0);
+        queue.request_detach(0);
         let res = tokio::time::timeout(
             std::time::Duration::from_millis(30),
             queue.wait_interrupted(0, base),

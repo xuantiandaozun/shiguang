@@ -540,6 +540,26 @@ pub fn normalize_due(raw: &str) -> Option<String> {
 pub struct SessionView {
     pub session_id: i64,
     pub messages: Vec<ChatMsg>,
+    pub running: bool,
+    /// 若目标会话已在另一个聊天窗口打开，则直接聚焦该窗口并在本字段返回窗口名，不重复绑定。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focused_window: Option<String>,
+}
+
+fn resolve_chat_session(
+    state: &AppState,
+    window_label: Option<&str>,
+    session_id: Option<i64>,
+) -> Result<i64, String> {
+    if let Some(sid) = session_id.filter(|&id| id > 0) {
+        return Ok(sid);
+    }
+    if let Some(label) = window_label {
+        if let Some(sid) = state.chat_windows.session_for_window(label) {
+            return Ok(sid);
+        }
+    }
+    state.db.current_session_id().map_err(|e| e.to_string())
 }
 
 /// 把附件路径拼进用户消息。图片在主模型能看图时会由请求层直接嵌入，不必再调 read_image。
@@ -608,11 +628,11 @@ pub fn save_pasted_file(
     crate::clipboard::save_pasted_bytes(&app, &filename, &data)
 }
 
-#[tauri::command]
-pub async fn send_chat_message(
+pub async fn send_chat_message_to_session(
     app: AppHandle,
     text: String,
     attachments: Option<Vec<String>>,
+    session_id: i64,
 ) -> Result<i64, String> {
     let state = app.state::<AppState>();
     let native_vision = {
@@ -621,14 +641,13 @@ pub async fn send_chat_message(
     };
     let composed =
         compose_user_message(&text, attachments.as_deref().unwrap_or(&[]), native_vision)?;
-    let session_id = state.db.current_session_id().map_err(|e| e.to_string())?;
     let item = crate::chat_queue::Pending {
         session_id,
         content: composed.clone(),
         event: false,
         origin_turn_seq: 0,
     };
-    // AI 正在回复：消息排队，由主循环在下一步带进对话（追问），返回 0 表示尚未入库。
+    // 本会话 AI 正在回复：消息排队，由主循环在下一步带进对话（追问），返回 0 表示尚未入库。
     if let crate::chat_queue::Submit::Queued = state.chat_queue.submit(&app, item) {
         return Ok(0);
     }
@@ -636,7 +655,7 @@ pub async fn send_chat_message(
         Ok(id) => id,
         Err(e) => {
             // 占用已拿到，入库失败要交还。
-            state.chat_queue.release(&app);
+            state.chat_queue.release(&app, session_id);
             return Err(e.to_string());
         }
     };
@@ -651,6 +670,19 @@ pub async fn send_chat_message(
     let _ = app.emit("sessions-changed", ());
     crate::chat_queue::start_runner(app.clone(), session_id, msg_id);
     Ok(msg_id)
+}
+
+#[tauri::command]
+pub async fn send_chat_message(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    text: String,
+    attachments: Option<Vec<String>>,
+    session_id: Option<i64>,
+) -> Result<i64, String> {
+    let state = app.state::<AppState>();
+    let sid = resolve_chat_session(&state, Some(window.label()), session_id)?;
+    send_chat_message_to_session(app, text, attachments, sid).await
 }
 
 /// 阅读窗口通过系统保存对话框选定位置后导出 Markdown。
@@ -668,33 +700,39 @@ pub async fn save_reply_markdown(window: tauri::WebviewWindow, path: String, con
     }).await.map_err(|e| e.to_string())?
 }
 
-/// 中断当前回复：模型连接/流式输出、正在执行的工具、前台子代理以及本轮启动的
-/// 同步命令都会立刻收到取消信号；设了后台异步自动通知的任务不受影响。
+/// 中断指定会话的当前回复：仅取消该会话的模型连接、工具、前台子代理与排队消息，不影响其他聊天窗口。
 #[tauri::command]
-pub fn stop_chat_message(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+pub fn stop_chat_message(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    session_id: Option<i64>,
+) -> Result<(), String> {
+    let sid = resolve_chat_session(&state, Some(window.label()), session_id)?;
     let token = state
-        .chat_cancel
+        .chat_cancels
         .lock()
         .map_err(|e| e.to_string())?
-        .clone();
+        .get(&sid)
+        .cloned();
     // 先广播取消，避免确认框、SQLite 查询或子代理的锁延迟主请求和命令进程的中断。
     if let Some(t) = &token {
         t.cancel();
     }
-    state.ask_user.dismiss();
+    state.ask_user.dismiss(sid);
     let _ = app.emit(
         "ask-user-settled",
-        serde_json::json!({ "status": "dismissed" }),
+        serde_json::json!({ "session_id": sid, "status": "dismissed" }),
     );
-    state.subagents.cancel_attached();
-    state.bg_jobs.cancel_attached();
+    state.subagents.cancel_attached_for_session(sid);
+    state.bg_jobs.cancel_attached_for_session(sid);
     // 还没被处理的追问照常入库，下一轮对话能看到；只是不再自动接着回复。
-    for item in state.chat_queue.drain_all() {
+    for item in state.chat_queue.drain_user_and_clear_session(sid) {
         if let Err(e) = crate::chat_queue::persist(&app, &item, false) {
             log::warn!("排队消息入库失败: {e}");
         }
     }
-    let busy = state.chat_busy.load(Ordering::SeqCst);
+    let busy = state.chat_queue.is_session_running(sid);
     if token.is_some() || busy {
         Ok(())
     } else {
@@ -702,10 +740,16 @@ pub fn stop_chat_message(app: AppHandle, state: State<AppState>) -> Result<(), S
     }
 }
 
-/// 将当前正在等待的长任务切到后台异步运行（不终止任务本身，结束后自动发【后台通知】）。
+/// 将指定会话当前正在等待的长任务切到后台异步运行（不终止任务本身，结束后自动发【后台通知】）。
 #[tauri::command]
-pub fn detach_chat_wait(state: State<AppState>) {
-    state.chat_queue.request_detach();
+pub fn detach_chat_wait(
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    session_id: Option<i64>,
+) {
+    if let Ok(sid) = resolve_chat_session(&state, Some(window.label()), session_id) {
+        state.chat_queue.request_detach(sid);
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -861,17 +905,51 @@ fn messages_for_ui(messages: Vec<ChatMsg>) -> Vec<ChatMsg> {
 }
 
 #[tauri::command]
-pub fn get_current_session(state: State<AppState>) -> Result<SessionView, String> {
-    let session_id = state.db.current_session_id().map_err(|e| e.to_string())?;
+pub fn get_current_session(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    session_id: Option<i64>,
+) -> Result<SessionView, String> {
+    let label = window.label();
+    let sid = if let Some(explicit) = session_id.filter(|&id| id > 0) {
+        if state
+            .chat_windows
+            .other_window_holding_session(explicit, label)
+            .is_some()
+        {
+            // 若指定的会话已被其他窗口持有，退回到本窗已绑定的会话或新建空白会话，避免双窗同会话冲突。
+            if let Some(bound) = state.chat_windows.session_for_window(label) {
+                bound
+            } else {
+                state.db.create_session().map_err(|e| e.to_string())?
+            }
+        } else {
+            explicit
+        }
+    } else if let Some(bound) = state.chat_windows.session_for_window(label) {
+        bound
+    } else if label == "chat" {
+        state.db.current_session_id().map_err(|e| e.to_string())?
+    } else {
+        state.db.create_session().map_err(|e| e.to_string())?
+    };
+
+    if label == "chat" || label.starts_with("chat-") {
+        let _ = state.chat_windows.bind_window(label, sid);
+        let _ = app.emit("chat-windows-changed", ());
+    }
     let messages = messages_for_ui(
         state
             .db
-            .load_chat(session_id, 50)
+            .load_chat(sid, 50)
             .map_err(|e| e.to_string())?,
     );
     Ok(SessionView {
-        session_id,
+        session_id: sid,
         messages,
+        running: state.chat_queue.is_session_running(sid),
+        focused_window: None,
     })
 }
 
@@ -881,55 +959,130 @@ pub fn list_sessions(state: State<AppState>) -> Result<Vec<crate::db::SessionInf
 }
 
 #[tauri::command]
-pub fn new_session(app: AppHandle, state: State<AppState>) -> Result<SessionView, String> {
+pub fn new_session(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+) -> Result<SessionView, String> {
+    let label = window.label();
     let id = state.db.create_session().map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_current_session(id)
-        .map_err(|e| e.to_string())?;
+    if label == "chat" {
+        state
+            .db
+            .set_current_session(id)
+            .map_err(|e| e.to_string())?;
+    }
+    if label == "chat" || label.starts_with("chat-") {
+        let _ = state.chat_windows.bind_window(label, id);
+    }
     let _ = app.emit("sessions-changed", ());
+    let _ = app.emit("chat-windows-changed", ());
     Ok(SessionView {
         session_id: id,
         messages: vec![],
+        running: false,
+        focused_window: None,
     })
 }
 
 #[tauri::command]
 pub fn switch_session(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<AppState>,
     id: i64,
 ) -> Result<SessionView, String> {
-    state
-        .db
-        .set_current_session(id)
-        .map_err(|e| e.to_string())?;
+    let label = window.label();
+    if let Some(other) = state.chat_windows.other_window_holding_session(id, label) {
+        windows::focus_chat_window(&app, &other);
+        let cur_sid = resolve_chat_session(&state, Some(label), None)?;
+        let messages = messages_for_ui(
+            state
+                .db
+                .load_chat(cur_sid, 50)
+                .map_err(|e| e.to_string())?,
+        );
+        return Ok(SessionView {
+            session_id: cur_sid,
+            messages,
+            running: state.chat_queue.is_session_running(cur_sid),
+            focused_window: Some(crate::chat_windows::ChatWindowRegistry::window_title_for(&other)),
+        });
+    }
+    if label == "chat" {
+        state
+            .db
+            .set_current_session(id)
+            .map_err(|e| e.to_string())?;
+    }
+    if label == "chat" || label.starts_with("chat-") {
+        let _ = state.chat_windows.bind_window(label, id);
+    }
     let messages = messages_for_ui(state.db.load_chat(id, 50).map_err(|e| e.to_string())?);
     let _ = app.emit("sessions-changed", ());
+    let _ = app.emit("chat-windows-changed", ());
     Ok(SessionView {
         session_id: id,
         messages,
+        running: state.chat_queue.is_session_running(id),
+        focused_window: None,
     })
 }
 
 #[tauri::command]
 pub fn delete_session(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<AppState>,
     id: i64,
 ) -> Result<SessionView, String> {
-    let new_current = state.db.delete_session(id).map_err(|e| e.to_string())?;
+    let label = window.label();
+    if let Some(other) = state.chat_windows.other_window_holding_session(id, label) {
+        let title = crate::chat_windows::ChatWindowRegistry::window_title_for(&other);
+        return Err(format!("该会话正在「{title}」中打开，请先切换或关闭该窗口"));
+    }
+    if state.chat_queue.is_session_running(id) {
+        return Err("该会话正在执行任务，请先停止后再删除".to_string());
+    }
+    let was_mine = state.chat_windows.session_for_window(label) == Some(id);
+    let fallback = state.db.delete_session(id).map_err(|e| e.to_string())?;
     state.session_todos.drop_session(id);
+
+    let next_sid = if label == "chat" {
+        if state
+            .chat_windows
+            .other_window_holding_session(fallback, label)
+            .is_some()
+        {
+            let fresh = state.db.create_session().map_err(|e| e.to_string())?;
+            let _ = state.db.set_current_session(fresh);
+            fresh
+        } else {
+            fallback
+        }
+    } else if was_mine {
+        let fresh = state.db.create_session().map_err(|e| e.to_string())?;
+        fresh
+    } else {
+        resolve_chat_session(&state, Some(label), None)?
+    };
+
+    if label == "chat" || label.starts_with("chat-") {
+        let _ = state.chat_windows.bind_window(label, next_sid);
+    }
     let messages = messages_for_ui(
         state
             .db
-            .load_chat(new_current, 50)
+            .load_chat(next_sid, 50)
             .map_err(|e| e.to_string())?,
     );
     let _ = app.emit("sessions-changed", ());
+    let _ = app.emit("chat-windows-changed", ());
     Ok(SessionView {
-        session_id: new_current,
+        session_id: next_sid,
         messages,
+        running: state.chat_queue.is_session_running(next_sid),
+        focused_window: None,
     })
 }
 
@@ -939,20 +1092,28 @@ pub fn recall_message(state: State<AppState>, id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn load_chat_history(state: State<AppState>) -> Result<Vec<ChatMsg>, String> {
-    let session_id = state.db.current_session_id().map_err(|e| e.to_string())?;
+pub fn load_chat_history(
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    session_id: Option<i64>,
+) -> Result<Vec<ChatMsg>, String> {
+    let sid = resolve_chat_session(&state, Some(window.label()), session_id)?;
     Ok(messages_for_ui(
         state
             .db
-            .load_chat(session_id, 50)
+            .load_chat(sid, 50)
             .map_err(|e| e.to_string())?,
     ))
 }
 
 #[tauri::command]
-pub fn clear_chat_history(state: State<AppState>) -> Result<(), String> {
-    let session_id = state.db.current_session_id().map_err(|e| e.to_string())?;
-    state.db.clear_chat(session_id).map_err(|e| e.to_string())
+pub fn clear_chat_history(
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    session_id: Option<i64>,
+) -> Result<(), String> {
+    let sid = resolve_chat_session(&state, Some(window.label()), session_id)?;
+    state.db.clear_chat(sid).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1099,6 +1260,26 @@ pub fn toggle_chat(app: AppHandle) {
     windows::toggle_chat(&app);
 }
 
+/// 打开新的独立聊天窗口（必须是 async，避免在主线程创建 WebView 阻塞渲染）。
+#[tauri::command]
+pub async fn open_chat_window(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    session_id: Option<i64>,
+) -> Result<crate::chat_windows::ChatWindowInfo, String> {
+    windows::open_new_chat_window(&app, Some(window.label()), session_id)
+}
+
+#[tauri::command]
+pub fn list_chat_windows(state: State<AppState>) -> Vec<crate::chat_windows::ChatWindowInfo> {
+    state.chat_windows.list_windows(&state.db)
+}
+
+#[tauri::command]
+pub fn focus_chat_window(app: AppHandle, label: String) -> bool {
+    windows::focus_chat_window(&app, &label)
+}
+
 /// 悬浮球形状变化后同步原生窗口的可点击区域
 #[tauri::command]
 pub fn set_floatball_region(app: AppHandle, x: f64, y: f64, w: f64, h: f64, shape: String) -> Result<(), String> {
@@ -1117,8 +1298,8 @@ pub fn open_main_window(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn hide_chat(app: AppHandle) {
-    windows::hide_chat(&app);
+pub fn hide_chat(app: AppHandle, window: tauri::WebviewWindow) {
+    windows::hide_chat_window(&app, window.label());
 }
 
 #[tauri::command]
@@ -1264,21 +1445,35 @@ pub fn get_pending_plan(state: State<AppState>) -> Result<Option<Plan>, String> 
 }
 
 #[tauri::command]
-pub fn get_pending_ask(state: State<AppState>) -> Option<crate::ask_user::AskUserPrompt> {
-    state.ask_user.prompt()
+pub fn get_pending_ask(
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    session_id: Option<i64>,
+) -> Option<crate::ask_user::AskUserPrompt> {
+    let sid = resolve_chat_session(&state, Some(window.label()), session_id).ok()?;
+    state.ask_user.prompt(sid)
 }
 
 #[tauri::command]
 pub fn answer_ask_user(
+    window: tauri::WebviewWindow,
     state: State<AppState>,
     answers: Vec<crate::ask_user::AskAnswer>,
+    session_id: Option<i64>,
 ) -> Result<(), String> {
-    state.ask_user.answer(answers).map_err(|e| e.to_string())
+    let sid = resolve_chat_session(&state, Some(window.label()), session_id)?;
+    state.ask_user.answer(sid, answers).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn dismiss_ask_user(state: State<AppState>) {
-    state.ask_user.dismiss();
+pub fn dismiss_ask_user(
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    session_id: Option<i64>,
+) {
+    if let Ok(sid) = resolve_chat_session(&state, Some(window.label()), session_id) {
+        state.ask_user.dismiss(sid);
+    }
 }
 
 #[tauri::command]
@@ -1809,6 +2004,17 @@ pub async fn run_automation_workflow(
     scheduled: bool,
 ) -> Result<i64, String> {
     let state = app.state::<AppState>();
+    let target_sid = state.db.current_session_id().map_err(|e| e.to_string())?;
+    run_automation_workflow_in_session(app, id, scheduled, target_sid).await
+}
+
+async fn run_automation_workflow_in_session(
+    app: AppHandle,
+    id: i64,
+    scheduled: bool,
+    target_sid: i64,
+) -> Result<i64, String> {
+    let state = app.state::<AppState>();
     let workflow = state
         .db
         .automation_workflow_get(id)
@@ -1817,9 +2023,9 @@ pub async fn run_automation_workflow(
     if scheduled && !workflow.enabled {
         return Err("工作流已停用".into());
     }
-    // 定时工作流不应在当前对话忙碌时被标记为已运行；保留到下一轮调度重试。
-    if state.chat_busy.load(Ordering::SeqCst) {
-        return Err("聊天正在处理另一项任务，将在下一次调度时重试".into());
+    // 定时工作流不应在目标会话忙碌时被标记为已运行；保留到下一轮调度重试。
+    if state.chat_queue.is_session_running(target_sid) {
+        return Err("当前聊天窗口正在处理另一项任务，将在下一次调度时重试".into());
     }
     let next = next_workflow_run(&workflow.schedule_rule, workflow.next_run_at.as_deref());
     state
@@ -1832,16 +2038,25 @@ pub async fn run_automation_workflow(
     } else {
         "手动执行"
     };
-    let result = send_chat_message(app.clone(), format!("【运行工作流：{}｜{}】\n这是一次自主执行任务，不是预设脚本，也不是 Skill。请像处理聊天请求一样，依据目标自行规划并使用当前可用的全部工具完成工作；不要等待用户逐步发送下一条指令。按当前权限策略直接执行允许的操作，仅在危险、不可逆、提权或范围不明时确认。\n\n工作流目标与约束：\n{}", workflow.name, origin, workflow.prompt), None).await;
+    let result = send_chat_message_to_session(app.clone(), format!("【运行工作流：{}｜{}】\n这是一次自主执行任务，不是预设脚本，也不是 Skill。请像处理聊天请求一样，依据目标自行规划并使用当前可用的全部工具完成工作；不要等待用户逐步发送下一条指令。按当前权限策略直接执行允许的操作，仅在危险、不可逆、提权或范围不明时确认。\n\n工作流目标与约束：\n{}", workflow.name, origin, workflow.prompt), None, target_sid).await;
     if result.is_ok() {
-        windows::show_chat(&app);
+        windows::show_chat_for_session(&app, target_sid);
     }
     result
 }
 
 #[tauri::command]
-pub async fn run_automation_workflow_cmd(app: AppHandle, id: i64) -> Result<i64, String> {
-    run_automation_workflow(app, id, false).await
+pub async fn run_automation_workflow_cmd(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    id: i64,
+    session_id: Option<i64>,
+) -> Result<i64, String> {
+    let target_sid = {
+        let state = app.state::<AppState>();
+        resolve_chat_session(&state, Some(window.label()), session_id)?
+    };
+    run_automation_workflow_in_session(app, id, false, target_sid).await
 }
 
 #[tauri::command]
@@ -2103,17 +2318,19 @@ pub async fn deepseek_delete_file(
 #[tauri::command]
 pub async fn continue_chat_message(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     message_id: i64,
+    session_id: Option<i64>,
 ) -> Result<(), String> {
-    let session_id = state.db.current_session_id().map_err(|e| e.to_string())?;
-    if !state.chat_queue.try_acquire(&app) {
-        return Err("当前有回复正在生成，请稍后再试".to_string());
+    let session_id = resolve_chat_session(&state, Some(window.label()), session_id)?;
+    if !state.chat_queue.try_acquire(&app, session_id) {
+        return Err("当前会话有回复正在生成，请稍后再试".to_string());
     }
     let cancel = tokio_util::sync::CancellationToken::new();
     {
-        let mut guard = state.chat_cancel.lock().map_err(|e| e.to_string())?;
-        *guard = Some(cancel.clone());
+        let mut guard = state.chat_cancels.lock().map_err(|e| e.to_string())?;
+        guard.insert(session_id, cancel.clone());
     }
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -2125,10 +2342,16 @@ pub async fn continue_chat_message(
         )
         .await;
         if let Err(e) = res {
-            let _ = app_clone.emit("llm-error", serde_json::json!({ "message": e.to_string() }));
+            let _ = app_clone.emit(
+                "llm-error",
+                serde_json::json!({ "session_id": session_id, "message": e.to_string() }),
+            );
         }
         let st = app_clone.state::<AppState>();
-        st.chat_queue.release(&app_clone);
+        if let Ok(mut guard) = st.chat_cancels.lock() {
+            guard.remove(&session_id);
+        }
+        st.chat_queue.release(&app_clone, session_id);
     });
     Ok(())
 }
@@ -2136,24 +2359,26 @@ pub async fn continue_chat_message(
 #[tauri::command]
 pub async fn regenerate_chat_message(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     message_id: i64,
+    session_id: Option<i64>,
 ) -> Result<i64, String> {
-    let session_id = state.db.current_session_id().map_err(|e| e.to_string())?;
-    if !state.chat_queue.try_acquire(&app) {
-        return Err("当前有回复正在生成，请稍后再试".to_string());
+    let session_id = resolve_chat_session(&state, Some(window.label()), session_id)?;
+    if !state.chat_queue.try_acquire(&app, session_id) {
+        return Err("当前会话有回复正在生成，请稍后再试".to_string());
     }
     let history = state.db.load_chat(session_id, 200).map_err(|e| e.to_string())?;
     let Some(pos) = history.iter().position(|m| m.id == message_id && m.role == "assistant") else {
-        state.chat_queue.release(&app);
+        state.chat_queue.release(&app, session_id);
         return Err("找不到要重新生成的助手回复".to_string());
     };
     let Some(user_msg) = history[..pos].iter().rev().find(|m| m.role == "user") else {
-        state.chat_queue.release(&app);
+        state.chat_queue.release(&app, session_id);
         return Err("找不到对应的用户提问".to_string());
     };
     if let Err(e) = state.db.delete_chat_message(message_id) {
-        state.chat_queue.release(&app);
+        state.chat_queue.release(&app, session_id);
         return Err(e.to_string());
     }
     let snapshot = state.session_todos.begin_turn(session_id);

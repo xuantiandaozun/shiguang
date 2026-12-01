@@ -39,6 +39,7 @@ const paths = {
   bolt: "M13 2L4 14h7l-1 8 9-12h-7z",
   chevronDown: "M6 9l6 6 6-6",
   chevronRight: "M9 6l6 6-6 6",
+  newWindow: "M14 4h6v6M10 14 20 4M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5",
 } as const;
 export type IconName = keyof typeof paths;
 export default function Icon({ name, className = "", style }: { name: IconName; className?: string; style?: CSSProperties }) {

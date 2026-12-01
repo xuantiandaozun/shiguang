@@ -5,6 +5,7 @@
   "windows": [
     "floatball",
     "chat",
+    "chat-*",
     "main",
     "reminder",
     "delegation-*",

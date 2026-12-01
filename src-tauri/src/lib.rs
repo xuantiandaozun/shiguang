@@ -8,6 +8,7 @@ pub mod bg_jobs;
 pub mod browser;
 pub mod builtin_skills;
 pub mod chat_queue;
+pub mod chat_windows;
 pub mod cli_json;
 pub mod clipboard;
 pub mod commands;
@@ -53,12 +54,14 @@ pub struct AppState {
     pub servers: servers::ServerHub,
     /// 托盘「暂停自动整理」开关；true 时 watcher 不做任何自动移动
     pub auto_paused: AtomicBool,
-    /// 防止聊天并发发送
+    /// 是否有任意聊天会话正在运行（兼容调度器与旧接口）
     pub chat_busy: AtomicBool,
-    /// 当前聊天回复的取消令牌；每次发送新建，stop_chat_message 触发取消
-    pub chat_cancel: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
-    /// AI 忙时的追问与后台事件队列
+    /// 每个会话独立的取消令牌；多聊天窗口并发运行时互不干扰
+    pub chat_cancels: std::sync::Mutex<std::collections::HashMap<i64, tokio_util::sync::CancellationToken>>,
+    /// AI 忙时的追问与后台事件队列（按 session_id 隔离）
     pub chat_queue: chat_queue::ChatQueue,
+    /// 多聊天窗口注册表与独占型资源防冲突协调器
+    pub chat_windows: chat_windows::ChatWindowRegistry,
     /// 浏览器操作统一入口（扩展桥 / CDP）
     pub browser: browser::Hub,
     /// 本地 OCR（PaddleOCR），首次识别时懒加载模型
@@ -133,6 +136,7 @@ pub fn run() {
                         && !label.starts_with("applet-servers-servers-")
                         && !label.starts_with("terminal-")
                         && !label.starts_with("sftp-")
+                        && !label.starts_with("chat-")
                 })
                 .build(),
         )
@@ -142,14 +146,24 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![]),
         ))
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 let label = window.label();
                 if label == "main" || label == "chat" {
                     api.prevent_close();
                     let _ = window.hide();
                 }
             }
+            tauri::WindowEvent::Destroyed => {
+                let label = window.label();
+                if label.starts_with("chat-") {
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        state.chat_windows.unregister_window(label);
+                    }
+                    let _ = tauri::Emitter::emit(window.app_handle(), "chat-windows-changed", ());
+                }
+            }
+            _ => {}
         })
         .setup(|app| {
             let app_dir = app
@@ -178,8 +192,9 @@ pub fn run() {
                 db,
                 auto_paused: AtomicBool::new(paused),
                 chat_busy: AtomicBool::new(false),
-                chat_cancel: std::sync::Mutex::new(None),
+                chat_cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
                 chat_queue: chat_queue::ChatQueue::default(),
+                chat_windows: chat_windows::ChatWindowRegistry::new(),
                 browser: browser::Hub::spawn(&app_dir),
                 ocr: ocr::OcrEngine::new(&app_dir),
                 tasks: tasks::TaskManager::new(&app_dir),
@@ -218,8 +233,13 @@ pub fn run() {
             // 每次进程启动开空白会话（已有空会话则复用），与聊天窗欢迎态一致。
             {
                 let state = app.state::<AppState>();
-                if let Err(e) = state.db.start_fresh_session_if_needed() {
-                    log::warn!("启动时创建新会话失败: {}", e);
+                match state.db.start_fresh_session_if_needed() {
+                    Ok(sid) => {
+                        let _ = state.chat_windows.bind_window("chat", sid);
+                    }
+                    Err(e) => {
+                        log::warn!("启动时创建新会话失败: {}", e);
+                    }
                 }
             }
             // Catch up NTFS changes that occurred while the app was closed.
@@ -327,6 +347,9 @@ pub fn run() {
             commands::show_agent_run_window,
             commands::finish_agent_run_worktree,
             commands::toggle_chat,
+            commands::open_chat_window,
+            commands::list_chat_windows,
+            commands::focus_chat_window,
             commands::set_floatball_region,
             commands::open_main_window,
             commands::hide_chat,

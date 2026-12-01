@@ -76,6 +76,15 @@ impl BgJobHub {
         }
     }
 
+    /// 仅停止指定会话中尚未脱离的（前台等待中）任务，避免多窗口互相打断。
+    pub fn cancel_attached_for_session(&self, session_id: i64) {
+        for entry in self.lock().values() {
+            if entry.session_id == session_id && !entry.detached.load(Ordering::SeqCst) {
+                entry.cancel.cancel();
+            }
+        }
+    }
+
     pub fn stop(&self, app: &AppHandle, id: &str) -> Result<()> {
         let entry = {
             let jobs = self.lock();
@@ -215,7 +224,7 @@ impl BgJobHub {
             }
         });
 
-        let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq();
+        let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq(session_id);
         let auto_grace = async {
             if session_id > 0 && grace_secs > 0 {
                 tokio::time::sleep(std::time::Duration::from_secs(grace_secs)).await;

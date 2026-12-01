@@ -5,10 +5,12 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ipc, onEvent } from "../lib/ipc";
 import type {
   ActiveBgTask,
+  ChatWindowInfo,
   Plan,
   ExecResult,
   ChatMsg,
   SessionInfo,
+  SessionView,
   AskUserPrompt,
   AskAnswer,
   AskQuestion,
@@ -156,10 +158,18 @@ function overlayPending(msgs: UiMessage[], plan: Plan | null, ask: AskUserPrompt
 async function loadSessionChrome(sessionId: number) {
   const [plan, ask, todos] = await Promise.all([
     ipc.getPendingPlan().catch(() => null),
-    ipc.getPendingAsk().catch(() => null),
+    ipc.getPendingAsk(sessionId).catch(() => null),
     ipc.getSessionTodos(sessionId).catch(() => [] as SessionTodo[]),
   ]);
   return { plan, ask, todos };
+}
+
+function initialUrlSessionId(): number | null {
+  const hash = window.location.hash.replace(/^#\/?/, "");
+  const raw = new URLSearchParams(hash.split("?")[1] ?? "").get("session_id");
+  if (!raw) return null;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
 const fileName = (p: string) => p.replace(/\\/g, "/").split("/").pop() || p;
@@ -236,11 +246,18 @@ export default function ChatPanel() {
   const queuedRef = useRef<string[]>([]);
   const [showSessions, setShowSessions] = useState(false);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [chatWindows, setChatWindows] = useState<ChatWindowInfo[]>([]);
+  const [openingWindow, setOpeningWindow] = useState(false);
   const [currentSessionId, setCurrentSessionId] = useState<number | null>(null);
   const workflows: AutomationWorkflow[] = [];
   const [slashIndex, setSlashIndex] = useState(0);
+  const windowLabelRef = useRef<string>(getCurrentWindow().label);
+  const windowLabel = windowLabelRef.current;
+  const isMainChat = windowLabel === "chat";
   const currentSessionIdRef = useRef<number | null>(null);
   currentSessionIdRef.current = currentSessionId;
+  const pendingPlanRef = useRef<Plan | null>(null);
+  pendingPlanRef.current = pendingPlan;
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -382,6 +399,10 @@ export default function ChatPanel() {
     ipc.listSessions().then(setSessions).catch(() => {});
   }, []);
 
+  const refreshChatWindows = useCallback(() => {
+    ipc.listChatWindows().then(setChatWindows).catch(() => {});
+  }, []);
+
   const refreshActiveBgTasks = useCallback(() => {
     ipc.listActiveBgTasks().then(setActiveBgTasks).catch(() => {});
   }, []);
@@ -394,37 +415,48 @@ export default function ChatPanel() {
       if (disposed) u();
       else cleanups.push(u);
     };
+    const isForMe = (sid?: number | null) =>
+      sid == null || sid === currentSessionIdRef.current;
 
-    add<{ delta: string }>("llm-token", (p) => appendToken(p.delta));
-    add<{ delta: string }>("llm-reasoning", (p) => appendReasoning(p.delta));
-    add<{ db_id: number; delta: string }>("deepseek-continue-token", (p) =>
-      appendContinueToken(p.db_id, p.delta),
-    );
-    add<{ db_id: number; content: string; meta?: DeepSeekMessageMeta }>(
+    add<{ session_id?: number; delta: string }>("llm-token", (p) => {
+      if (isForMe(p.session_id)) appendToken(p.delta);
+    });
+    add<{ session_id?: number; delta: string }>("llm-reasoning", (p) => {
+      if (isForMe(p.session_id)) appendReasoning(p.delta);
+    });
+    add<{ session_id?: number; db_id: number; delta: string }>("deepseek-continue-token", (p) => {
+      if (isForMe(p.session_id)) appendContinueToken(p.db_id, p.delta);
+    });
+    add<{ session_id?: number; db_id: number; content: string; meta?: DeepSeekMessageMeta }>(
       "deepseek-continue-done",
-      (p) => finishContinueMessage(p.db_id, p.content, p.meta),
+      (p) => {
+        if (isForMe(p.session_id)) finishContinueMessage(p.db_id, p.content, p.meta);
+      },
     );
-    add<{ content: string; db_id?: number }>("llm-message-done", (p) => {
-      finishStreaming(p.content, p.db_id);
+    add<{ session_id?: number; content: string; db_id?: number }>("llm-message-done", (p) => {
+      if (isForMe(p.session_id)) finishStreaming(p.content, p.db_id);
     });
     add("settings-changed", () => {
       ipc.getSettings().then(setChatSettings).catch(() => {});
     });
-    add<{ content: string }>("llm-cancelled", (p) => {
+    add<{ session_id?: number; content: string }>("llm-cancelled", (p) => {
+      if (!isForMe(p.session_id)) return;
       finishStreaming(p.content.trim() ? `${p.content}\n\n（已中断）` : undefined);
       if (!p.content.trim()) {
         addMessage({ role: "system", content: "已中断。" });
       }
     });
-    add<{ message: string }>("llm-error", (p) => {
+    add<{ session_id?: number; message: string }>("llm-error", (p) => {
+      if (!isForMe(p.session_id)) return;
       finishStreaming();
       addMessage({ role: "system", content: `出错了：${p.message}` });
     });
     add<SessionTodoSnapshot>("session-todos", (p) => {
       if (p.session_id === currentSessionIdRef.current) setSessionTodos(p.todos);
     });
-    // 一轮回复开始（含排队追问、后台通知自动触发的轮次）：补上流式占位
-    add<{ session_id: number }>("chat-turn-started", () => {
+    // 一轮回复开始（含排队追问、后台通知自动触发的轮次）：仅属于本窗口会话时补流式占位
+    add<{ session_id: number }>("chat-turn-started", (p) => {
+      if (p.session_id !== currentSessionIdRef.current) return;
       if (useChatStore.getState().streaming) return;
       addMessage({ role: "assistant", content: "", streaming: true });
       setStreaming(true);
@@ -456,7 +488,8 @@ export default function ChatPanel() {
         addMessage({ role: "system", content: p.content });
       }
     });
-    add<{ name: string; status: string; result?: unknown }>("tool-status", (p) => {
+    add<{ session_id?: number; name: string; status: string; result?: unknown }>("tool-status", (p) => {
+      if (!isForMe(p.session_id)) return;
       if (p.name === "todo_write") return;
       if (p.status === "running") {
         addMessage({ role: "tool", toolName: p.name, content: "", streaming: true });
@@ -472,16 +505,23 @@ export default function ChatPanel() {
         );
       }
     });
-    add<Plan>("plan-proposed", (p) => {
+    add<Plan & { session_id?: number }>("plan-proposed", (p) => {
+      if (!isForMe(p.session_id)) return;
       setPendingPlan(p);
       addMessage({ role: "assistant", content: "我拟了一份整理方案，请确认：", plan: p });
     });
-    add<AskUserPrompt>("ask-user", (p) => {
+    add<AskUserPrompt & { session_id?: number }>("ask-user", (p) => {
+      if (!isForMe(p.session_id)) return;
       setPendingAsk(p);
       addMessage({ role: "assistant", content: "", ask: p });
     });
-    add("ask-user-settled", () => settleAsk());
+    add<{ session_id?: number } | undefined>("ask-user-settled", (p) => {
+      if (!isForMe(p?.session_id)) return;
+      settleAsk();
+    });
     add<ExecResult>("plan-executed", (p) => {
+      const mine = pendingPlanRef.current?.id === p.plan_id;
+      if (!mine) return;
       setPendingPlan(null);
       const parts = [`移动 ${p.moved} 项`];
       if (p.deleted) parts.push(`删除 ${p.deleted} 项（已放入回收站，可从系统回收站恢复）`);
@@ -491,11 +531,16 @@ export default function ChatPanel() {
         content: `整理完成：${parts.join("，")}。移动项如需还原，可在主窗口「操作记录」一键撤销。`,
       });
     });
-    add<{ plan_id: number }>("plan-cancelled", () => {
+    add<{ plan_id: number }>("plan-cancelled", (p) => {
+      if (pendingPlanRef.current?.id !== p.plan_id) return;
       setPendingPlan(null);
       addMessage({ role: "system", content: "已取消该整理方案。" });
     });
-    add("sessions-changed", refreshSessions);
+    add("sessions-changed", () => {
+      refreshSessions();
+      refreshChatWindows();
+    });
+    add("chat-windows-changed", refreshChatWindows);
     add("task-changed", refreshActiveBgTasks);
     add("agent-run-changed", refreshActiveBgTasks);
     add("subagent-started", refreshActiveBgTasks);
@@ -503,15 +548,17 @@ export default function ChatPanel() {
     add("delegation-changed", refreshActiveBgTasks);
     add("remote-tasks-changed", refreshActiveBgTasks);
     add("bg-jobs-changed", refreshActiveBgTasks);
-    // 别的窗口（如录屏编辑）把要求填进输入框，由用户确认后发送
-    add<{ text: string }>("chat-prefill", (p) => {
+    // 别的窗口（如录屏编辑）把要求填进输入框，仅主聊天窗或显式目标窗口接收，避免多窗重复填入
+    add<{ text: string; window_label?: string }>("chat-prefill", (p) => {
+      if (p.window_label ? p.window_label !== windowLabelRef.current : !isMainChat) return;
       setInput(p.text);
       window.setTimeout(() => inputRef.current?.focus(), 80);
     });
 
+    const urlSessionId = initialUrlSessionId();
     const hydrate = (attempt = 0) => {
       ipc
-        .getCurrentSession()
+        .getCurrentSession(urlSessionId)
         .then(async (view) => {
           const chrome = await loadSessionChrome(view.session_id);
           if (disposed) return;
@@ -519,7 +566,13 @@ export default function ChatPanel() {
           setPendingPlan(chrome.plan);
           setPendingAsk(chrome.ask);
           setSessionTodos(chrome.todos);
-          setMessages(overlayPending(mapHistory(view.messages), chrome.plan, chrome.ask));
+          const nextMsgs = overlayPending(mapHistory(view.messages), chrome.plan, chrome.ask);
+          if (view.running) {
+            nextMsgs.push({ id: `running-${Date.now()}`, role: "assistant", content: "", streaming: true });
+          }
+          setMessages(nextMsgs);
+          setStreaming(Boolean(view.running));
+          refreshChatWindows();
         })
         .catch(() => {
           if (disposed || attempt >= 20) return;
@@ -528,6 +581,7 @@ export default function ChatPanel() {
     };
     hydrate();
     refreshSessions();
+    refreshChatWindows();
     refreshActiveBgTasks();
     ipc.getSettings().then(setChatSettings).catch(() => {});
 
@@ -560,7 +614,7 @@ export default function ChatPanel() {
     setStreaming(true);
     setSessionTodos([]);
     try {
-      const dbId = await ipc.runAutomationWorkflow(workflowId);
+      const dbId = await ipc.runAutomationWorkflow(workflowId, currentSessionIdRef.current);
       attachDbId(localId, dbId);
     } catch (e) {
       finishStreaming();
@@ -618,7 +672,7 @@ export default function ChatPanel() {
       queuedRef.current.push(display);
       setQueued([...queuedRef.current]);
       try {
-        const id = await ipc.sendChat(text, files.length ? files : undefined);
+        const id = await ipc.sendChat(text, files.length ? files : undefined, currentSessionIdRef.current);
         // 恰好赶上空闲（上一轮刚结束）：直接作为新一轮发出
         if (id > 0) {
           const i = queuedRef.current.indexOf(display);
@@ -644,7 +698,7 @@ export default function ChatPanel() {
     setStreaming(true);
     setSessionTodos([]);
     try {
-      const dbId = await ipc.sendChat(text, files.length ? files : undefined);
+      const dbId = await ipc.sendChat(text, files.length ? files : undefined, currentSessionIdRef.current);
       if (dbId > 0) attachDbId(localId, dbId);
     } catch (e) {
       finishStreaming();
@@ -660,7 +714,7 @@ export default function ChatPanel() {
       setQueued([]);
     }
     try {
-      await ipc.stopChat();
+      await ipc.stopChat(currentSessionIdRef.current);
     } catch {
       // 后端已无进行中回复（例如恰好刚结束或已中断）：复位本地流式状态，避免按钮卡死。
       finishStreaming();
@@ -671,7 +725,7 @@ export default function ChatPanel() {
   const detachWait = async () => {
     setDetaching(true);
     try {
-      await ipc.detachChatWait();
+      await ipc.detachChatWait(currentSessionIdRef.current);
     } catch {
       setDetaching(false);
     }
@@ -706,13 +760,38 @@ export default function ChatPanel() {
     }
   };
 
-  const adoptSession = async (view: { session_id: number; messages: ChatMsg[] }) => {
+  const adoptSession = async (view: SessionView) => {
+    if (view.focused_window) {
+      setShowSessions(false);
+      return;
+    }
     const chrome = await loadSessionChrome(view.session_id);
     setCurrentSessionId(view.session_id);
     setPendingPlan(chrome.plan);
     setPendingAsk(chrome.ask);
     setSessionTodos(chrome.todos);
-    setMessages(overlayPending(mapHistory(view.messages), chrome.plan, chrome.ask));
+    const nextMsgs = overlayPending(mapHistory(view.messages), chrome.plan, chrome.ask);
+    if (view.running) {
+      nextMsgs.push({ id: `running-${Date.now()}`, role: "assistant", content: "", streaming: true });
+    }
+    setMessages(nextMsgs);
+    setStreaming(Boolean(view.running));
+    refreshChatWindows();
+  };
+
+  const openNewWindow = async (targetSessionId?: number | null) => {
+    if (openingWindow) return;
+    setOpeningWindow(true);
+    try {
+      await ipc.openChatWindow(targetSessionId ?? null);
+      refreshChatWindows();
+      refreshSessions();
+      if (targetSessionId != null) setShowSessions(false);
+    } catch (e) {
+      addMessage({ role: "system", content: `打开新聊天窗口失败：${String(e)}` });
+    } finally {
+      setOpeningWindow(false);
+    }
   };
 
   const createSession = async () => {
@@ -766,7 +845,7 @@ export default function ChatPanel() {
 
   const answerAsk = async (answers: AskAnswer[]) => {
     try {
-      await ipc.answerAskUser(answers);
+      await ipc.answerAskUser(answers, currentSessionIdRef.current);
     } catch (e) {
       addMessage({ role: "system", content: `没能记下你的选择：${String(e)}` });
     }
@@ -774,7 +853,7 @@ export default function ChatPanel() {
 
   const skipAsk = async () => {
     try {
-      await ipc.dismissAskUser();
+      await ipc.dismissAskUser(currentSessionIdRef.current);
     } catch {
       settleAsk();
     }
@@ -837,7 +916,7 @@ export default function ChatPanel() {
     if (streaming) return;
     startContinueMessage(dbId);
     try {
-      await ipc.continueChatMessage(dbId);
+      await ipc.continueChatMessage(dbId, currentSessionIdRef.current);
     } catch (e) {
       finishStreaming();
       addMessage({ role: "system", content: `继续生成失败：${String(e)}` });
@@ -851,7 +930,7 @@ export default function ChatPanel() {
     setStreaming(true);
     setSessionTodos([]);
     try {
-      await ipc.regenerateChatMessage(m.dbId);
+      await ipc.regenerateChatMessage(m.dbId, currentSessionIdRef.current);
     } catch (e) {
       finishStreaming();
       addMessage({ role: "system", content: `重新生成失败：${String(e)}` });
@@ -871,6 +950,10 @@ export default function ChatPanel() {
     if (!canDetachWait) setDetaching(false);
   }, [canDetachWait]);
 
+  const myWindowInfo = chatWindows.find((w) => w.label === windowLabel);
+  const peerWindows = chatWindows.filter((w) => w.label !== windowLabel);
+  const showWindowBadge = chatWindows.length > 1 || !isMainChat;
+
   return (
     <div className="relative h-full flex flex-col rounded-2xl overflow-hidden bg-slate-900/95 backdrop-blur border border-slate-700/60 shadow-2xl">
       <div
@@ -879,17 +962,33 @@ export default function ChatPanel() {
       >
         <div data-tauri-drag-region className="flex items-center gap-2 min-w-0">
           <img src={appIcon} alt="拾光" className="w-5 h-5 rounded-full shrink-0" draggable={false} />
-          <span data-tauri-drag-region className="text-[#1f2329] text-sm font-semibold tracking-tight">
+          <span data-tauri-drag-region className="text-[#1f2329] text-sm font-semibold tracking-tight shrink-0">
             拾光
           </span>
+          {showWindowBadge && (
+            <span
+              data-tauri-drag-region
+              className="shrink-0 px-1.5 py-0.5 rounded-md bg-[#f3f4f6] border border-[#dfe3e8] text-[10px] font-medium text-[#646a73]"
+            >
+              {myWindowInfo?.title ?? (isMainChat ? "窗口 1" : windowLabel)}
+            </span>
+          )}
           {streaming && (
-            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#fff4e2] border border-[#e8a23a]/60 text-[10px] font-medium text-[#875318]">
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#fff4e2] border border-[#e8a23a]/60 text-[10px] font-medium text-[#875318] shrink-0">
               <span className="w-1.5 h-1.5 rounded-full bg-[#c98428] animate-pulse" />
               运行中
             </span>
           )}
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            onClick={() => void openNewWindow(null)}
+            disabled={openingWindow}
+            className="w-7 h-7 rounded-md flex items-center justify-center text-[#646a73] hover:text-[#1f2329] hover:bg-[#f3f4f6] disabled:opacity-40 transition"
+            title="新开独立聊天窗口（并行对话，互不干扰）"
+          >
+            <Icon name="newWindow" />
+          </button>
           <button
             onClick={createSession}
             className="w-7 h-7 rounded-md flex items-center justify-center text-[#646a73] hover:text-[#1f2329] hover:bg-[#f3f4f6] transition"
@@ -901,6 +1000,7 @@ export default function ChatPanel() {
             onClick={() => {
               setShowSessions((v) => !v);
               refreshSessions();
+              refreshChatWindows();
             }}
             title="历史会话"
             className={`w-7 h-7 rounded-md flex items-center justify-center transition ${
@@ -918,15 +1018,83 @@ export default function ChatPanel() {
           >
             <Icon name="settings" /><span className="sr-only">主面板</span>
           </button>
-          <button
-            onClick={() => ipc.hideChat().catch(() => {})}
-            className="w-7 h-7 rounded-md flex items-center justify-center text-[#646a73] hover:text-[#1f2329] hover:bg-[#f3f4f6] transition text-xs"
-            title="收起"
-          >
-            —
-          </button>
+          {isMainChat ? (
+            <button
+              onClick={() => ipc.hideChat().catch(() => {})}
+              className="w-7 h-7 rounded-md flex items-center justify-center text-[#646a73] hover:text-[#1f2329] hover:bg-[#f3f4f6] transition text-xs"
+              title="收起"
+            >
+              —
+            </button>
+          ) : (
+            <>
+              <button
+                onClick={() => getCurrentWindow().minimize().catch(() => {})}
+                className="w-7 h-7 rounded-md flex items-center justify-center text-[#646a73] hover:text-[#1f2329] hover:bg-[#f3f4f6] transition text-xs"
+                title="最小化"
+              >
+                —
+              </button>
+              <button
+                onClick={() => ipc.hideChat().catch(() => {})}
+                className="w-7 h-7 rounded-md flex items-center justify-center text-[#646a73] hover:text-rose-600 hover:bg-rose-50 transition text-xs"
+                title="关闭此聊天窗口（会话历史会保留）"
+              >
+                ✕
+              </button>
+            </>
+          )}
         </div>
       </div>
+
+      {peerWindows.length > 0 && (
+        <div className="shrink-0 px-2.5 py-1.5 bg-[#f8f9fb] border-b border-[#e2e5e9] flex items-center gap-1.5 overflow-x-auto scrollbar-thin">
+          <span className="shrink-0 text-[10px] font-medium text-[#8c939d]">其他窗口</span>
+          {peerWindows.map((w) => {
+            const toolLabel = w.current_tool ? (toolLabels[w.current_tool] ?? w.current_tool) : null;
+            const detail = w.running
+              ? toolLabel
+                ? `执行：${toolLabel}`
+                : w.goal || "运行中"
+              : w.session_title || "空闲";
+            const tooltip = [
+              `${w.title} · ${w.running ? "运行中" : "空闲"}`,
+              w.goal ? `任务：${w.goal}` : `会话：${w.session_title}`,
+              w.workspace_name ? `工作区：${w.workspace_name}` : "",
+              w.resources.length ? `占用资源：${w.resources.join("、")}` : "",
+              "点击切换到该窗口",
+            ]
+              .filter(Boolean)
+              .join("\n");
+            return (
+              <button
+                key={w.label}
+                type="button"
+                onClick={() => void ipc.focusChatWindow(w.label).catch(() => {})}
+                title={tooltip}
+                className={`shrink-0 inline-flex items-center gap-1.5 max-w-[200px] px-2 py-0.5 rounded-full border text-[11px] transition ${
+                  w.running
+                    ? "bg-[#fffaf0] border-[#e8a23a]/60 text-[#875318] hover:bg-[#fff4e2]"
+                    : "bg-white border-[#dfe3e8] text-[#646a73] hover:text-[#1f2329] hover:border-[#c98428]/50"
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    w.running ? "bg-[#c98428] animate-pulse" : "bg-emerald-500/70"
+                  }`}
+                />
+                <span className="font-medium shrink-0">{w.title}</span>
+                <span className="truncate opacity-80">{detail}</span>
+                {w.resources.length > 0 && (
+                  <span className="shrink-0 px-1 rounded bg-[#fff0d4] text-[#875318] text-[9px]">
+                    占资源
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       <SessionProgressBar items={sessionTodos} />
 
@@ -1234,34 +1402,57 @@ export default function ChatPanel() {
             {sessions.length === 0 && (
               <div className="text-center text-slate-500 text-xs py-8">暂无历史会话</div>
             )}
-            {sessions.map((s) => (
-              <div
-                key={s.id}
-                onClick={() => switchTo(s.id)}
-                className={`group flex items-center gap-2 rounded-lg px-3 py-2.5 cursor-pointer transition ${
-                  s.id === currentSessionId
-                    ? "bg-sky-500/15 border border-sky-500/40"
-                    : "bg-slate-800/60 border border-transparent hover:bg-slate-800"
-                }`}
-              >
-                <div className="flex-1 min-w-0">
-                  <div className="text-sm text-slate-100 truncate">{s.title || "新会话"}</div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    {s.updated_at.slice(0, 16)} · {s.msg_count} 条
-                  </div>
-                </div>
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    removeSession(s.id);
-                  }}
-                  className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-rose-400 text-sm px-1 transition"
-                  title="删除会话"
+            {sessions.map((s) => {
+              const holder = chatWindows.find((w) => w.session_id === s.id);
+              const heldByOther = holder && holder.label !== windowLabel;
+              return (
+                <div
+                  key={s.id}
+                  onClick={() => switchTo(s.id)}
+                  className={`group flex items-center gap-2 rounded-lg px-3 py-2.5 cursor-pointer transition ${
+                    s.id === currentSessionId
+                      ? "bg-sky-500/15 border border-sky-500/40"
+                      : "bg-slate-800/60 border border-transparent hover:bg-slate-800"
+                  }`}
                 >
-                  ✕
-                </button>
-              </div>
-            ))}
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-sm text-slate-100 truncate">{s.title || "新会话"}</span>
+                      {heldByOther && (
+                        <span className="shrink-0 px-1.5 py-0.5 rounded bg-[#fff4e2] border border-[#e8a23a]/60 text-[10px] text-[#875318]">
+                          {holder.title}{holder.running ? " · 运行中" : " 打开中"}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      {s.updated_at.slice(0, 16)} · {s.msg_count} 条
+                    </div>
+                  </div>
+                  {!holder && (
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void openNewWindow(s.id);
+                      }}
+                      className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-[#a36313] text-xs px-1 transition"
+                      title="在独立新窗口中打开此会话"
+                    >
+                      <Icon name="newWindow" className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      removeSession(s.id);
+                    }}
+                    className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-rose-400 text-sm px-1 transition"
+                    title="删除会话"
+                  >
+                    ✕
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

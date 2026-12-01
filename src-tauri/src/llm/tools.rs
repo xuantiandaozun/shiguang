@@ -664,7 +664,7 @@ async fn execute_inner(
         }
     }
     if crate::plugins::authoring::TOOL_NAMES.contains(&name) {
-        return crate::plugins::authoring::execute(app, name, args, cancel).await;
+        return crate::plugins::authoring::execute(app, name, args, cancel, session_id).await;
     }
     if crate::workspaces::TOOL_NAMES.contains(&name) {
         return crate::workspaces::execute(app, name, args, cancel, session_id).await;
@@ -682,7 +682,7 @@ async fn execute_inner(
         return crate::recorder::screenshot::execute(app, name, args).await;
     }
     if crate::recorder::TOOL_NAMES.contains(&name) {
-        return crate::recorder::execute(app, name, args, cancel).await;
+        return crate::recorder::execute(app, name, args, cancel, session_id).await;
     }
     match name {
         "discover_capabilities" => {
@@ -1318,7 +1318,7 @@ async fn execute_inner(
         "browser_fast_loop" => crate::system_one::fast_browser_loop(app, args).await,
         n if crate::browser::operations::TOOL_NAMES.contains(&n) => crate::browser::operations::execute(app, n, args, cancel).await,
         n if n.starts_with("browser_") => browser_tool(app, n, args).await,
-        "propose_organization" => propose_organization(app, db, args),
+        "propose_organization" => propose_organization(app, db, args, session_id),
         "add_todo" => {
             let title = args
                 .get("title")
@@ -1629,8 +1629,8 @@ async fn execute_inner(
                 "note": "以上是该技能的完整说明。结合当前用户目标、环境证据和风险使用；保留仍适用的稳定约束，情境不符时调整方法并验证。对话里已有这段 <skill_content> 后不要再 load_skill。",
             }))
         }
-        "ask_user" => crate::ask_user::execute(app, args, cancel).await,
-        "todo_write" => crate::session_todo::execute(app, args),
+        "ask_user" => crate::ask_user::execute(app, session_id, args, cancel).await,
+        "todo_write" => crate::session_todo::execute(app, session_id, args),
         "create_skill" => {
             let name = args
                 .get("name")
@@ -3730,7 +3730,7 @@ fn looks_like_garbled_cli_text(output: &str) -> bool {
         .any(|marker| output.contains(marker))
 }
 
-fn propose_organization(app: &AppHandle, db: &Db, args: &Value) -> Result<Value> {
+fn propose_organization(app: &AppHandle, db: &Db, args: &Value, session_id: i64) -> Result<Value> {
     let summary = args
         .get("summary")
         .and_then(|v| v.as_str())
@@ -3813,7 +3813,11 @@ fn propose_organization(app: &AppHandle, db: &Db, args: &Value) -> Result<Value>
     db.cancel_pending_plans()?;
     let plan_id = db.insert_plan(&summary, &categories)?;
     let plan = db.get_plan(plan_id)?;
-    let _ = app.emit("plan-proposed", &plan);
+    let mut plan_event = serde_json::to_value(&plan).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = plan_event.as_object_mut() {
+        obj.insert("session_id".into(), json!(session_id));
+    }
+    let _ = app.emit("plan-proposed", &plan_event);
     let total: usize = categories.iter().map(|c| c.files.len()).sum();
     Ok(json!({
         "plan_id": plan_id,

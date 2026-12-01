@@ -619,7 +619,7 @@ pub async fn dispatch_in_session(
                     }
                     return hub.task(id, args.get("output_offset").and_then(Value::as_u64));
                 }
-                let detach_base = state.chat_queue.detach_seq();
+                let detach_base = state.chat_queue.detach_seq(session_id);
                 let guard = {
                     let tasks = hub.tasks.lock().unwrap();
                     let entry = tasks.get(id).ok_or_else(|| anyhow!("任务不存在"))?;

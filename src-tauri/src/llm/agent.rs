@@ -71,12 +71,30 @@ const TOOL_TEXT_MARKERS: &[(&str, &str)] = &[
 /// 模型把工具调用写成正文时，提醒改用标准格式重试的上限（防死循环）
 const MAX_TEXT_CALL_RETRIES: usize = 3;
 
+struct WindowTurnGuard {
+    app: AppHandle,
+    session_id: i64,
+}
+
+impl Drop for WindowTurnGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.app.try_state::<crate::AppState>() {
+            state.chat_windows.set_turn_finished(self.session_id);
+        }
+        let _ = self.app.emit("chat-windows-changed", ());
+    }
+}
+
 pub async fn run_chat(
     app: AppHandle,
     session_id: i64,
     mut request_message_id: i64,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
+    let _window_guard = WindowTurnGuard {
+        app: app.clone(),
+        session_id,
+    };
     // 本轮处理过的用户消息（开头那条 + 中途追问），最终回复要关联到全部。
     let mut request_ids = vec![request_message_id];
     let mut settings = {
@@ -87,7 +105,7 @@ pub async fn run_chat(
     if let Err(error) = crate::commands::ensure_profile_usable(&settings, &settings.active_llm_profile_id) {
         let message = error.to_string();
         let _ = app.state::<crate::AppState>().db.save_chat(session_id,"assistant",&message);
-        let _ = app.emit("llm-error",json!({"message":message}));
+        let _ = app.emit("llm-error", json!({ "session_id": session_id, "message": message }));
         return Ok(());
     }
 
@@ -95,7 +113,7 @@ pub async fn run_chat(
         let msg = "尚未配置大模型 API Key。请打开主窗口 →「设置」页填写 Base URL / API Key / 模型后再试。";
         let state = app.state::<crate::AppState>();
         let _ = state.db.save_chat(session_id, "assistant", msg);
-        let _ = app.emit("llm-error", json!({ "message": msg }));
+        let _ = app.emit("llm-error", json!({ "session_id": session_id, "message": msg }));
         return Ok(());
     }
 
@@ -225,6 +243,18 @@ pub async fn run_chat(
             tail.push_str("</background_updates>");
         }
     }
+    {
+        let state = app.state::<crate::AppState>();
+        state.chat_windows.set_turn_started(session_id, &user_goal, None);
+    }
+    let _ = app.emit("chat-windows-changed", ());
+    if let Some(peer_note) = {
+        let state = app.state::<crate::AppState>();
+        state.chat_windows.peer_context_note(session_id, &state.db)
+    } {
+        tail.push_str("\n\n");
+        tail.push_str(&peer_note);
+    }
     messages.push(json!({
         "role": "system",
         "content": tail,
@@ -316,6 +346,10 @@ pub async fn run_chat(
         crate::workspaces::current(&state.db, session_id)
     };
     if let Some(ws) = &bound_workspace {
+        app.state::<crate::AppState>()
+            .chat_windows
+            .set_session_workspace(session_id, ws.name.clone(), ws.root.clone());
+        let _ = app.emit("chat-windows-changed", ());
         messages.push(json!({ "role": "system", "content": crate::workspaces::brief(ws) }));
         // 路由精简了类别时，保证工作区与外派工具可用。
         if !routed_categories.is_empty() {
@@ -402,7 +436,7 @@ pub async fn run_chat(
         };
         let body = request_body_with_tools(&cfg, &settings, &messages, tool_definitions, true);
 
-        let resp = stream_filtered(&http, &cfg, &body, &cancel, &app).await?;
+        let resp = stream_filtered(&http, &cfg, &body, &cancel, &app, session_id).await?;
 
         if resp.interrupted {
             finalize_cancelled(
@@ -438,7 +472,7 @@ pub async fn run_chat(
                 // 正文整体跑偏成了文本形式的工具调用，没有可展示的内容
                 let _ = app.emit(
                     "llm-error",
-                    json!({ "message": "模型输出异常（未产生有效内容），请重试。" }),
+                    json!({ "session_id": session_id, "message": "模型输出异常（未产生有效内容），请重试。" }),
                 );
                 return Ok(());
             }
@@ -447,7 +481,10 @@ pub async fn run_chat(
             for id in &request_ids {
                 state.db.link_tool_calls_response(session_id, *id, response_message_id)?;
             }
-            let _ = app.emit("llm-message-done", json!({ "content": cleaned }));
+            let _ = app.emit(
+                "llm-message-done",
+                json!({ "session_id": session_id, "content": cleaned, "db_id": response_message_id }),
+            );
             let _ = app.emit("sessions-changed", ());
             drop(state);
             return Ok(());
@@ -506,8 +543,12 @@ pub async fn run_chat(
             };
             let _ = app.emit(
                 "tool-status",
-                json!({ "name": call.name, "status": "running" }),
+                json!({ "session_id": session_id, "name": call.name, "status": "running" }),
             );
+            app.state::<crate::AppState>()
+                .chat_windows
+                .set_current_tool(session_id, Some(call.name.clone()));
+            let _ = app.emit("chat-windows-changed", ());
             let parsed_args: Value =
                 serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
             if call.name == "discover_capabilities" {
@@ -523,48 +564,68 @@ pub async fn run_chat(
                     }
                 }
             }
+            // 多窗口防冲突：独占型共享资源（浏览器操控、桌面窗口与键鼠操控、同一工作区直接编辑、桌面整理）
+            // 同一时刻仅允许一个运行中的会话持有；若另一窗口正占用则直接返回结构化冲突说明，不抢焦点/不覆盖状态。
+            let resource_conflict = crate::chat_windows::required_resource(
+                &call.name,
+                &parsed_args,
+                bound_workspace.as_ref().map(|w| w.root.as_str()),
+            )
+            .and_then(|res| {
+                let state = app.state::<crate::AppState>();
+                match state.chat_windows.claim_resource(session_id, res) {
+                    Ok(()) => {
+                        let _ = app.emit("chat-windows-changed", ());
+                        None
+                    }
+                    Err(conflict) => Some(conflict.to_tool_result()),
+                }
+            });
             // Jev/System One 不是主模型的替代品。主模型在复杂页面上负责补充候选和
             // 参数，Jev 始终作为快速复核层参与；只有服务未配置/不可用时保持旧链路。
             // 复核和实际执行必须处于同一个取消作用域，不能先等待复核请求结束。
             let execution = async {
-            let system_one_review = if call.name.starts_with("browser_")
-                && call.name != "browser_status"
-                && settings.system_one_browser_assist
-                && crate::system_one::configured(&settings)
-            {
-                match crate::system_one::review_browser_action(
-                    &app,
-                    &http,
-                    &settings,
-                    &user_goal,
-                    &call.name,
-                    &parsed_args,
-                )
-                .await
-                {
-                    Ok(review)
-                        if review.choice != "execute"
-                            && review.confidence >= settings.system_one_min_confidence =>
-                    {
-                        Some(json!({
-                            "error": "System One 建议先修正或补充证据，浏览器动作尚未执行",
-                            "system_one": {
-                                "decision": review.choice,
-                                "confidence": review.confidence,
-                                "probabilities": review.probabilities,
-                                "guidance": "请继续观察页面、提出更明确的候选动作后重试；不要绕过 Jev 复核。"
-                            }
-                        }))
-                    }
-                    Ok(_) => None,
-                    Err(e) => {
-                        log::warn!("System One 浏览器复核失败，沿用现有安全链路: {e}");
-                        None
-                    }
+                if let Some(conflict_val) = resource_conflict {
+                    return Ok(conflict_val);
                 }
-            } else {
-                None
-            };
+                let system_one_review = if call.name.starts_with("browser_")
+                    && call.name != "browser_status"
+                    && settings.system_one_browser_assist
+                    && crate::system_one::configured(&settings)
+                {
+                    match crate::system_one::review_browser_action(
+                        &app,
+                        &http,
+                        &settings,
+                        &user_goal,
+                        &call.name,
+                        &parsed_args,
+                    )
+                    .await
+                    {
+                        Ok(review)
+                            if review.choice != "execute"
+                                && review.confidence >= settings.system_one_min_confidence =>
+                        {
+                            Some(json!({
+                                "error": "System One 建议先修正或补充证据，浏览器动作尚未执行",
+                                "system_one": {
+                                    "decision": review.choice,
+                                    "confidence": review.confidence,
+                                    "probabilities": review.probabilities,
+                                    "guidance": "请继续观察页面、提出更明确的候选动作后重试；不要绕过 Jev 复核。"
+                                }
+                            }))
+                        }
+                        Ok(_) => None,
+                        Err(e) => {
+                            log::warn!("System One 浏览器复核失败，沿用现有安全链路: {e}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 if let Some(review) = system_one_review {
                     Ok(review)
                 } else {
@@ -591,7 +652,7 @@ pub async fn run_chat(
                     }
                     let _ = app.emit(
                         "tool-status",
-                        json!({ "name": call.name, "status": "cancelled", "result": cancelled }),
+                        json!({ "session_id": session_id, "name": call.name, "status": "cancelled", "result": cancelled }),
                     );
                     finalize_cancelled(
                         &app,
@@ -603,7 +664,7 @@ pub async fn run_chat(
                     .await?;
                     return Ok(());
                 }
-                _ = user_wake => interrupted_wait_result(&app, &call.name),
+                _ = user_wake => interrupted_wait_result(&app, session_id, &call.name),
                 result = execution => match result {
                     Ok(v) => v,
                     Err(e) => json!({ "error": e.to_string() }),
@@ -619,7 +680,7 @@ pub async fn run_chat(
                 }
                 let _ = app.emit(
                     "tool-status",
-                    json!({ "name": call.name, "status": "cancelled", "result": cancelled }),
+                    json!({ "session_id": session_id, "name": call.name, "status": "cancelled", "result": cancelled }),
                 );
                 finalize_cancelled(
                     &app,
@@ -631,6 +692,10 @@ pub async fn run_chat(
                 .await?;
                 return Ok(());
             }
+            app.state::<crate::AppState>()
+                .chat_windows
+                .set_current_tool(session_id, None);
+            let _ = app.emit("chat-windows-changed", ());
             let tool_status = if is_failed_tool_result(&result) {
                 "error"
             } else {
@@ -660,7 +725,7 @@ pub async fn run_chat(
             };
             let _ = app.emit(
                 "tool-status",
-                json!({ "name": call.name, "status": tool_status, "result": emit_result }),
+                json!({ "session_id": session_id, "name": call.name, "status": tool_status, "result": emit_result }),
             );
             messages.push(json!({
                 "role": "tool",
@@ -703,11 +768,12 @@ pub async fn run_chat(
 /// chat_queue::wait_interrupted，被打断时自动切为后台异步运行并开启完成通知，避免漏通知。
 const INTERRUPTIBLE_WAITS: &[&str] = &["ask_user"];
 
-fn interrupted_wait_result(app: &AppHandle, tool: &str) -> Value {
+fn interrupted_wait_result(app: &AppHandle, session_id: i64, tool: &str) -> Value {
     if tool == "ask_user" {
         let state = app.state::<crate::AppState>();
-        state.ask_user.dismiss();
+        state.ask_user.dismiss(session_id);
         let value = json!({
+            "session_id": session_id,
             "status": "dismissed",
             "note": "用户没有点选项，而是直接发了新消息（见下一条用户消息），按新消息处理。",
         });
@@ -869,7 +935,7 @@ async fn finalize_cancelled(
             log::error!("保存中断回复失败: {error}");
         }
     }
-    let _ = app.emit("llm-cancelled", json!({ "content": cleaned }));
+    let _ = app.emit("llm-cancelled", json!({ "session_id": session_id, "content": cleaned }));
     let _ = app.emit("sessions-changed", ());
     Ok(())
 }
@@ -912,7 +978,7 @@ async fn finalize_with_summary(
     }));
     trim_context(app, &mut messages);
     let body = request_body(cfg, settings, &messages, false);
-    let resp = stream_filtered(http, cfg, &body, cancel, app).await;
+    let resp = stream_filtered(http, cfg, &body, cancel, app, session_id).await;
     match resp {
         Ok(r) if r.interrupted => {
             finalize_cancelled(app, session_id, request_message_id, &r.content, tool_log).await?;
@@ -932,13 +998,16 @@ async fn finalize_with_summary(
                 request_message_id,
                 response_message_id,
             )?;
-            let _ = app.emit("llm-message-done", json!({ "content": display }));
+            let _ = app.emit(
+                "llm-message-done",
+                json!({ "session_id": session_id, "content": display, "db_id": response_message_id }),
+            );
             let _ = app.emit("sessions-changed", ());
         }
         Err(e) => {
             let _ = app.emit(
                 "llm-error",
-                json!({ "message": format!("工具调用轮次已用完，收尾总结失败: {}。可直接说「继续」重试。", e) }),
+                json!({ "session_id": session_id, "message": format!("工具调用轮次已用完，收尾总结失败: {}。可直接说「继续」重试。", e) }),
             );
         }
     }
@@ -993,15 +1062,19 @@ async fn stream_filtered(
     body: &Value,
     cancel: &tokio_util::sync::CancellationToken,
     app: &AppHandle,
+    session_id: i64,
 ) -> Result<client::AssistantResp> {
-    match stream_filtered_once(http, cfg, body, cancel, app).await {
+    match stream_filtered_once(http, cfg, body, cancel, app, session_id).await {
         Err(e) if body_has_images(body) && is_image_rejection(&e) => {
             log::warn!("带图片的请求被 {} 拒绝，去掉图片重试：{e:#}", cfg.model);
             let _ = app.emit(
                 "llm-reasoning",
-                json!({ "delta": format!("（带图片的请求被拒绝：{e}。已去掉图片重试。）\n") }),
+                json!({
+                    "session_id": session_id,
+                    "delta": format!("（带图片的请求被拒绝：{e}。已去掉图片重试。）\n")
+                }),
             );
-            stream_filtered_once(http, cfg, &strip_images(body), cancel, app).await
+            stream_filtered_once(http, cfg, &strip_images(body), cancel, app, session_id).await
         }
         other => other,
     }
@@ -1013,6 +1086,7 @@ async fn stream_filtered_once(
     body: &Value,
     cancel: &tokio_util::sync::CancellationToken,
     app: &AppHandle,
+    session_id: i64,
 ) -> Result<client::AssistantResp> {
     let filter = std::sync::Arc::new(std::sync::Mutex::new(ToolTextFilter::new()));
     let filter_cb = filter.clone();
@@ -1027,12 +1101,18 @@ async fn stream_filtered_once(
             if let Ok(mut f) = filter_cb.lock() {
                 let pass = f.feed(delta);
                 if !pass.is_empty() {
-                    let _ = app_text.emit("llm-token", json!({ "delta": pass }));
+                    let _ = app_text.emit(
+                        "llm-token",
+                        json!({ "session_id": session_id, "delta": pass }),
+                    );
                 }
             }
         },
         move |delta| {
-            let _ = app_reasoning.emit("llm-reasoning", json!({ "delta": delta }));
+            let _ = app_reasoning.emit(
+                "llm-reasoning",
+                json!({ "session_id": session_id, "delta": delta }),
+            );
         },
     )
     .await?;
@@ -1040,7 +1120,10 @@ async fn stream_filtered_once(
     if let Ok(mut f) = filter.lock() {
         let tail = f.flush();
         if !tail.is_empty() {
-            let _ = app.emit("llm-token", json!({ "delta": tail }));
+            let _ = app.emit(
+                "llm-token",
+                json!({ "session_id": session_id, "delta": tail }),
+            );
         }
     }
     Ok(resp)

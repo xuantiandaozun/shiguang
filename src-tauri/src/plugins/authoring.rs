@@ -223,7 +223,7 @@ fn replace_live(id: &str, from: &Path) -> Result<()> {
     copy_dir(from, &live)
 }
 
-async fn confirm(app: &AppHandle, cancel: &CancellationToken, header: &str, question: String, details: String, options: &[&str]) -> Result<(String, String)> {
+async fn confirm(app: &AppHandle, session_id: i64, cancel: &CancellationToken, header: &str, question: String, details: String, options: &[&str]) -> Result<(String, String)> {
     let prompt = json!({"questions":[{
         "id": "plugin",
         "header": header,
@@ -231,7 +231,7 @@ async fn confirm(app: &AppHandle, cancel: &CancellationToken, header: &str, ques
         "details": details,
         "options": options.iter().map(|o| json!({"label": o})).collect::<Vec<_>>(),
     }]});
-    let outcome = crate::ask_user::execute(app, &prompt, cancel).await?;
+    let outcome = crate::ask_user::execute(app, session_id, &prompt, cancel).await?;
     let answer = outcome.pointer("/answers/0");
     let selected = answer
         .and_then(|a| a.get("selected"))
@@ -278,7 +278,7 @@ fn emit_preview(app: &AppHandle, id: &str) {
 }
 
 /// plugin_write：files 为 {相对路径: 内容 | null(删除)}。
-pub async fn write(app: &AppHandle, args: &Value, cancel: &CancellationToken) -> Result<Value> {
+pub async fn write(app: &AppHandle, session_id: i64, args: &Value, cancel: &CancellationToken) -> Result<Value> {
     let id = args.get("plugin_id").and_then(Value::as_str).unwrap_or_default().trim().to_string();
     ensure_editable(&id)?;
     let summary = args.get("summary").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -350,7 +350,7 @@ pub async fn write(app: &AppHandle, args: &Value, cancel: &CancellationToken) ->
         if has_ui {
             options.insert(1, "先预览再决定");
         }
-        let (choice, remark) = confirm(app, cancel, "插件", format!("{verb}插件「{name}」（{id}）？"), details.clone(), &options).await?;
+        let (choice, remark) = confirm(app, session_id, cancel, "插件", format!("{verb}插件「{name}」（{id}）？"), details.clone(), &options).await?;
         if choice != "应用" && choice != "先预览再决定" {
             return Ok(json!({"applied": false, "user_remark": remark, "note": "用户没有同意。按备注调整后可再提交，不要重复弹同样的内容。"}));
         }
@@ -359,7 +359,7 @@ pub async fn write(app: &AppHandle, args: &Value, cancel: &CancellationToken) ->
         super::host().reload();
         if choice == "先预览再决定" {
             emit_preview(app, &id);
-            let (keep, remark2) = confirm(app, cancel, "插件预览", format!("已在主窗口打开「{name}」预览，保留这次改动吗？"), details, &["保留", "撤销"]).await?;
+            let (keep, remark2) = confirm(app, session_id, cancel, "插件预览", format!("已在主窗口打开「{name}」预览，保留这次改动吗？"), details, &["保留", "撤销"]).await?;
             if keep != "保留" {
                 match &version {
                     Some(v) => restore(&id, v)?,
@@ -413,13 +413,13 @@ pub fn versions(id: &str) -> Result<Vec<Value>> {
         .collect())
 }
 
-pub async fn rollback(app: &AppHandle, args: &Value, cancel: &CancellationToken) -> Result<Value> {
+pub async fn rollback(app: &AppHandle, session_id: i64, args: &Value, cancel: &CancellationToken) -> Result<Value> {
     let id = args.get("plugin_id").and_then(Value::as_str).unwrap_or_default().to_string();
     ensure_editable(&id)?;
     let Some(version) = args.get("version").and_then(Value::as_str) else {
         return Ok(json!({"plugin_id": id, "versions": versions(&id)?, "note": "指定 version 才会回滚。"}));
     };
-    let (choice, remark) = confirm(app, cancel, "插件", format!("把插件 {id} 回滚到 {version}？"), "当前版本会先存进历史，之后还能再恢复。".into(), &["回滚", "先不要"]).await?;
+    let (choice, remark) = confirm(app, session_id, cancel, "插件", format!("把插件 {id} 回滚到 {version}？"), "当前版本会先存进历史，之后还能再恢复。".into(), &["回滚", "先不要"]).await?;
     if choice != "回滚" {
         return Ok(json!({"rolled_back": false, "user_remark": remark}));
     }
@@ -438,14 +438,14 @@ pub fn rollback_direct(id: &str, version: &str) -> Result<Value> {
     Ok(json!({"rolled_back": true, "plugin_id": id, "version": version, "saved_current_as": saved}))
 }
 
-pub async fn delete(app: &AppHandle, args: &Value, cancel: &CancellationToken) -> Result<Value> {
+pub async fn delete(app: &AppHandle, session_id: i64, args: &Value, cancel: &CancellationToken) -> Result<Value> {
     let id = args.get("plugin_id").and_then(Value::as_str).unwrap_or_default().to_string();
     ensure_editable(&id)?;
     let live = user_root()?.join(&id);
     if !live.is_dir() {
         bail!("用户插件 {id} 不存在");
     }
-    let (choice, remark) = confirm(app, cancel, "插件", format!("删除插件 {id}？"), "删除前会存进历史，可用 plugin_rollback 恢复。".into(), &["删除", "先不要"]).await?;
+    let (choice, remark) = confirm(app, session_id, cancel, "插件", format!("删除插件 {id}？"), "删除前会存进历史，可用 plugin_rollback 恢复。".into(), &["删除", "先不要"]).await?;
     if choice != "删除" {
         return Ok(json!({"deleted": false, "user_remark": remark}));
     }
@@ -510,13 +510,13 @@ pub fn set_enabled(app: &AppHandle, id: &str, enabled: bool) -> Result<Value> {
 }
 
 /// 内核执行入口（plugins 插件里的工具）。
-pub async fn execute(app: &AppHandle, name: &str, args: &Value, cancel: &CancellationToken) -> Result<Value> {
+pub async fn execute(app: &AppHandle, name: &str, args: &Value, cancel: &CancellationToken, session_id: i64) -> Result<Value> {
     match name {
         "plugin_list" => Ok(list()),
         "plugin_read" => read(args),
-        "plugin_write" => write(app, args, cancel).await,
-        "plugin_rollback" => rollback(app, args, cancel).await,
-        "plugin_delete" => delete(app, args, cancel).await,
+        "plugin_write" => write(app, session_id, args, cancel).await,
+        "plugin_rollback" => rollback(app, session_id, args, cancel).await,
+        "plugin_delete" => delete(app, session_id, args, cancel).await,
         "plugin_enable" => {
             let id = args.get("plugin_id").and_then(Value::as_str).unwrap_or_default();
             let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
@@ -550,6 +550,7 @@ pub async fn execute(app: &AppHandle, name: &str, args: &Value, cancel: &Cancell
             if action == "remove" {
                 let (choice, _) = confirm(
                     app,
+                    session_id,
                     cancel,
                     "移除桌面快捷方式",
                     format!("要从桌面移除「{}」的快捷方式吗？", spec.title),
@@ -569,6 +570,7 @@ pub async fn execute(app: &AppHandle, name: &str, args: &Value, cancel: &Cancell
             let display_name = name.unwrap_or(&spec.title);
             let (choice, _) = confirm(
                 app,
+                session_id,
                 cancel,
                 "创建桌面快捷方式",
                 format!("要在桌面创建「{display_name}」的快捷启动图标吗？"),

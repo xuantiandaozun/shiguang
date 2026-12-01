@@ -4,7 +4,7 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
@@ -68,48 +68,53 @@ struct Pending {
 
 #[derive(Default)]
 pub struct AskUserHub {
-    inner: Mutex<Option<Pending>>,
+    /// 按 session_id 隔离待确认提问，多聊天窗口互不干扰。
+    inner: Mutex<HashMap<i64, Pending>>,
 }
 
 impl AskUserHub {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(None),
+            inner: Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn prompt(&self) -> Option<AskUserPrompt> {
-        self.lock().as_ref().map(|p| p.prompt.clone())
+    pub fn prompt(&self, session_id: i64) -> Option<AskUserPrompt> {
+        self.lock().get(&session_id).map(|p| p.prompt.clone())
     }
 
     pub async fn ask(
         &self,
+        session_id: i64,
         prompt: AskUserPrompt,
         cancel: &CancellationToken,
     ) -> Result<AskOutcome> {
         let (tx, rx) = oneshot::channel();
         {
             let mut g = self.lock();
-            if g.is_some() {
+            if g.contains_key(&session_id) {
                 bail!("已有一个待确认的问题，请先回答或关掉");
             }
-            *g = Some(Pending {
-                prompt,
-                tx: Some(tx),
-            });
+            g.insert(
+                session_id,
+                Pending {
+                    prompt,
+                    tx: Some(tx),
+                },
+            );
         }
         let outcome = tokio::select! {
             _ = cancel.cancelled() => AskOutcome::Dismissed,
             result = rx => result.unwrap_or(AskOutcome::Dismissed),
         };
-        self.clear();
+        self.clear(session_id);
         Ok(outcome)
     }
 
-    pub fn answer(&self, answers: Vec<AskAnswer>) -> Result<()> {
+    pub fn answer(&self, session_id: i64, answers: Vec<AskAnswer>) -> Result<()> {
         let mut g = self.lock();
         let pending = g
-            .as_mut()
+            .get_mut(&session_id)
             .ok_or_else(|| anyhow::anyhow!("当前没有待确认的问题"))?;
         validate_answers(&pending.prompt, &answers)?;
         let tx = pending
@@ -120,19 +125,19 @@ impl AskUserHub {
         Ok(())
     }
 
-    pub fn dismiss(&self) {
-        if let Some(mut pending) = self.lock().take() {
+    pub fn dismiss(&self, session_id: i64) {
+        if let Some(mut pending) = self.lock().remove(&session_id) {
             if let Some(tx) = pending.tx.take() {
                 let _ = tx.send(AskOutcome::Dismissed);
             }
         }
     }
 
-    fn clear(&self) {
-        *self.lock() = None;
+    fn clear(&self, session_id: i64) {
+        self.lock().remove(&session_id);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Pending>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Pending>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -169,16 +174,31 @@ pub fn outcome_json(outcome: AskOutcome) -> Value {
     }
 }
 
-pub async fn execute(app: &AppHandle, args: &Value, cancel: &CancellationToken) -> Result<Value> {
+pub async fn execute(
+    app: &AppHandle,
+    session_id: i64,
+    args: &Value,
+    cancel: &CancellationToken,
+) -> Result<Value> {
     let prompt = parse_prompt(args)?;
-    crate::windows::show_chat(app);
-    let _ = app.emit("ask-user", &prompt);
+    crate::windows::show_chat_for_session(app, session_id);
+    let _ = app.emit(
+        "ask-user",
+        json!({
+            "session_id": session_id,
+            "questions": &prompt.questions,
+        }),
+    );
     let outcome = {
         let state = app.state::<crate::AppState>();
-        state.ask_user.ask(prompt, cancel).await?
+        state.ask_user.ask(session_id, prompt, cancel).await?
     };
     let value = outcome_json(outcome);
-    let _ = app.emit("ask-user-settled", &value);
+    let mut settled = value.clone();
+    if let Some(obj) = settled.as_object_mut() {
+        obj.insert("session_id".into(), json!(session_id));
+    }
+    let _ = app.emit("ask-user-settled", &settled);
     Ok(value)
 }
 
@@ -384,28 +404,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dismiss_unblocks_waiter() {
+    async fn dismiss_unblocks_waiter_and_isolates_sessions() {
         let hub = std::sync::Arc::new(AskUserHub::new());
         let cancel = CancellationToken::new();
-        let prompt = parse_prompt(&json!({
+        let prompt1 = parse_prompt(&json!({
             "questions": [q("x", "继续吗？", &["继续", "停"], false)]
         }))
         .unwrap();
-        let hub_ask = hub.clone();
-        let cancel_ask = cancel.clone();
-        let join = tokio::spawn(async move { hub_ask.ask(prompt, &cancel_ask).await });
+        let prompt2 = parse_prompt(&json!({
+            "questions": [q("y", "保存吗？", &["保存", "取消"], false)]
+        }))
+        .unwrap();
+        let hub_ask1 = hub.clone();
+        let cancel1 = cancel.clone();
+        let join1 = tokio::spawn(async move { hub_ask1.ask(1, prompt1, &cancel1).await });
+        let hub_ask2 = hub.clone();
+        let cancel2 = cancel.clone();
+        let join2 = tokio::spawn(async move { hub_ask2.ask(2, prompt2, &cancel2).await });
         for _ in 0..50 {
-            if hub.prompt().is_some() {
+            if hub.prompt(1).is_some() && hub.prompt(2).is_some() {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert!(hub.prompt().is_some());
-        hub.dismiss();
-        match join.await.unwrap().unwrap() {
+        assert!(hub.prompt(1).is_some());
+        assert!(hub.prompt(2).is_some());
+        // Dismissing session 1 must leave session 2 pending.
+        hub.dismiss(1);
+        match join1.await.unwrap().unwrap() {
             AskOutcome::Dismissed => {}
             AskOutcome::Answered(_) => panic!("expected dismiss"),
         }
-        assert!(hub.prompt().is_none());
+        assert!(hub.prompt(1).is_none());
+        assert!(hub.prompt(2).is_some());
+
+        hub.answer(
+            2,
+            vec![AskAnswer {
+                id: "y".into(),
+                selected: vec!["保存".into()],
+                custom: None,
+            }],
+        )
+        .unwrap();
+        match join2.await.unwrap().unwrap() {
+            AskOutcome::Answered(ans) => assert_eq!(ans[0].selected, vec!["保存"]),
+            AskOutcome::Dismissed => panic!("expected answered"),
+        }
+        assert!(hub.prompt(2).is_none());
     }
 }

@@ -584,7 +584,7 @@ impl TaskManager {
         session_id: i64,
     ) -> Result<(TaskInfo, &'static str)> {
         const FOREGROUND_GRACE_SECS: u64 = 8;
-        let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq();
+        let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq(session_id);
         let info = self.start_command(app, spec, Some(cancel), None)?;
         let id = info.id.clone();
         let now = tokio::time::Instant::now();
@@ -658,7 +658,7 @@ impl TaskManager {
         cancel: &CancellationToken,
         session_id: i64,
     ) -> Result<(TaskInfo, &'static str)> {
-        let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq();
+        let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq(session_id);
         let timeout_secs = timeout_secs.clamp(5, 86_400);
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
         loop {

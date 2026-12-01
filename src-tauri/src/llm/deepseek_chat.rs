@@ -98,10 +98,16 @@ pub async fn continue_deepseek_chat(
         &body,
         &cancel,
         move |delta| {
-            let _ = app_text.emit("deepseek-continue-token", json!({ "db_id": message_id, "delta": delta }));
+            let _ = app_text.emit(
+                "deepseek-continue-token",
+                json!({ "session_id": session_id, "db_id": message_id, "delta": delta }),
+            );
         },
         move |delta| {
-            let _ = app_reasoning.emit("llm-reasoning", json!({ "delta": delta }));
+            let _ = app_reasoning.emit(
+                "llm-reasoning",
+                json!({ "session_id": session_id, "delta": delta }),
+            );
         },
         |_| {},
     )
@@ -127,6 +133,7 @@ pub async fn continue_deepseek_chat(
     let _ = app.emit(
         "deepseek-continue-done",
         json!({
+            "session_id": session_id,
             "db_id": message_id,
             "content": merged,
             "meta": next_meta,

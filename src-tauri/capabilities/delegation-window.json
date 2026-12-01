@@ -1,6 +1,6 @@
 {
   "identifier": "delegation-window",
   "description": "Allow delegation and agent-run windows (no system title bar) to close or minimize themselves",
-  "windows": ["delegation-*", "agent-run-*"],
+  "windows": ["delegation-*", "agent-run-*", "chat-*"],
   "permissions": ["core:window:allow-close", "core:window:allow-minimize"]
 }

@@ -194,6 +194,21 @@ export interface SessionInfo {
 export interface SessionView {
   session_id: number;
   messages: ChatMsg[];
+  running?: boolean;
+  focused_window?: string | null;
+}
+
+export interface ChatWindowInfo {
+  label: string;
+  title: string;
+  session_id: number;
+  session_title: string;
+  is_main: boolean;
+  running: boolean;
+  current_tool: string | null;
+  goal: string;
+  workspace_name: string | null;
+  resources: string[];
 }
 
 export interface WorkspaceLink { label: string; url: string }
@@ -475,30 +490,39 @@ export const ipc = {
   revealServerSecret: (serverId: string) => invoke<string>("reveal_server_secret", { serverId }),
   serverAction: <T = unknown>(name: string, args: Record<string, unknown> = {}) => invoke<T>("server_action", { name, args }),
   trustServerHost: (serverId: string, fingerprint: string) => invoke<ServerConnection>("trust_server_host", { serverId, fingerprint }),
-  sendChat: (text: string, attachments?: string[]) =>
-    invoke<number>("send_chat_message", { text, attachments: attachments ?? null }),
+  sendChat: (text: string, attachments?: string[], sessionId?: number | null) =>
+    invoke<number>("send_chat_message", {
+      text,
+      attachments: attachments ?? null,
+      sessionId: sessionId ?? null,
+    }),
   importClipboardAttachments: (includeImage = true) =>
     invoke<{ paths: string[]; skipped_dirs: number }>("import_clipboard_attachments", {
       includeImage,
     }),
   savePastedFile: (filename: string, dataBase64: string) =>
     invoke<string>("save_pasted_file", { filename, dataBase64 }),
-  stopChat: () => invoke<void>("stop_chat_message"),
-  detachChatWait: () => invoke<void>("detach_chat_wait"),
+  stopChat: (sessionId?: number | null) =>
+    invoke<void>("stop_chat_message", { sessionId: sessionId ?? null }),
+  detachChatWait: (sessionId?: number | null) =>
+    invoke<void>("detach_chat_wait", { sessionId: sessionId ?? null }),
   listActiveBgTasks: () => invoke<ActiveBgTask[]>("list_active_background_tasks"),
   stopActiveBgTask: (kind: string, id: string) =>
     invoke<void>("stop_active_background_task", { kind, id }),
   /** 在资源管理器中定位聊天消息里的文件（支持相对路径），返回解析后的完整路径 */
   revealInFolder: (path: string) => invoke<string>("reveal_in_folder", { path }),
   saveReplyMarkdown: (path: string, content: string) => invoke<void>("save_reply_markdown", { path, content }),
-  getCurrentSession: () => invoke<SessionView>("get_current_session"),
+  getCurrentSession: (sessionId?: number | null) =>
+    invoke<SessionView>("get_current_session", { sessionId: sessionId ?? null }),
   listSessions: () => invoke<SessionInfo[]>("list_sessions"),
   newSession: () => invoke<SessionView>("new_session"),
   switchSession: (id: number) => invoke<SessionView>("switch_session", { id }),
   deleteSession: (id: number) => invoke<SessionView>("delete_session", { id }),
   recallMessage: (id: number) => invoke<void>("recall_message", { id }),
-  loadChat: () => invoke<ChatMsg[]>("load_chat_history"),
-  clearChat: () => invoke<void>("clear_chat_history"),
+  loadChat: (sessionId?: number | null) =>
+    invoke<ChatMsg[]>("load_chat_history", { sessionId: sessionId ?? null }),
+  clearChat: (sessionId?: number | null) =>
+    invoke<void>("clear_chat_history", { sessionId: sessionId ?? null }),
   listDelegations: () => invoke<DelegationTask[]>("list_delegations"),
   getDelegation: (id: string) => invoke<DelegationView>("get_delegation", { id }),
   showDelegationWindow: (id: string) => invoke<void>("show_delegation_window", { id }),
@@ -539,6 +563,10 @@ export const ipc = {
   showAgentRunWindow: (id: string) => invoke<void>("show_agent_run_window", { id }),
   finishAgentRunWorktree: (id: string, action: "apply" | "discard") => invoke<unknown>("finish_agent_run_worktree", { id, action }),
   toggleChat: () => invoke<void>("toggle_chat"),
+  openChatWindow: (sessionId?: number | null) =>
+    invoke<ChatWindowInfo>("open_chat_window", { sessionId: sessionId ?? null }),
+  listChatWindows: () => invoke<ChatWindowInfo[]>("list_chat_windows"),
+  focusChatWindow: (label: string) => invoke<boolean>("focus_chat_window", { label }),
   setFloatballRegion: (x: number, y: number, w: number, h: number, shape: "circle" | "left" | "right") =>
     invoke<void>("set_floatball_region", { x, y, w, h, shape }),
   openMain: () => invoke<void>("open_main_window"),
@@ -579,9 +607,12 @@ export const ipc = {
   getPendingPlan: () => invoke<Plan | null>("get_pending_plan"),
   executePlan: (planId: number) => invoke<ExecResult>("execute_plan_cmd", { planId }),
   cancelPlan: (planId: number) => invoke<void>("cancel_plan", { planId }),
-  getPendingAsk: () => invoke<AskUserPrompt | null>("get_pending_ask"),
-  answerAskUser: (answers: AskAnswer[]) => invoke<void>("answer_ask_user", { answers }),
-  dismissAskUser: () => invoke<void>("dismiss_ask_user"),
+  getPendingAsk: (sessionId?: number | null) =>
+    invoke<AskUserPrompt | null>("get_pending_ask", { sessionId: sessionId ?? null }),
+  answerAskUser: (answers: AskAnswer[], sessionId?: number | null) =>
+    invoke<void>("answer_ask_user", { answers, sessionId: sessionId ?? null }),
+  dismissAskUser: (sessionId?: number | null) =>
+    invoke<void>("dismiss_ask_user", { sessionId: sessionId ?? null }),
   getSessionTodos: (sessionId?: number | null) =>
     invoke<SessionTodo[]>("get_session_todos", { sessionId: sessionId ?? null }),
 
@@ -610,10 +641,10 @@ export const ipc = {
     invoke<DeepSeekFileObject[]>("deepseek_list_files", { purpose: purpose ?? null }),
   deepseekDeleteFile: (fileId: string) =>
     invoke<void>("deepseek_delete_file", { fileId }),
-  continueChatMessage: (messageId: number) =>
-    invoke<void>("continue_chat_message", { messageId }),
-  regenerateChatMessage: (messageId: number) =>
-    invoke<number>("regenerate_chat_message", { messageId }),
+  continueChatMessage: (messageId: number, sessionId?: number | null) =>
+    invoke<void>("continue_chat_message", { messageId, sessionId: sessionId ?? null }),
+  regenerateChatMessage: (messageId: number, sessionId?: number | null) =>
+    invoke<number>("regenerate_chat_message", { messageId, sessionId: sessionId ?? null }),
   getTempInfo: () => invoke<TempInfo>("get_temp_info"),
   clearTempDir: () => invoke<TempInfo>("clear_temp_dir"),
 
@@ -631,7 +662,8 @@ export const ipc = {
   saveAutomationWorkflow: (input: AutomationWorkflowInput) =>
     invoke<AutomationWorkflow>("save_automation_workflow", { input }),
   deleteAutomationWorkflow: (id: number) => invoke<void>("delete_automation_workflow", { id }),
-  runAutomationWorkflow: (id: number) => invoke<number>("run_automation_workflow_cmd", { id }),
+  runAutomationWorkflow: (id: number, sessionId?: number | null) =>
+    invoke<number>("run_automation_workflow_cmd", { id, sessionId: sessionId ?? null }),
   listBrowserRecipes: () => invoke<BrowserRecipe[]>("list_browser_recipes_cmd"),
   deleteBrowserRecipe: (id: number) => invoke<void>("delete_browser_recipe_cmd", { id }),
 

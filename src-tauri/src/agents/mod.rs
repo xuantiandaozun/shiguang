@@ -999,7 +999,7 @@ impl Drop for AwaitGuard {
 }
 
 pub async fn await_run(app: &AppHandle, id: &str, timeout_secs: u64, cancel: &CancellationToken, session_id: i64) -> Result<Value> {
-    let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq();
+    let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq(session_id);
     let h = handle(app, id);
     h.inner.lock().unwrap().awaiting += 1;
     let _guard = AwaitGuard(h.clone());

@@ -245,11 +245,15 @@ pub fn result_json(snapshot: &SessionTodoSnapshot) -> Value {
     })
 }
 
-pub fn execute(app: &AppHandle, args: &Value) -> Result<Value> {
+pub fn execute(app: &AppHandle, session_id: i64, args: &Value) -> Result<Value> {
     let todos = parse_todos(args)?;
     let snapshot = {
         let state = app.state::<crate::AppState>();
-        state.session_todos.replace_active(todos)?
+        if session_id > 0 {
+            state.session_todos.replace(session_id, todos)?
+        } else {
+            state.session_todos.replace_active(todos)?
+        }
     };
     let _ = app.emit("session-todos", &snapshot);
     Ok(result_json(&snapshot))

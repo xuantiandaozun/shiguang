@@ -142,6 +142,16 @@ impl SubagentHub {
         }
     }
 
+    /// 仅停止指定会话中绑定在前台等待的子代理，不影响其他窗口会话或后台子代理。
+    pub fn cancel_attached_for_session(&self, session_id: i64) {
+        let jobs = self.lock();
+        for entry in jobs.values() {
+            if entry.session_id == session_id && !entry.detached.load(Ordering::SeqCst) {
+                entry.cancel.cancel();
+            }
+        }
+    }
+
     pub fn stop(&self, id: &str) -> Result<()> {
         let jobs = self.lock();
         let entry = jobs.get(id).ok_or_else(|| anyhow!("子代理任务不存在: {id}"))?;
@@ -227,7 +237,7 @@ impl SubagentHub {
         }
         let hub_id = id.clone();
         tauri::async_runtime::spawn(async move {
-            let report = run_job(&app, &task, context.as_deref(), &cancel, &role).await;
+            let report = run_job(&app, session_id, &task, context.as_deref(), &cancel, &role).await;
             finish_job(&app, &hub_id, session_id, report).await;
             let _ = done_tx.send(true);
         });
@@ -242,7 +252,7 @@ impl SubagentHub {
         cancel: &CancellationToken,
         session_id: i64,
     ) -> Result<(SubagentJob, Option<crate::chat_queue::WaitInterrupt>)> {
-        let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq();
+        let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq(session_id);
         let (mut rx, existing, guard) = {
             let jobs = self.lock();
             let entry = jobs
@@ -354,6 +364,7 @@ async fn finish_job(app: &AppHandle, id: &str, session_id: i64, report: Value) {
 
 async fn run_job(
     app: &AppHandle,
+    session_id: i64,
     task: &str,
     context: Option<&str>,
     cancel: &CancellationToken,
@@ -367,7 +378,7 @@ async fn run_job(
         }),
         result = tokio::time::timeout(
             std::time::Duration::from_secs(TIMEOUT_SECS),
-            run_inner(app, task, context, cancel, role),
+            run_inner(app, session_id, task, context, cancel, role),
         ) => result,
     };
     match result {
@@ -396,7 +407,8 @@ pub async fn run(
     context: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<Value> {
-    Ok(run_job(app, task, context, cancel, "research").await)
+    let sid = app.state::<crate::AppState>().db.current_session_id().unwrap_or(0);
+    Ok(run_job(app, sid, task, context, cancel, "research").await)
 }
 
 pub async fn execute(app: &AppHandle, args: &Value, cancel: &CancellationToken) -> Result<Value> {
@@ -511,7 +523,7 @@ pub async fn await_job_in_session(
             }
             return Ok(json!({"job_id":format!("browser:{browser_id}"),"status":view.task.status,"question":view.task.question,"checkpoint":view.checkpoint,"result":view.task.result,"note":"waiting_peer用reply_subagent补充上下文或审核/纠偏；waiting_user由用户在独立窗口回答；blocked/error修复原因后用原job_id回复继续；complete仍需核对验收证据。"}));
         }
-        let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq();
+        let detach_base = app.state::<crate::AppState>().chat_queue.detach_seq(session_id);
         let _guard = app.state::<crate::AppState>().delegations.begin_await(browser_id);
         let started = tokio::time::Instant::now();
         loop {
@@ -712,6 +724,7 @@ fn clamp_text(content: &str) -> String {
 
 async fn run_inner(
     app: &AppHandle,
+    origin_session_id: i64,
     task: &str,
     context: Option<&str>,
     cancel: &CancellationToken,
@@ -729,10 +742,15 @@ async fn run_inner(
     }
     let (settings, skills_catalog, session_id) = {
         let state = app.state::<crate::AppState>();
+        let sid = if origin_session_id > 0 {
+            origin_session_id
+        } else {
+            state.db.current_session_id()?
+        };
         (
             load_settings(&state.db),
             state.skills.catalog_reminder(),
-            state.db.current_session_id()?,
+            sid,
         )
     };
     let settings = crate::commands::settings_for_subagent(&settings, role)?;
