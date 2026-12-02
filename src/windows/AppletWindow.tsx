@@ -123,7 +123,7 @@ export default function AppletWindow() {
         <div className="flex items-center gap-2 min-w-0">
           <Icon name={iconOf(appletInfo?.icon ?? mounted?.icon)} className="text-sky-400" />
           <span className="text-sm font-semibold text-slate-100 truncate">{title}</span>
-          {mounted && (
+          {mounted && (mounted.plugin.builtin || mounted.plugin.name !== title) && (
             <span className="text-[11px] text-slate-500 truncate">
               {mounted.plugin.builtin ? "拾光工具" : mounted.plugin.name}
             </span>

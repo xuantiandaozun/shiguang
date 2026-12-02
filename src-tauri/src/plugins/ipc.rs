@@ -19,7 +19,11 @@ pub fn reload_plugins() -> Value {
 
 #[tauri::command]
 pub fn set_plugin_enabled(app: AppHandle, id: String, enabled: bool) -> Result<Value, String> {
-    super::authoring::set_enabled(&app, &id, enabled).map_err(err)
+    let out = super::authoring::set_enabled(&app, &id, enabled).map_err(err)?;
+    if id == crate::context_menu::PLUGIN_ID {
+        crate::context_menu::sync(&app);
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -35,6 +39,9 @@ pub fn save_plugin_settings(app: AppHandle, id: String, values: Value) -> Result
         if let Err(e) = crate::recorder::screenshot::apply_hotkey(&app) {
             return Err(format!("设置已保存，但快捷键没有生效：{e:#}"));
         }
+    }
+    if id == crate::context_menu::PLUGIN_ID {
+        crate::context_menu::sync(&app);
     }
     Ok(saved)
 }

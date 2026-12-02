@@ -14,6 +14,7 @@ pub mod clipboard;
 pub mod cloud;
 pub mod commands;
 pub mod compact;
+pub mod context_menu;
 pub mod db;
 pub mod delegation;
 pub mod desktop;
@@ -123,6 +124,9 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if context_menu::handle_cli_args(app, &args, false) {
+                return;
+            }
             if let Some(req) = applets::parse_launch_args(args) {
                 applets::dispatch_launch(app.clone(), req, false);
             } else {
@@ -268,13 +272,17 @@ pub fn run() {
             if let Err(e) = recorder::screenshot::apply_hotkey(app.handle()) {
                 log::warn!("注册全局快捷键失败: {e:#}");
             }
+            context_menu::sync(app.handle());
             tray::create_tray(app.handle())?;
             todo::scheduler::spawn(app.handle().clone());
             cloud::spawn_background(app.handle().clone());
             startup_tasks::spawn_on_startup(app.handle().clone());
-            // 若通过桌面小程序快捷方式（--open ...）冷启动，初始化完毕后直达目标窗口
-            if let Some(req) = applets::parse_launch_args(std::env::args()) {
-                applets::dispatch_launch(app.handle().clone(), req, true);
+            // 若通过右键菜单（--cloud-upload ...）或桌面小程序快捷方式（--open ...）冷启动，初始化完毕后直达目标窗口
+            let cold_args: Vec<String> = std::env::args().collect();
+            if !context_menu::handle_cli_args(app.handle(), &cold_args, true) {
+                if let Some(req) = applets::parse_launch_args(&cold_args) {
+                    applets::dispatch_launch(app.handle().clone(), req, true);
+                }
             }
             // Desktop organization is user-invoked through the editable external Skill.
             // Do not execute legacy database rules in the background.
@@ -455,6 +463,7 @@ pub fn run() {
         .expect("error while building shiguang")
         .run(|_app, event| {
             if let tauri::RunEvent::Exit = event {
+                context_menu::unregister();
                 plugins::mcp::stop_all();
             }
         });
