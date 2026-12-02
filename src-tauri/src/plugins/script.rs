@@ -115,6 +115,9 @@ fn host_op(ctx: &HostCtx, op: &str, payload: Value) -> Result<Value> {
             }
             store[key] = payload["value"].clone();
             std::fs::write(&path, serde_json::to_string_pretty(&store)?)?;
+            if let Some(ref app) = ctx.app {
+                crate::cloud::sync::enqueue_plugin_data_upsert(app, &ctx.plugin.manifest.id, &store);
+            }
             Ok(Value::Null)
         }
         "settings" => Ok(match &ctx.app {

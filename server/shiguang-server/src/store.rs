@@ -214,6 +214,111 @@ impl Store {
         Ok(Some((created_by, expires_at)))
     }
 
+    // ---- 一次性设备导入令牌（sginv_，用完即废） ----
+
+    pub fn create_device_invite(
+        &self,
+        created_by: &str,
+        ttl_minutes: u64,
+    ) -> Result<CreateDeviceInviteResponse> {
+        let mins = ttl_minutes.clamp(5, 1440);
+        let now = Utc::now();
+        let expires = now + chrono::Duration::minutes(mins as i64);
+        let token = generate_token("sginv");
+        let token_hash = sha256_hex(token.as_bytes());
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "DELETE FROM device_invites WHERE expires_at < ?1 OR used_at IS NOT NULL",
+            params![now.to_rfc3339()],
+        );
+        conn.execute(
+            "INSERT INTO device_invites(token_hash, created_by, expires_at, used_at, used_by_device_id, created_at)
+             VALUES(?1, ?2, ?3, NULL, NULL, ?4)",
+            params![token_hash, created_by, expires.to_rfc3339(), now.to_rfc3339()],
+        )?;
+        Ok(CreateDeviceInviteResponse {
+            invite_token: token,
+            expires_at: expires.to_rfc3339(),
+            ttl_minutes: mins,
+        })
+    }
+
+    /// 原子消费一次性导入令牌并注册新设备；令牌无效、过期或已被使用时返回 `Ok(None)`。
+    pub fn register_device_with_invite(
+        &self,
+        req: &RegisterDeviceRequest,
+        invite_token: &str,
+    ) -> Result<Option<RegisterDeviceResponse>> {
+        let tok = invite_token.trim();
+        if !tok.starts_with("sginv_") {
+            return Ok(None);
+        }
+        let invite_hash = sha256_hex(tok.as_bytes());
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let device_token = generate_token("sgdev");
+        let device_token_hash = sha256_hex(device_token.as_bytes());
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let row: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT expires_at, used_at FROM device_invites WHERE token_hash=?1",
+                params![invite_hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((expires_at, used_at)) = row else {
+            return Ok(None);
+        };
+        if used_at.is_some() {
+            return Ok(None);
+        }
+        let Ok(exp) = chrono::DateTime::parse_from_rfc3339(&expires_at) else {
+            return Ok(None);
+        };
+        if exp.with_timezone(&Utc) <= now_dt {
+            return Ok(None);
+        }
+
+        let affected = tx.execute(
+            "UPDATE device_invites SET used_at=?1, used_by_device_id=?2
+             WHERE token_hash=?3 AND used_at IS NULL",
+            params![now, req.device_id, invite_hash],
+        )?;
+        if affected != 1 {
+            return Ok(None);
+        }
+
+        tx.execute(
+            "INSERT INTO devices(device_id, device_name, platform, arch, token_hash, revoked, last_seen_at, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)
+             ON CONFLICT(device_id) DO UPDATE SET
+               device_name=excluded.device_name,
+               platform=excluded.platform,
+               arch=excluded.arch,
+               token_hash=excluded.token_hash,
+               revoked=0,
+               last_seen_at=excluded.last_seen_at",
+            params![
+                req.device_id,
+                req.device_name,
+                req.platform,
+                req.arch,
+                device_token_hash,
+                now
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(Some(RegisterDeviceResponse {
+            device_id: req.device_id.clone(),
+            device_token,
+            server_id: self.server_id.clone(),
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+        }))
+    }
+
     // ---- Sync Engine ----
 
     pub fn latest_rev(&self) -> Result<i64> {
@@ -1026,6 +1131,15 @@ fn migrate(conn: &Connection) -> Result<()> {
           created_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS device_invites(
+          token_hash TEXT PRIMARY KEY,
+          created_by TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          used_at TEXT,
+          used_by_device_id TEXT,
+          created_at TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS sync_items(
           namespace TEXT NOT NULL,
           entity_id TEXT NOT NULL,
@@ -1109,4 +1223,113 @@ fn migrate(conn: &Connection) -> Result<()> {
         "#,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_store() -> (PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("sg-srv-test-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(&dir, Vault::new([42u8; 32])).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn device_invite_is_strictly_one_time() {
+        let (dir, store) = temp_store();
+        let inv = store.create_device_invite("laptop-1", 30).unwrap();
+        assert!(inv.invite_token.starts_with("sginv_"));
+
+        let req = RegisterDeviceRequest {
+            bootstrap_token: String::new(),
+            invite_token: Some(inv.invite_token.clone()),
+            device_id: "home-pc-1".into(),
+            device_name: "家里电脑".into(),
+            platform: "windows".into(),
+            arch: "x86_64".into(),
+        };
+        let first = store
+            .register_device_with_invite(&req, &inv.invite_token)
+            .unwrap();
+        assert!(first.is_some());
+        let dev_tok = first.unwrap().device_token;
+        assert_eq!(
+            store.verify_device_token(&dev_tok).unwrap().as_deref(),
+            Some("home-pc-1")
+        );
+
+        // 二次使用同一个一次性邀请码必须被拒绝
+        let second = store
+            .register_device_with_invite(&req, &inv.invite_token)
+            .unwrap();
+        assert!(second.is_none());
+
+        // Web 免密令牌不能用于设备导入
+        let web = store.create_web_link_token("laptop-1", 24).unwrap();
+        let rejected = store
+            .register_device_with_invite(&req, &web.token)
+            .unwrap();
+        assert!(rejected.is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plugin_settings_and_data_are_encrypted_at_rest() {
+        let (dir, store) = temp_store();
+        let now = now_iso();
+        store
+            .push_mutations(&SyncPushRequest {
+                device_id: "laptop-1".into(),
+                force_overwrite: true,
+                mutations: vec![
+                    SyncMutation {
+                        namespace: SyncNamespace::PluginSettings,
+                        entity_id: "plugin.oss-drive".into(),
+                        op: SyncOp::Upsert,
+                        payload: Some(json!({ "access_key_secret": "super-secret-ak" })),
+                        updated_at: now.clone(),
+                    },
+                    SyncMutation {
+                        namespace: SyncNamespace::PluginData,
+                        entity_id: "oss-drive".into(),
+                        op: SyncOp::Upsert,
+                        payload: Some(json!({ "bookmarks": ["/docs"] })),
+                        updated_at: now,
+                    },
+                ],
+            })
+            .unwrap();
+
+        // 确认数据库原始载荷已加密，不含明文密钥
+        {
+            let conn = store.conn.lock().unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT payload FROM sync_items WHERE namespace='plugin_settings' AND entity_id='plugin.oss-drive'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(raw.starts_with("enc:v1:"));
+            assert!(!raw.contains("super-secret-ak"));
+        }
+
+        // 拉取时自动解密还原
+        let pulled = store.pull_since(0, 50, None).unwrap();
+        assert_eq!(pulled.items.len(), 2);
+        let ps = pulled
+            .items
+            .iter()
+            .find(|i| i.namespace == SyncNamespace::PluginSettings)
+            .unwrap();
+        assert_eq!(
+            ps.payload.as_ref().unwrap()["access_key_secret"],
+            "super-secret-ak"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

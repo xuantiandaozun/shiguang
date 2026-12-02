@@ -71,6 +71,7 @@ mod tests {
         // 1. 注册设备
         let reg_body = serde_json::to_vec(&RegisterDeviceRequest {
             bootstrap_token: "boot_secret_123".into(),
+            invite_token: None,
             device_id: "win-pc-01".into(),
             device_name: "主开发机".into(),
             platform: "windows".into(),
@@ -233,5 +234,103 @@ mod tests {
         let login_res: WebLoginResponse =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert!(login_res.expires_at.is_some());
+
+        // 7. 权限隔离：Web 免密令牌既不能签发设备导入链接，也不能直接用于注册新设备
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/device-invite")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", link_tok.token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let bad_reg_body = serde_json::to_vec(&RegisterDeviceRequest {
+            bootstrap_token: String::new(),
+            invite_token: Some(link_tok.token.clone()),
+            device_id: "win-home-02".into(),
+            device_name: "家里电脑".into(),
+            platform: "windows".into(),
+            arch: "x86_64".into(),
+        })
+        .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_reg_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 8. 桌面设备签发一次性导入令牌，新电脑可注册一次且二次复用必被拒
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/device-invite")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", reg.device_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"ttl_minutes":30}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let invite_res: CreateDeviceInviteResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(invite_res.invite_token.starts_with("sginv_"));
+
+        let home_reg_body = serde_json::to_vec(&RegisterDeviceRequest {
+            bootstrap_token: String::new(),
+            invite_token: Some(invite_res.invite_token.clone()),
+            device_id: "win-home-02".into(),
+            device_name: "家里电脑".into(),
+            platform: "windows".into(),
+            arch: "x86_64".into(),
+        })
+        .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(home_reg_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let home_reg: RegisterDeviceResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(home_reg.device_token.starts_with("sgdev_"));
+
+        let resp_replay = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(home_reg_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_replay.status(), StatusCode::UNAUTHORIZED);
     }
 }

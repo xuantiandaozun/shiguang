@@ -373,6 +373,10 @@ pub async fn write(app: &AppHandle, session_id: i64, args: &Value, cancel: &Canc
         }
         let snapshot = super::snapshot();
         let errors: Vec<_> = snapshot.errors.iter().filter(|e| e.plugin == id).map(|e| e.message.clone()).collect();
+        if id == crate::context_menu::PLUGIN_ID {
+            crate::context_menu::sync(app);
+        }
+        crate::cloud::sync::notify_local_change(app);
         Ok(json!({
             "applied": true,
             "plugin_id": id,
@@ -426,6 +430,7 @@ pub async fn rollback(app: &AppHandle, session_id: i64, args: &Value, cancel: &C
     let saved = snapshot_version(&id, &format!("回滚到 {version} 前"))?;
     restore(&id, version)?;
     super::host().reload();
+    crate::cloud::sync::notify_local_change(app);
     Ok(json!({"rolled_back": true, "plugin_id": id, "version": version, "saved_current_as": saved}))
 }
 
@@ -452,6 +457,16 @@ pub async fn delete(app: &AppHandle, session_id: i64, args: &Value, cancel: &Can
     let saved = snapshot_version(&id, "删除前")?;
     std::fs::remove_dir_all(&live)?;
     super::host().reload();
+    if id == crate::context_menu::PLUGIN_ID {
+        crate::context_menu::sync(app);
+    }
+    crate::cloud::sync::enqueue_mutation(
+        app,
+        shiguang_protocol::SyncNamespace::UserPlugins,
+        &id,
+        shiguang_protocol::SyncOp::Delete,
+        None,
+    );
     Ok(json!({"deleted": true, "saved_as": saved}))
 }
 
@@ -506,6 +521,9 @@ pub fn set_enabled(app: &AppHandle, id: &str, enabled: bool) -> Result<Value> {
     overrides.insert(id.to_string(), enabled);
     super::settings::save_overrides(&state.db, &overrides)?;
     super::host().set_override(id, enabled);
+    if let Ok(val) = serde_json::to_value(&overrides) {
+        crate::cloud::sync::enqueue_plugin_setting_upsert(app, super::settings::ENABLED_KEY, &val);
+    }
     Ok(json!({"plugin_id": id, "enabled": enabled}))
 }
 

@@ -319,6 +319,12 @@ impl ServerHub {
         Ok(out)
     }
 
+    pub(crate) fn export_one_for_sync(&self, id: &str) -> Result<(Server, String)> {
+        let s = self.get(id)?;
+        let sec = self.secret(id).unwrap_or_default();
+        Ok((s, sec))
+    }
+
     pub(crate) fn import_from_sync(&self, server: &Server, secret: Option<&str>) -> Result<()> {
         self.save_with_secret(server, secret)
     }
@@ -615,6 +621,7 @@ pub async fn dispatch_in_session(
                 hub.touch_usage(&updated.id);
             }
             let _ = app.emit("servers-changed", ());
+            crate::cloud::sync::enqueue_server_upsert(app, &updated.id);
             Ok(json!(updated))
         }
         "delete_server" => {
@@ -626,6 +633,13 @@ pub async fn dispatch_in_session(
             }
             hub.delete(id)?;
             let _ = app.emit("servers-changed", ());
+            crate::cloud::sync::enqueue_mutation(
+                app,
+                shiguang_protocol::SyncNamespace::Servers,
+                id,
+                shiguang_protocol::SyncOp::Delete,
+                None,
+            );
             Ok(json!({"deleted":true}))
         }
         "test_server_connection" => {

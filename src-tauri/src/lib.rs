@@ -433,6 +433,8 @@ pub fn run() {
             commands::open_browser_extension_dir,
             cloud::cloud_get_status,
             cloud::cloud_create_web_login_link,
+            cloud::cloud_create_device_invite_link,
+            cloud::cloud_import_from_link,
             cloud::cloud_connect_server,
             cloud::cloud_switch_local,
             cloud::cloud_sync_now,

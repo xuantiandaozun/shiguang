@@ -747,6 +747,21 @@ export const ipc = {
     invoke<{ url: string; expires_at: string; ttl_hours: number }>("cloud_create_web_login_link", {
       ttlHours,
     }),
+  cloudCreateDeviceInviteLink: (ttlMinutes = 60) =>
+    invoke<{ url: string; expires_at: string; ttl_minutes: number; synced_items: number }>(
+      "cloud_create_device_invite_link",
+      { ttlMinutes },
+    ),
+  cloudImportFromLink: (opts: {
+    link: string;
+    deviceName?: string;
+    initialStrategy?: "pull_server" | "merge";
+  }) =>
+    invoke<{ status: CloudStatusSnapshot; pulled: number; pushed: number }>("cloud_import_from_link", {
+      link: opts.link,
+      deviceName: opts.deviceName ?? null,
+      initialStrategy: opts.initialStrategy ?? "pull_server",
+    }),
   cloudConnectServer: (opts: {
     serverUrl: string;
     bootstrapToken: string;

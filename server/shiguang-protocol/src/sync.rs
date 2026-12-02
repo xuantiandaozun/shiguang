@@ -12,6 +12,8 @@ pub enum SyncNamespace {
     Todos,
     BrowserRecipes,
     PluginSettings,
+    UserPlugins,
+    PluginData,
     CliTools,
     CliSecrets,
     ScheduledJobs,
@@ -27,6 +29,8 @@ impl SyncNamespace {
             Self::Todos => "todos",
             Self::BrowserRecipes => "browser_recipes",
             Self::PluginSettings => "plugin_settings",
+            Self::UserPlugins => "user_plugins",
+            Self::PluginData => "plugin_data",
             Self::CliTools => "cli_tools",
             Self::CliSecrets => "cli_secrets",
             Self::ScheduledJobs => "scheduled_jobs",
@@ -42,6 +46,8 @@ impl SyncNamespace {
             "todos" => Some(Self::Todos),
             "browser_recipes" => Some(Self::BrowserRecipes),
             "plugin_settings" => Some(Self::PluginSettings),
+            "user_plugins" => Some(Self::UserPlugins),
+            "plugin_data" => Some(Self::PluginData),
             "cli_tools" => Some(Self::CliTools),
             "cli_secrets" => Some(Self::CliSecrets),
             "scheduled_jobs" => Some(Self::ScheduledJobs),
@@ -50,7 +56,14 @@ impl SyncNamespace {
     }
 
     pub fn is_sensitive(&self) -> bool {
-        matches!(self, Self::Settings | Self::Servers | Self::CliSecrets)
+        matches!(
+            self,
+            Self::Settings
+                | Self::Servers
+                | Self::CliSecrets
+                | Self::PluginSettings
+                | Self::PluginData
+        )
     }
 }
 
@@ -134,6 +147,19 @@ pub struct SkillSyncManifest {
     pub synced_from: String,
     #[serde(default)]
     pub internal_only: bool,
+    #[serde(default)]
+    pub files: Vec<SkillFileEntry>,
+    pub updated_at: String,
+}
+
+/// 用户插件目录同步清单（文件正文复用内容寻址 Blob 仓库）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginSyncManifest {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
     #[serde(default)]
     pub files: Vec<SkillFileEntry>,
     pub updated_at: String,

@@ -8,8 +8,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use shiguang_protocol::*;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
+
+const MAX_PLUGIN_FILE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_PLUGIN_DATA_BYTES: usize = 1024 * 1024;
 
 /// 允许同步的 `settings` 键白名单（显式排除本机路径、开机自启、`app_mode`、`cloud_*` 及 `current_session_id`）。
 pub fn is_syncable_setting_key(key: &str) -> bool {
@@ -91,6 +94,63 @@ pub fn enqueue_mutation(
         .db
         .cloud_outbox_put(namespace.as_str(), entity_id, op_str, &payload_json, &now_iso());
     state.cloud.push_notify.notify_one();
+}
+
+/// 将单台服务器的最新配置（含凭据与私钥原文）放入增量同步队列。
+pub fn enqueue_server_upsert(app: &AppHandle, server_id: &str) {
+    let state = app.state::<crate::AppState>();
+    if !is_server_mode(&state.db) {
+        return;
+    }
+    let Ok((srv, secret)) = state.servers.export_one_for_sync(server_id) else {
+        return;
+    };
+    let pk_content = if !srv.private_key.trim().is_empty() {
+        std::fs::read_to_string(srv.private_key.trim()).ok()
+    } else {
+        None
+    };
+    let Ok(server_val) = serde_json::to_value(&srv) else {
+        return;
+    };
+    let bundle = ServerSyncBundle {
+        server: server_val,
+        secret: if secret.is_empty() { None } else { Some(secret) },
+        private_key_content: pk_content,
+    };
+    if let Ok(val) = serde_json::to_value(&bundle) {
+        enqueue_mutation(app, SyncNamespace::Servers, &srv.id, SyncOp::Upsert, Some(&val));
+    }
+}
+
+/// 将插件设置或启停覆盖值放入增量同步队列。
+pub fn enqueue_plugin_setting_upsert(app: &AppHandle, key: &str, value: &Value) {
+    if !is_syncable_setting_key(key) {
+        return;
+    }
+    enqueue_mutation(app, SyncNamespace::PluginSettings, key, SyncOp::Upsert, Some(value));
+}
+
+/// 将用户插件的私有 `store.json` 放入增量同步队列（超过 1MB 自动跳过）。
+pub fn enqueue_plugin_data_upsert(app: &AppHandle, plugin_id: &str, store: &Value) {
+    if !crate::plugins::valid_plugin_id(plugin_id) {
+        return;
+    }
+    let state = app.state::<crate::AppState>();
+    if !is_server_mode(&state.db) {
+        return;
+    }
+    let Ok(serialized) = serde_json::to_string(store) else {
+        return;
+    };
+    if serialized.len() > MAX_PLUGIN_DATA_BYTES {
+        log::warn!(
+            "插件 {plugin_id} 的 store.json 超过 {} 字节，跳过云端同步",
+            MAX_PLUGIN_DATA_BYTES
+        );
+        return;
+    }
+    enqueue_mutation(app, SyncNamespace::PluginData, plugin_id, SyncOp::Upsert, Some(store));
 }
 
 /// 当本地设置、Skill、待办或服务器修改后调用，触发一次轻量同步通知。
@@ -349,9 +409,110 @@ pub async fn push_all_local(app: &AppHandle, force_overwrite: bool) -> Result<(u
                 });
             }
         }
+
+        // 9. User Plugins（用户插件本体目录，跳过 .history 等隐藏目录，复用内容寻址 Blob）
+        let user_plugins_root = crate::plugins::host()
+            .dirs()
+            .user
+            .or_else(|| app.path().app_data_dir().ok().map(|d| d.join("plugins")));
+        if let Some(root) = user_plugins_root.filter(|p| p.is_dir()) {
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                let mut dirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir() && p.join(crate::plugins::PLUGIN_FILE).is_file())
+                    .collect();
+                dirs.sort();
+                for dir in dirs {
+                    let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+                        continue;
+                    };
+                    if !crate::plugins::valid_plugin_id(&id)
+                        || crate::plugins::host().is_builtin_id(&id)
+                    {
+                        continue;
+                    }
+                    let mut files = Vec::new();
+                    collect_plugin_files(&dir, &dir, &mut files, &mut skill_blobs);
+                    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+                    let meta_json: Option<Value> = std::fs::read_to_string(dir.join(crate::plugins::PLUGIN_FILE))
+                        .ok()
+                        .and_then(|t| serde_json::from_str(&t).ok());
+                    let name = meta_json
+                        .as_ref()
+                        .and_then(|v| v.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(&id)
+                        .to_string();
+                    let version = meta_json
+                        .as_ref()
+                        .and_then(|v| v.get("version"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let manifest = PluginSyncManifest {
+                        id: id.clone(),
+                        name,
+                        version,
+                        files,
+                        updated_at: now.clone(),
+                    };
+                    mutations.push(SyncMutation {
+                        namespace: SyncNamespace::UserPlugins,
+                        entity_id: id,
+                        op: SyncOp::Upsert,
+                        payload: serde_json::to_value(&manifest).ok(),
+                        updated_at: now.clone(),
+                    });
+                }
+            }
+        }
+
+        // 10. Plugin Private Data（plugin-data/<id>/store.json，单文件上限 1MB，服务端加密落库）
+        if let Ok(app_dir) = app.path().app_data_dir() {
+            let data_root = app_dir.join("plugin-data");
+            if data_root.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&data_root) {
+                    let mut dirs: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .collect();
+                    dirs.sort();
+                    for dir in dirs {
+                        let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+                            continue;
+                        };
+                        if !crate::plugins::valid_plugin_id(&id) {
+                            continue;
+                        }
+                        let store_path = dir.join("store.json");
+                        let Ok(meta) = std::fs::metadata(&store_path) else {
+                            continue;
+                        };
+                        if !meta.is_file() || meta.len() as usize > MAX_PLUGIN_DATA_BYTES {
+                            continue;
+                        }
+                        let Ok(raw) = std::fs::read_to_string(&store_path) else {
+                            continue;
+                        };
+                        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                            continue;
+                        };
+                        mutations.push(SyncMutation {
+                            namespace: SyncNamespace::PluginData,
+                            entity_id: id,
+                            op: SyncOp::Upsert,
+                            payload: Some(val),
+                            updated_at: now.clone(),
+                        });
+                    }
+                }
+            }
+        }
     }
 
-    // 先按内容哈希去重上传缺失的 Skill 文件 Blob
+    // 先按内容哈希去重上传缺失的 Skill / 用户插件文件 Blob
     if !skill_blobs.is_empty() {
         let hashes: Vec<String> = skill_blobs.iter().map(|(h, _)| h.clone()).collect();
         let check_resp = client
@@ -423,6 +584,8 @@ pub async fn pull_remote(app: &AppHandle) -> Result<usize> {
     let mut since_rev = cfg.last_pulled_rev;
     let mut total_applied = 0usize;
     let mut touched_events: HashSet<&'static str> = HashSet::new();
+    let mut plugins_dirty = false;
+    let mut plugin_settings_dirty = false;
 
     loop {
         let resp = client
@@ -439,7 +602,17 @@ pub async fn pull_remote(app: &AppHandle) -> Result<usize> {
             if item.rev > since_rev {
                 since_rev = item.rev;
             }
-            if let Some(ev) = apply_pulled_item(app, &client, &url, &cfg.device_token, item).await? {
+            if let Some(ev) = apply_pulled_item(
+                app,
+                &client,
+                &url,
+                &cfg.device_token,
+                item,
+                &mut plugins_dirty,
+                &mut plugin_settings_dirty,
+            )
+            .await?
+            {
                 touched_events.insert(ev);
                 total_applied += 1;
             }
@@ -455,6 +628,19 @@ pub async fn pull_remote(app: &AppHandle) -> Result<usize> {
     let state = app.state::<crate::AppState>();
     let _ = state.db.cloud_meta_set("last_pulled_rev", &since_rev.to_string());
     let _ = state.db.cloud_meta_set("last_synced_at", &now_iso());
+
+    // 若本次拉取涉及用户插件或插件设置/启停，立即重载插件宿主并刷新右键菜单，实现免重启生效
+    if plugin_settings_dirty {
+        let overrides = crate::plugins::settings::load_overrides(&state.db);
+        crate::plugins::host().replace_overrides(overrides);
+        crate::context_menu::sync(app);
+        touched_events.remove("plugins-changed");
+    } else if plugins_dirty {
+        crate::plugins::host().reload();
+        crate::context_menu::sync(app);
+        touched_events.remove("plugins-changed");
+    }
+
     for ev in touched_events {
         let _ = app.emit(ev, ());
     }
@@ -468,6 +654,8 @@ async fn apply_pulled_item(
     url: &str,
     token: &str,
     item: &SyncRecord,
+    plugins_dirty: &mut bool,
+    plugin_settings_dirty: &mut bool,
 ) -> Result<Option<&'static str>> {
     match item.namespace {
         SyncNamespace::Settings | SyncNamespace::PluginSettings => {
@@ -488,6 +676,12 @@ async fn apply_pulled_item(
                         state.db.set_setting(&item.entity_id, &s)?;
                     }
                 }
+            }
+            if item.namespace == SyncNamespace::PluginSettings
+                || item.entity_id.starts_with("plugin.")
+                || item.entity_id == "plugins.enabled"
+            {
+                *plugin_settings_dirty = true;
             }
             Ok(Some("settings-changed"))
         }
@@ -663,6 +857,103 @@ async fn apply_pulled_item(
             }
             Ok(Some("cloud-cli-changed"))
         }
+        SyncNamespace::UserPlugins => {
+            let id = &item.entity_id;
+            if !crate::plugins::valid_plugin_id(id) || crate::plugins::host().is_builtin_id(id) {
+                return Ok(None);
+            }
+            let Some(user_root) = crate::plugins::host()
+                .dirs()
+                .user
+                .or_else(|| app.path().app_data_dir().ok().map(|d| d.join("plugins")))
+            else {
+                return Ok(None);
+            };
+            let plugin_dir = user_root.join(id);
+            match item.op {
+                SyncOp::Delete => {
+                    if plugin_dir.is_dir() {
+                        let _ = std::fs::remove_dir_all(&plugin_dir);
+                        *plugins_dirty = true;
+                    }
+                }
+                SyncOp::Upsert => {
+                    let Some(ref val) = item.payload else {
+                        return Ok(None);
+                    };
+                    let Ok(manifest) = serde_json::from_value::<PluginSyncManifest>(val.clone()) else {
+                        return Ok(None);
+                    };
+                    let _ = std::fs::create_dir_all(&plugin_dir);
+                    let mut keep_paths: HashSet<String> = HashSet::new();
+                    for f in &manifest.files {
+                        if !is_safe_plugin_rel_path(&f.rel_path) {
+                            continue;
+                        }
+                        keep_paths.insert(f.rel_path.clone());
+                        let target = plugin_dir.join(&f.rel_path);
+                        if target.exists() {
+                            if let Ok(existing) = std::fs::read(&target) {
+                                if sha256_bytes(&existing) == f.sha256 {
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Ok(resp) = client
+                            .get(format!("{url}/api/v1/sync/blobs/{}", f.sha256))
+                            .bearer_auth(token)
+                            .send()
+                            .await
+                        {
+                            if resp.status().is_success() {
+                                if let Ok(bytes) = resp.bytes().await {
+                                    if let Some(p) = target.parent() {
+                                        let _ = std::fs::create_dir_all(p);
+                                    }
+                                    let _ = std::fs::write(&target, &bytes);
+                                }
+                            }
+                        }
+                    }
+                    prune_stale_plugin_files(&plugin_dir, &plugin_dir, &keep_paths);
+                    *plugins_dirty = true;
+                }
+            }
+            Ok(Some("plugins-changed"))
+        }
+        SyncNamespace::PluginData => {
+            let id = &item.entity_id;
+            if !crate::plugins::valid_plugin_id(id) {
+                return Ok(None);
+            }
+            let Ok(dir) = crate::plugins::script::plugin_data_dir(app, id) else {
+                return Ok(None);
+            };
+            let store_path = dir.join("store.json");
+            match item.op {
+                SyncOp::Delete => {
+                    if store_path.exists() {
+                        let _ = std::fs::remove_file(&store_path);
+                    }
+                }
+                SyncOp::Upsert => {
+                    if let Some(ref val) = item.payload {
+                        if let Ok(pretty) = serde_json::to_string_pretty(val) {
+                            if pretty.len() <= MAX_PLUGIN_DATA_BYTES {
+                                let tmp = store_path.with_extension("json.tmp");
+                                if std::fs::write(&tmp, &pretty).is_ok() {
+                                    if std::fs::rename(&tmp, &store_path).is_err() {
+                                        let _ = std::fs::write(&store_path, &pretty);
+                                        let _ = std::fs::remove_file(&tmp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Some("plugins-changed"))
+        }
         SyncNamespace::ScheduledJobs => {
             let state = app.state::<crate::AppState>();
             match item.op {
@@ -710,6 +1001,99 @@ fn collect_skill_files(
                     size: bytes.len() as u64,
                 });
                 out_blobs.push((hash, path));
+            }
+        }
+    }
+}
+
+fn collect_plugin_files(
+    root: &Path,
+    cur: &Path,
+    out_entries: &mut Vec<SkillFileEntry>,
+    out_blobs: &mut Vec<(String, PathBuf)>,
+) {
+    let Ok(read_dir) = std::fs::read_dir(cur) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
+        if path.is_dir() {
+            collect_plugin_files(root, &path, out_entries, out_blobs);
+        } else if path.is_file() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > MAX_PLUGIN_FILE_BYTES {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if !is_safe_plugin_rel_path(&rel_str) {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&path) {
+                let hash = sha256_bytes(&bytes);
+                out_entries.push(SkillFileEntry {
+                    rel_path: rel_str,
+                    sha256: hash.clone(),
+                    size: bytes.len() as u64,
+                });
+                out_blobs.push((hash, path));
+            }
+        }
+    }
+}
+
+fn is_safe_plugin_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains(':') || rel.contains('\\') {
+        return false;
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return false;
+    }
+    if p.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return false;
+    }
+    !rel.split('/').any(|seg| seg.is_empty() || seg.starts_with('.'))
+}
+
+fn prune_stale_plugin_files(root: &Path, cur: &Path, keep: &HashSet<String>) {
+    let Ok(read_dir) = std::fs::read_dir(cur) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
+        if path.is_dir() {
+            prune_stale_plugin_files(root, &path, keep);
+            if std::fs::read_dir(&path)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_dir(&path);
+            }
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !keep.contains(&rel_str) {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         }
     }

@@ -353,6 +353,17 @@ impl PluginHost {
         self.reload();
     }
 
+    pub fn replace_overrides(&self, overrides: BTreeMap<String, bool>) {
+        *self.overrides.write().unwrap() = overrides;
+        self.reload();
+    }
+
+    pub fn is_builtin_id(&self, id: &str) -> bool {
+        self.dirs()
+            .builtin
+            .is_some_and(|dir| dir.join(id).join(PLUGIN_FILE).is_file())
+    }
+
     pub fn overrides(&self) -> BTreeMap<String, bool> {
         self.overrides.read().unwrap().clone()
     }

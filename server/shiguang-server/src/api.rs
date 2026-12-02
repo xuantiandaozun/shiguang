@@ -71,6 +71,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/auth/register", post(register_device))
         .route("/auth/web-login", post(web_login))
         .route("/auth/web-link-token", post(create_web_link_token))
+        .route("/auth/device-invite", post(create_device_invite))
         .route("/devices", get(list_devices))
         .route("/devices/:id", delete(revoke_device))
         // Sync
@@ -130,17 +131,46 @@ async fn register_device(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<RegisterDeviceRequest>,
 ) -> Response {
-    if req.bootstrap_token.trim() != state.config.bootstrap_token {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Bootstrap Token 不正确" })),
-        )
-            .into_response();
-    }
     if req.device_id.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "device_id 不能为空" })),
+        )
+            .into_response();
+    }
+    if let Some(invite) = req
+        .invite_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if invite.starts_with("sgweb_") {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "Web 免密链接仅限浏览器访问，不能用于导入新设备，请在原电脑生成「一次性设备导入链接」"
+                })),
+            )
+                .into_response();
+        }
+        return match state.store.register_device_with_invite(&req, invite) {
+            Ok(Some(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+            Ok(None) => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "设备导入链接无效、已过期或已被使用，请在原电脑重新生成" })),
+            )
+                .into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        };
+    }
+    if req.bootstrap_token.trim() != state.config.bootstrap_token {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Bootstrap Token 不正确" })),
         )
             .into_response();
     }
@@ -197,6 +227,33 @@ async fn create_web_link_token(
         Err(r) => return r,
     };
     match state.store.create_web_link_token(&creator, req.ttl_hours) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// 签发一次性新设备导入令牌（`sginv_...`），仅允许已绑定桌面设备或管理员签发，禁止 Web 免密会话提权签发。
+async fn create_device_invite(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateDeviceInviteRequest>,
+) -> Response {
+    let creator = match state.authenticate(&headers, None) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    if creator.starts_with("web:") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Web 免密会话不能签发新设备导入链接，请在已绑定的桌面端拾光中生成" })),
+        )
+            .into_response();
+    }
+    match state.store.create_device_invite(&creator, req.ttl_minutes) {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

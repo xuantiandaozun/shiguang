@@ -31,6 +31,13 @@ export default function CloudTab() {
   const [bootstrapToken, setBootstrapToken] = useState("");
   const [deviceName, setDeviceName] = useState("");
   const [strategy, setStrategy] = useState<"merge" | "push_local" | "pull_server">("merge");
+  const [importLink, setImportLink] = useState("");
+  const [importStrategy, setImportStrategy] = useState<"pull_server" | "merge">("pull_server");
+  const [generatedInvite, setGeneratedInvite] = useState<{
+    url: string;
+    expires_at: string;
+    synced_items: number;
+  } | null>(null);
 
   // Self-Deploy
   const [servers, setServers] = useState<ServerConnection[]>([]);
@@ -337,7 +344,60 @@ export default function CloudTab() {
       await navigator.clipboard.writeText(link.url);
       setNotice({
         kind: "ok",
-        text: `已复制 24 小时免密登录链接到剪贴板（截止 ${new Date(link.expires_at).toLocaleString()}），发送给自己或手机点开即可直接进入。`,
+        text: `已复制 24 小时 Web 免密登录链接（截止 ${new Date(link.expires_at).toLocaleString()}），仅用于手机/浏览器访问控制台，不能导入新设备。`,
+      });
+    } catch (e: any) {
+      setNotice({ kind: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateDeviceInviteLink() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const inv = await ipc.cloudCreateDeviceInviteLink(60);
+      setGeneratedInvite({
+        url: inv.url,
+        expires_at: inv.expires_at,
+        synced_items: inv.synced_items,
+      });
+      try {
+        await navigator.clipboard.writeText(inv.url);
+      } catch { /* ignore clipboard failure */ }
+      await loadStatus();
+      setNotice({
+        kind: "ok",
+        text: `已将本机最新配置与插件同步至服务端（推送 ${inv.synced_items} 项），并复制一次性设备导入链接（有效期 ${inv.ttl_minutes} 分钟，导入一次后立即失效）。`,
+      });
+    } catch (e: any) {
+      setNotice({ kind: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleImportFromLink() {
+    if (!importLink.trim()) {
+      setNotice({ kind: "err", text: "请粘贴原电脑生成的一次性设备导入链接（#invite=sginv_...）" });
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await ipc.cloudImportFromLink({
+        link: importLink.trim(),
+        deviceName: deviceName.trim() || undefined,
+        initialStrategy: importStrategy,
+      });
+      setStatus(res.status);
+      if (res.status.config.server_url) setServerUrl(res.status.config.server_url);
+      setImportLink("");
+      await Promise.all([loadServers(), loadCli(), loadSchedules()]);
+      setNotice({
+        kind: "ok",
+        text: `导入成功！已自动绑定当前电脑并拉取 ${res.pulled} 项配置、服务器与用户插件${res.pushed ? `（同时合并推送本地 ${res.pushed} 项）` : ""}，无需重启即可使用。`,
       });
     } catch (e: any) {
       setNotice({ kind: "err", text: String(e) });
@@ -395,7 +455,14 @@ export default function CloudTab() {
                 disabled={busy}
                 onClick={handleCopyWebLoginLink}
               >
-                复制免密链接 (24h)
+                复制 Web 免密链接 (24h)
+              </button>
+              <button
+                className={`${btnCls} bg-emerald-600 hover:bg-emerald-500 text-white`}
+                disabled={busy}
+                onClick={handleCreateDeviceInviteLink}
+              >
+                生成设备导入链接（一次性）
               </button>
             </>
           )}
@@ -420,6 +487,41 @@ export default function CloudTab() {
           }`}
         >
           {notice.text}
+        </div>
+      )}
+
+      {generatedInvite && (
+        <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-emerald-300">
+              一次性设备导入链接已就绪（用完即废 · 截止 {new Date(generatedInvite.expires_at).toLocaleString()}）
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                className={`${btnCls} bg-emerald-600 hover:bg-emerald-500 text-white`}
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(generatedInvite.url);
+                    setNotice({ kind: "ok", text: "已重新复制一次性设备导入链接到剪贴板。" });
+                  } catch { /* ignore */ }
+                }}
+              >
+                复制链接
+              </button>
+              <button
+                className={`${btnCls} bg-slate-700 hover:bg-slate-600 text-slate-200`}
+                onClick={() => setGeneratedInvite(null)}
+              >
+                收起
+              </button>
+            </div>
+          </div>
+          <div className="rounded-lg bg-slate-900/90 border border-slate-700 px-3 py-2 font-mono text-[11px] text-emerald-200 break-all select-all">
+            {generatedInvite.url}
+          </div>
+          <div className="text-slate-400">
+            在家中或重装后的拾光中打开「云端模式」→ 粘贴上方链接点击导入，即可自动拉取全部模型配置、服务器（含 SSH 私钥）、Skills 与云盘等用户插件。
+          </div>
         </div>
       )}
 
@@ -451,10 +553,66 @@ export default function CloudTab() {
       {/* 1. 模式与同步 */}
       {subTab === "mode" && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="lg:col-span-2 rounded-xl border border-emerald-500/30 bg-slate-800/60 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-emerald-300">
+                  通过一次性导入链接快速同步（新电脑 / 重装推荐）
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  在原电脑顶部点击「生成设备导入链接（一次性）」后，把链接粘贴到下方即可自动绑定服务端并拉齐全部配置、服务器凭据与云盘等用户插件；链接导入一次后立即失效。
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+              <div className="md:col-span-6">
+                <label className="block text-xs text-slate-300 mb-1">一次性设备导入链接</label>
+                <input
+                  type="password"
+                  className={inputCls}
+                  placeholder="http://你的服务器IP:18790/#invite=sginv_..."
+                  value={importLink}
+                  onChange={(e) => setImportLink(e.target.value)}
+                />
+              </div>
+              <div className="md:col-span-3">
+                <label className="block text-xs text-slate-300 mb-1">本机设备名称</label>
+                <input
+                  className={inputCls}
+                  value={deviceName}
+                  onChange={(e) => setDeviceName(e.target.value)}
+                />
+              </div>
+              <div className="md:col-span-3">
+                <label className="block text-xs text-slate-300 mb-1">导入策略</label>
+                <select
+                  className={inputCls}
+                  value={importStrategy}
+                  onChange={(e) => setImportStrategy(e.target.value as "pull_server" | "merge")}
+                >
+                  <option value="pull_server">以服务端为准全量拉取（推荐）</option>
+                  <option value="merge">先拉取再合并本机已有项</option>
+                </select>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                className={`${btnCls} bg-emerald-600 hover:bg-emerald-500 text-white`}
+                disabled={busy || !importLink.trim()}
+                onClick={handleImportFromLink}
+              >
+                导入链接并拉取全部配置与插件
+              </button>
+              <span className="text-[11px] text-slate-400">
+                安全隔离：Web 控制台 24h 免密链接仅限浏览器使用，无法用于导入新设备。
+              </span>
+            </div>
+          </div>
+
           <div className="rounded-xl border border-slate-700 bg-slate-800/50 p-4 space-y-3">
-            <h3 className="text-sm font-semibold">切换 / 连接拾光服务端</h3>
+            <h3 className="text-sm font-semibold">手动连接拾光服务端（Bootstrap Token）</h3>
             <p className="text-xs text-slate-400">
-              服务端模式下：密钥、模型配置、Skills、服务器凭据、外部 CLI、定时任务和待办会自动双向同步；聊天消息严格仅保存于本机。
+              服务端模式下：密钥、模型配置、Skills、服务器凭据、用户插件本体与插件数据、外部 CLI、定时任务和待办会自动双向同步；聊天消息严格仅保存于本机。
             </p>
             <div className="space-y-2">
               <label className="block text-xs text-slate-300">服务端地址</label>
@@ -521,7 +679,7 @@ export default function CloudTab() {
             <h3 className="text-sm font-semibold text-slate-100">同步边界说明</h3>
             <div>
               <span className="text-emerald-400 font-medium">自动同步：</span>
-              大模型档案与 API Key、通用偏好与个人信息、外部 Skills 与启停、服务器列表与 SSH 密码/私钥原文、插件设置、待办、浏览器配方、外部 CLI 清单与凭据、定时任务定义。
+              大模型档案与 API Key、通用偏好与个人信息、外部 Skills 与启停、服务器列表与 SSH 密码/私钥原文、用户插件本体（如云盘）及其设置/启停/私有存储（均服务端加密）、待办、浏览器配方、外部 CLI 清单与凭据、定时任务定义。
             </div>
             <div>
               <span className="text-amber-300 font-medium">严格留本地：</span>

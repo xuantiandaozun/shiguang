@@ -43,6 +43,7 @@ pub fn save_plugin_settings(app: AppHandle, id: String, values: Value) -> Result
     if id == crate::context_menu::PLUGIN_ID {
         crate::context_menu::sync(&app);
     }
+    crate::cloud::sync::enqueue_plugin_setting_upsert(&app, &format!("plugin.{id}"), &values);
     Ok(saved)
 }
 
@@ -53,8 +54,10 @@ pub fn plugin_versions(id: String) -> Result<Vec<Value>, String> {
 
 /// 用户在界面里点回滚：本人操作，不再弹确认卡片。
 #[tauri::command]
-pub fn rollback_plugin(id: String, version: String) -> Result<Value, String> {
-    super::authoring::rollback_direct(&id, &version).map_err(err)
+pub fn rollback_plugin(app: AppHandle, id: String, version: String) -> Result<Value, String> {
+    let out = super::authoring::rollback_direct(&id, &version).map_err(err)?;
+    crate::cloud::sync::notify_local_change(&app);
+    Ok(out)
 }
 
 #[tauri::command]

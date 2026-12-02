@@ -446,6 +446,7 @@ pub async fn connect_and_switch_mode(
     }
     let req = RegisterDeviceRequest {
         bootstrap_token: bootstrap_token.trim().to_string(),
+        invite_token: None,
         device_id: cfg.device_id.clone(),
         device_name: cfg.device_name.clone(),
         platform: std::env::consts::OS.to_string(),
@@ -511,6 +512,195 @@ pub struct WebLoginLink {
     pub ttl_hours: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceInviteLink {
+    pub url: String,
+    pub expires_at: String,
+    pub ttl_minutes: u64,
+    pub synced_items: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceImportResult {
+    pub status: CloudStatusSnapshot,
+    pub pulled: usize,
+    pub pushed: usize,
+}
+
+/// 解析一次性设备导入链接（形如 `http(s)://host:port/#invite=sginv_...`）。
+pub fn parse_device_import_link(raw: &str) -> Result<(String, String)> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'));
+    if trimmed.is_empty() {
+        anyhow::bail!("请粘贴一次性设备导入链接");
+    }
+    let (before_hash, hash_part) = match trimmed.split_once('#') {
+        Some((a, b)) => (a, Some(b)),
+        None => (trimmed, None),
+    };
+    let (base_part, query_part) = match before_hash.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (before_hash, None),
+    };
+
+    let mut invite: Option<String> = None;
+    let mut saw_web_token = false;
+    for segment in [hash_part, query_part].into_iter().flatten() {
+        for pair in segment.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                if key == "invite" && !val.is_empty() {
+                    invite = Some(val.to_string());
+                } else if key == "token" && val.starts_with("sgweb_") {
+                    saw_web_token = true;
+                }
+            }
+        }
+    }
+
+    if let Some(tok) = invite {
+        if tok.starts_with("sgweb_") {
+            anyhow::bail!(
+                "这是 Web 控制台免密链接，仅限浏览器访问，不能用于导入新设备。请在原电脑「云端模式」点击「生成设备导入链接（一次性）」。"
+            );
+        }
+        if !tok.starts_with("sginv_") {
+            anyhow::bail!("导入链接中的一次性令牌格式无效（应以 sginv_ 开头）");
+        }
+        let server_url = normalize_server_url(base_part);
+        if !server_url.starts_with("http://") && !server_url.starts_with("https://") {
+            anyhow::bail!("导入链接中的服务端地址必须以 http:// 或 https:// 开头");
+        }
+        return Ok((server_url, tok));
+    }
+
+    if saw_web_token {
+        anyhow::bail!(
+            "这是 Web 控制台免密链接，仅限浏览器访问，不能用于导入新设备。请在原电脑「云端模式」点击「生成设备导入链接（一次性）」。"
+        );
+    }
+
+    anyhow::bail!("无法识别导入链接，请粘贴原电脑生成的完整链接（形如 http://IP:18790/#invite=sginv_...）");
+}
+
+/// 生成一次性新设备导入链接：先将本机最新配置与插件同步到服务端，再签发用完即废的 `sginv_` 令牌。
+pub async fn create_device_invite_link(
+    app: &AppHandle,
+    ttl_minutes: u64,
+) -> Result<DeviceInviteLink> {
+    let (cfg, client) = {
+        let state = app.state::<crate::AppState>();
+        let cfg = load_config(&state.db);
+        if cfg.app_mode != "server"
+            || cfg.server_url.trim().is_empty()
+            || cfg.device_token.trim().is_empty()
+        {
+            anyhow::bail!("当前未处于服务端模式或未连接服务端，无法生成设备导入链接");
+        }
+        (cfg, state.cloud.http.clone())
+    };
+
+    // 生成导入链接前先把本机最新配置、服务器与用户插件推到服务端，避免新电脑导入缺项
+    let mut synced_items = sync::flush_outbox(app).await.unwrap_or(0);
+    let (pushed, _, _) = sync::push_all_local(app, false).await?;
+    synced_items += pushed;
+
+    let mins = ttl_minutes.clamp(5, 1440);
+    let url = normalize_server_url(&cfg.server_url);
+    let resp = client
+        .post(format!("{url}/api/v1/auth/device-invite"))
+        .bearer_auth(&cfg.device_token)
+        .json(&CreateDeviceInviteRequest { ttl_minutes: mins })
+        .send()
+        .await
+        .map_err(|e| anyhow!("请求服务端签发设备导入链接失败: {e}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        anyhow::bail!(
+            "当前部署的服务端版本较旧，尚未支持一次性设备导入链接，请升级服务器上的 shiguang-server 二进制后重试"
+        );
+    }
+    if !resp.status().is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        anyhow::bail!("签发设备导入链接失败: {text}");
+    }
+    let res: CreateDeviceInviteResponse = resp.json().await?;
+    Ok(DeviceInviteLink {
+        url: format!("{url}/#invite={}", res.invite_token),
+        expires_at: res.expires_at,
+        ttl_minutes: res.ttl_minutes,
+        synced_items,
+    })
+}
+
+/// 在新电脑或重装后的电脑上通过一次性导入链接自动注册设备并拉取全部配置与插件。
+pub async fn import_from_device_invite_link(
+    app: &AppHandle,
+    link: &str,
+    device_name: Option<&str>,
+    initial_strategy: &str,
+) -> Result<DeviceImportResult> {
+    let (url, invite_token) = parse_device_import_link(link)?;
+    let (client, mut cfg) = {
+        let state = app.state::<crate::AppState>();
+        (state.cloud.http.clone(), load_config(&state.db))
+    };
+    if let Some(name) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.device_name = name.to_string();
+    }
+    let req = RegisterDeviceRequest {
+        bootstrap_token: String::new(),
+        invite_token: Some(invite_token),
+        device_id: cfg.device_id.clone(),
+        device_name: cfg.device_name.clone(),
+        platform: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+    };
+    let resp = client
+        .post(format!("{url}/api/v1/auth/register"))
+        .json(&req)
+        .send()
+        .await
+        .map_err(|e| anyhow!("连接服务端导入失败: {e}"))?;
+    if !resp.status().is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        let msg = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+            .unwrap_or(text);
+        anyhow::bail!("导入失败: {msg}");
+    }
+    let reg: RegisterDeviceResponse = resp.json().await?;
+    {
+        let state = app.state::<crate::AppState>();
+        state.db.set_setting("cloud_server_url", &url)?;
+        state.db.set_setting("cloud_device_name", &cfg.device_name)?;
+        state.db.set_setting("cloud_device_token", &reg.device_token)?;
+        state.db.set_setting("app_mode", "server")?;
+        state.db.cloud_meta_set("server_id", &reg.server_id)?;
+        // 新设备导入始终从 rev 0 全量拉取服务端配置与插件
+        state.db.cloud_meta_set("last_pulled_rev", "0")?;
+    }
+
+    let pulled = sync::pull_remote(app).await?;
+    let pushed = if initial_strategy == "merge" {
+        let (p, _, _) = sync::push_all_local(app, false).await?;
+        p
+    } else {
+        0
+    };
+
+    let _ = refresh_health(app).await;
+    let state = app.state::<crate::AppState>();
+    state.cloud.restart_runtime(app);
+    Ok(DeviceImportResult {
+        status: state.cloud.snapshot(&state.db),
+        pulled,
+        pushed,
+    })
+}
+
 /// 向服务端签发短期 Web 登录 Token（默认 24 小时），组装一键免密直达链接（使用 `#token=...` 避免泄露给反代日志）。
 pub async fn create_web_login_link(app: &AppHandle, ttl_hours: u64) -> Result<WebLoginLink> {
     let (cfg, client) = {
@@ -555,6 +745,33 @@ pub async fn cloud_create_web_login_link(
     create_web_login_link(&app, ttl_hours.unwrap_or(24))
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cloud_create_device_invite_link(
+    app: AppHandle,
+    ttl_minutes: Option<u64>,
+) -> Result<DeviceInviteLink, String> {
+    create_device_invite_link(&app, ttl_minutes.unwrap_or(60))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cloud_import_from_link(
+    app: AppHandle,
+    link: String,
+    device_name: Option<String>,
+    initial_strategy: Option<String>,
+) -> Result<DeviceImportResult, String> {
+    import_from_device_invite_link(
+        &app,
+        &link,
+        device_name.as_deref(),
+        initial_strategy.as_deref().unwrap_or("pull_server"),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -726,4 +943,34 @@ pub async fn cloud_run_scheduled_job_now(app: AppHandle, job_id: String) -> Resu
     scheduler::run_job_now(&app, &job_id)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_valid_device_invite_links() {
+        let (url, tok) =
+            parse_device_import_link("https://sg.example.com/#invite=sginv_abc123").unwrap();
+        assert_eq!(url, "https://sg.example.com");
+        assert_eq!(tok, "sginv_abc123");
+
+        let (url2, tok2) =
+            parse_device_import_link("  \"http://192.168.1.10:18790/?invite=sginv_xyz789\"  ")
+                .unwrap();
+        assert_eq!(url2, "http://192.168.1.10:18790");
+        assert_eq!(tok2, "sginv_xyz789");
+    }
+
+    #[test]
+    fn reject_web_login_link_for_device_import() {
+        let err = parse_device_import_link("https://sg.example.com/#token=sgweb_secret123")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Web 控制台免密链接"), "unexpected err: {err}");
+
+        assert!(parse_device_import_link("https://sg.example.com/#invite=sgweb_bad").is_err());
+        assert!(parse_device_import_link("https://sg.example.com/").is_err());
+    }
 }

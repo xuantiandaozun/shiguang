@@ -83,7 +83,7 @@ jobs:
           $entry = @{ signature = $signature; url = $url }
           $manifest = @{
             version = $env:RELEASE_VERSION
-            notes = '新增独立小程序窗口与桌面快捷启动、服务器管理独立化与 XFTP 风格双栏 SFTP 文件管理、自定义标签与最近操作分组，以及 DeepSeek 语音与联网能力增强。'
+            notes = '新增拾光服务端模式（低内存自部署、全量加密同步含用户插件本体/私有存储与服务器凭据、一次性设备导入链接、上下文委托与双端定时任务）、多聊天窗口并行模式、开机后台任务管理、Windows 右键一键上传云盘，以及后台异步执行与贴边胶囊体验修复。'
             pub_date = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
             platforms = @{ 'windows-x86_64' = $entry; 'windows-x86_64-nsis' = $entry }
           }

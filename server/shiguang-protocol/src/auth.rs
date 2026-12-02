@@ -2,7 +2,11 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterDeviceRequest {
+    #[serde(default)]
     pub bootstrap_token: String,
+    /// 一次性设备导入令牌（`sginv_...`），与 `bootstrap_token` 二选一。
+    #[serde(default)]
+    pub invite_token: Option<String>,
     pub device_id: String,
     pub device_name: String,
     pub platform: String,
@@ -47,6 +51,24 @@ pub struct CreateWebLinkTokenResponse {
     pub token: String,
     pub expires_at: String,
     pub ttl_hours: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateDeviceInviteRequest {
+    /// 有效期（分钟），默认 60 分钟，范围 5..=1440（最长 24 小时）
+    #[serde(default = "default_invite_ttl_minutes")]
+    pub ttl_minutes: u64,
+}
+
+fn default_invite_ttl_minutes() -> u64 {
+    60
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateDeviceInviteResponse {
+    pub invite_token: String,
+    pub expires_at: String,
+    pub ttl_minutes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
