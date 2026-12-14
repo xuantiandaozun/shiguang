@@ -1242,33 +1242,15 @@ async fn execute_inner(
             if !settings.read_image_enabled {
                 bail!("图片读取工具已关闭，请在设置中启用。");
             }
-            if settings.model_supports_vision {
-                crate::llm::vision::encode_image_data_uri(&path, crate::llm::vision::MAX_NATIVE_IMAGE_BYTES)?;
-                return Ok(json!({
-                    "path": path.to_string_lossy().replace('\\', "/"),
-                    "native_image": true,
-                    "question": question,
-                    "result": "图片已交给当前聊天模型，请直接查看并回答问题。"
-                }));
+            if !settings.model_supports_vision {
+                bail!("当前聊天模型不支持直接看图。请切换为支持视觉的模型（如 deepseek-flash），或改用本地 ocr_image 提取文字。");
             }
-            if settings.vision_api_key.trim().is_empty() {
-                bail!("尚未配置视觉模型 API Key。纯提取文字可改用 ocr_image（本地免费）；要看图理解请在「设置 → 图像识别」填写视觉 Key。");
-            }
-            let http = reqwest::Client::new();
-            let recognized = crate::llm::vision::recognize_image(
-                &http,
-                &settings.vision_base_url,
-                &settings.vision_api_key,
-                &settings.vision_model,
-                &path,
-                question,
-            )
-            .await?;
-            crate::llm::persist_usage(app, "vision", &settings.vision_model, &recognized.usage);
+            crate::llm::vision::encode_image_data_uri(&path, crate::llm::vision::MAX_NATIVE_IMAGE_BYTES)?;
             Ok(json!({
                 "path": path.to_string_lossy().replace('\\', "/"),
-                "model": settings.vision_model,
-                "result": recognized.content,
+                "native_image": true,
+                "question": question,
+                "result": "图片已交给当前聊天模型，请直接查看并回答问题。"
             }))
         }
         "deepseek_parse_file" => {
@@ -2002,80 +1984,7 @@ async fn execute_inner(
                 other => bail!("未知 action: {}（list/read/write）", other),
             }
         }
-        "run_skill_program" => {
-            if !crate::commands::load_settings(db).command_tools_enabled {
-                bail!(
-                    "命令执行功能未启用。请用户在主窗口「设置 → 后台任务与命令执行」中打开开关。"
-                );
-            }
-            let name = args
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("缺少 name"))?;
-            let entry = args
-                .get("entry")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("缺少 entry"))?;
-            let runtime = args
-                .get("runtime")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("缺少 runtime"))?;
-            let extra_args: Vec<String> = args
-                .get("args")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .map(|item| {
-                            item.as_str()
-                                .map(str::to_string)
-                                .ok_or_else(|| anyhow!("args 必须是字符串数组"))
-                        })
-                        .collect::<Result<Vec<_>>>()
-                })
-                .transpose()?
-                .unwrap_or_default();
-            let (root, program) = app
-                .state::<crate::AppState>()
-                .skills
-                .executable_resource(name, entry)?;
-            let ext = program
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let program_text = program.to_string_lossy().to_string();
-            let mut argv: Vec<String> = match runtime {
-                "python" if ext == "py" => vec!["python".into(), program_text],
-                "node" if ["js", "mjs", "cjs"].contains(&ext.as_str()) => {
-                    vec!["node".into(), program_text]
-                }
-                "powershell" if ext == "ps1" => vec![
-                    "powershell".into(),
-                    "-NoProfile".into(),
-                    "-File".into(),
-                    program_text,
-                ],
-                "direct" if ["exe", "cmd", "bat", "com"].contains(&ext.as_str()) => {
-                    vec![program_text]
-                }
-                "python" | "node" | "powershell" | "direct" => {
-                    bail!("runtime 与入口文件扩展名不匹配")
-                }
-                other => bail!("未知 runtime: {}", other),
-            };
-            argv.extend(extra_args);
-            let mut run_args = json!({
-                "argv": argv,
-                "workdir": root.to_string_lossy(),
-                "timeout_secs": args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(60).clamp(1, 300),
-                "label": format!("Skill {} · {}", name, entry),
-            });
-            if let Some(stdin) = args.get("stdin").and_then(Value::as_str) {
-                run_args["stdin"] = json!(stdin);
-            }
-            command_tool(app, "run_command", &run_args, cancel, session_id).await
-        }
+        "run_skill_program" => execute_skill_program(app, args, cancel, session_id).await,
         "delete_skill" => {
             let name = args
                 .get("name")
@@ -3301,6 +3210,101 @@ fn optional_local_timestamp(args: &Value, key: &str) -> Result<Option<i64>> {
         .ok_or_else(|| anyhow!("{} 对应的本地时间不存在或有歧义", key))
 }
 
+/// 执行技能目录内的脚本/程序（拾光内置 AI 与本地 MCP 共用）。
+pub async fn execute_skill_program(
+    app: &AppHandle,
+    args: &Value,
+    cancel: &tokio_util::sync::CancellationToken,
+    session_id: i64,
+) -> Result<Value> {
+    let state = app.state::<crate::AppState>();
+    if !crate::commands::load_settings(&state.db).command_tools_enabled {
+        bail!("命令执行功能未启用。请用户在主窗口「设置 → 后台任务与命令执行」中打开开关。");
+    }
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("缺少 name"))?;
+    let entry = args
+        .get("entry")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("缺少 entry"))?;
+    // 校验技能存在且已启用，防止执行已禁用技能里的脚本。
+    let _ = state.skills.load(name)?;
+    let extra_args: Vec<String> = args
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| anyhow!("args 必须是字符串数组"))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let (root, program) = state.skills.executable_resource(name, entry)?;
+    let ext = program
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let runtime = args
+        .get("runtime")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match ext.as_str() {
+            "py" => "python".into(),
+            "js" | "mjs" | "cjs" => "node".into(),
+            "ps1" => "powershell".into(),
+            "exe" | "cmd" | "bat" | "com" => "direct".into(),
+            _ => String::new(),
+        });
+    if runtime.is_empty() {
+        bail!("缺少 runtime 且无法从入口文件扩展名推断");
+    }
+    let program_text = program.to_string_lossy().to_string();
+    let mut argv: Vec<String> = match runtime.as_str() {
+        "python" if ext == "py" => vec!["python".into(), program_text],
+        "node" if ["js", "mjs", "cjs"].contains(&ext.as_str()) => {
+            vec!["node".into(), program_text]
+        }
+        "powershell" if ext == "ps1" => vec![
+            "powershell".into(),
+            "-NoProfile".into(),
+            "-File".into(),
+            program_text,
+        ],
+        "direct" if ["exe", "cmd", "bat", "com"].contains(&ext.as_str()) => {
+            vec![program_text]
+        }
+        "python" | "node" | "powershell" | "direct" => {
+            bail!("runtime 与入口文件扩展名不匹配")
+        }
+        other => bail!("未知 runtime: {}", other),
+    };
+    argv.extend(extra_args);
+    let mut run_args = json!({
+        "argv": argv,
+        "workdir": root.to_string_lossy(),
+        "timeout_secs": args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(60).clamp(1, 300),
+        "label": format!("Skill {} · {}", name, entry),
+    });
+    if let Some(stdin) = args.get("stdin").and_then(Value::as_str) {
+        run_args["stdin"] = json!(stdin);
+    }
+    command_tool(app, "run_command", &run_args, cancel, session_id).await
+}
+
 /// 后台任务/命令类工具的统一入口（都走 TaskManager，输出落日志文件）
 async fn command_tool(
     app: &AppHandle,
@@ -4390,9 +4394,9 @@ async fn browser_tool(app: &AppHandle, name: &str, args: &Value) -> Result<Value
         let saved = file.to_string_lossy().replace('\\', "/");
         let settings = crate::commands::load_settings(&state.db);
         let hint = if settings.model_supports_vision {
-            "截图已保存。当前对话模型可直接看图，无需再调 read_image；只要文字仍可用 ocr_image。"
+            "截图已保存并直接附给你，请直接看图检查画面与布局，无需再调 read_image。"
         } else {
-            "截图已保存。提取文字用 ocr_image（本地免费）；理解画面用 read_image。"
+            "截图已保存。当前模型不支持看图，提取文字请用 ocr_image。"
         };
         return Ok(json!({
             "saved": saved,

@@ -81,12 +81,6 @@ pub struct Settings {
     pub thinking_enabled: bool,
     /// 思考强度：low / high / max
     pub reasoning_effort: String,
-    /// 视觉模型（图像识别）接口地址，与聊天模型相互独立
-    pub vision_base_url: String,
-    /// 视觉模型 API Key，与聊天 Key 分开配置
-    pub vision_api_key: String,
-    /// 视觉模型名称
-    pub vision_model: String,
     pub read_image_enabled: bool,
     // ---- 子代理（run_subagent 独立 LLM 循环）----
     /// 子代理思考模式开关，默认关闭（省 token、响应快）
@@ -206,12 +200,6 @@ pub fn load_settings(db: &Db) -> Settings {
             "low" | "high" | "max" => get("reasoning_effort", "high"),
             _ => "high".to_string(),
         },
-        vision_base_url: get(
-            "vision_base_url",
-            "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        ),
-        vision_api_key: get("vision_api_key", ""),
-        vision_model: get("vision_model", "qwen-vl-max"),
         read_image_enabled: get("read_image_enabled", "true") == "true",
         subagent_thinking_enabled: db
             .get_setting("subagent_thinking_enabled")
@@ -1760,14 +1748,11 @@ pub fn save_settings(
     .map_err(|e| e.to_string())?;
     db.set_setting("reasoning_effort", settings.reasoning_effort.trim())
         .map_err(|e| e.to_string())?;
-    for (k, v) in [
-        ("vision_base_url", settings.vision_base_url.trim()),
-        ("vision_api_key", settings.vision_api_key.trim()),
-        ("vision_model", settings.vision_model.trim()),
-        ("read_image_enabled", if settings.read_image_enabled { "true" } else { "false" }),
-    ] {
-        db.set_setting(k, v).map_err(|e| e.to_string())?;
-    }
+    db.set_setting(
+        "read_image_enabled",
+        if settings.read_image_enabled { "true" } else { "false" },
+    )
+    .map_err(|e| e.to_string())?;
     db.set_setting(
         "subagent_thinking_enabled",
         if settings.subagent_thinking_enabled {
@@ -1965,9 +1950,6 @@ pub fn get_app_settings_for_ai(app: &AppHandle) -> serde_json::Value {
         "autostart": s.autostart,
         "organize_root": s.organize_root,
         "read_image_enabled": s.read_image_enabled,
-        "vision_base_url": s.vision_base_url,
-        "vision_model": s.vision_model,
-        "vision_api_key": mask_secret_status(&s.vision_api_key),
         "subagent_thinking_enabled": s.subagent_thinking_enabled,
         "subagent_reasoning_effort": s.subagent_reasoning_effort,
         "subagent_model": s.subagent_model,
@@ -2077,9 +2059,6 @@ pub fn patch_app_settings_for_ai(
     if let Some(v) = args.get("autostart").and_then(|v| v.as_bool()) { s.autostart = v; changed.push("autostart".into()); }
     if let Some(v) = args.get("organize_root").and_then(|v| v.as_str()) { s.organize_root = v.into(); changed.push("organize_root".into()); }
     if let Some(v) = args.get("read_image_enabled").and_then(|v| v.as_bool()) { s.read_image_enabled = v; changed.push("read_image_enabled".into()); }
-    if let Some(v) = args.get("vision_base_url").and_then(|v| v.as_str()) { s.vision_base_url = v.into(); changed.push("vision_base_url".into()); }
-    if let Some(v) = args.get("vision_api_key").and_then(|v| v.as_str()) { s.vision_api_key = v.into(); changed.push("vision_api_key".into()); }
-    if let Some(v) = args.get("vision_model").and_then(|v| v.as_str()) { s.vision_model = v.into(); changed.push("vision_model".into()); }
     if let Some(v) = args.get("subagent_thinking_enabled").and_then(|v| v.as_bool()) { s.subagent_thinking_enabled = v; changed.push("subagent_thinking_enabled".into()); }
     if let Some(v) = args.get("subagent_reasoning_effort").and_then(|v| v.as_str()) { s.subagent_reasoning_effort = v.into(); changed.push("subagent_reasoning_effort".into()); }
     if let Some(v) = args.get("subagent_model").and_then(|v| v.as_str()) { s.subagent_model = v.into(); changed.push("subagent_model".into()); }
@@ -2855,7 +2834,7 @@ mod llm_profile_tests {
         assert!(native.contains("已直接附上"));
         assert!(!native.contains("理解画面用 read_image"));
         let fallback = compose_user_message("看图", &[path], false).unwrap();
-        assert!(fallback.contains("read_image"));
+        assert!(fallback.contains("ocr_image"));
         let _ = std::fs::remove_file(&img);
     }
 

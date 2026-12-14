@@ -130,9 +130,9 @@ pub fn is_image_file(path: &str) -> bool {
 
 pub fn image_attachment_hint(native_vision: bool) -> &'static str {
     if native_vision {
-        "图片：画面已直接附上，请直接看图。只要文字、想省 token 可用 ocr_image"
+        "图片：画面已直接附上，请直接查看图片内容与布局"
     } else {
-        "图片：抽文字用 ocr_image（更省 token）；理解画面用 read_image"
+        "图片：当前模型不支持直接看图，提取文字请用 ocr_image"
     }
 }
 

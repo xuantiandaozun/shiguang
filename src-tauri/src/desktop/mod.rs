@@ -446,7 +446,7 @@ mod imp {
             let lines: Vec<Value> = boxes.iter().take(300).map(|b| json!({"text": b.text, "rect": b.rect})).collect();
             v["ocr"] = json!(lines);
         } else if !vision {
-            v["hint"] = json!("当前模型不能直接看图：要知道画面上有什么，加 ocr=true 取文字及位置，或用 read_image 让视觉模型描述");
+            v["hint"] = json!("当前模型不能直接看图：要知道画面上有什么，加 ocr=true 取文字及位置，或切换为支持视觉的主模型（如 deepseek-flash）");
         }
         Ok(v)
     }

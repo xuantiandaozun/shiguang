@@ -22,7 +22,7 @@
   {
     "name": "plugin_write",
     "label": "编写插件",
-    "description": "新增或修改一个用户插件：files 里给出要写入的文件（相对路径 → 完整内容；null 表示删除），未列出的文件保持不变。会先校验（清单、工具、脚本语法、界面入口），通过后弹确认卡片，用户可选择先预览界面再决定；确认后自动保存旧版本快照再生效。内置插件只读，要扩展内置功能请新建插件。不要用文件工具直接写插件目录。",
+    "description": "新增或整文件写入用户插件：files 为 {相对路径: 完整内容 | null(删除)}，未列出的文件保持不变。会先校验清单、脚本与 HTML 内联 <script> 语法；同一会话首次同意后，后续同权限修改自动生效不再反复确认（新增权限时才重新确认），每次写入前自动存快照。已有大文件的局部改动请优先用 plugin_edit。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -35,6 +35,37 @@
         }
       },
       "required": ["plugin_id", "summary", "files"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "plugin_edit",
+    "label": "局部修改插件文件",
+    "description": "对现有用户插件里的单个文本文件做精准局部替换（无需重传整份大文件，避免手写重吐出错）。同样走语法校验、版本快照与会话级免确认授权。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "plugin_id": {"type": "string", "description": "用户插件 id"},
+        "path": {"type": "string", "description": "插件内相对路径，如 ui/index.html 或 server/app.mjs"},
+        "old_text": {"type": "string", "description": "要替换的原片段（需能唯一定位，除非 all=true）"},
+        "new_text": {"type": "string", "description": "替换后的新片段"},
+        "all": {"type": "boolean", "description": "true 时替换全部匹配，默认 false"},
+        "summary": {"type": "string", "description": "一句话说明这次改了什么"}
+      },
+      "required": ["plugin_id", "path", "old_text", "new_text"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "plugin_diagnostics",
+    "label": "检查插件界面诊断",
+    "description": "读取插件代码页面（iframe）运行后上报的诊断信息：JS 报错、未捕获 Promise 拒绝、CSP 拦截（如外链图片/请求被拒）、console.error 以及 DOM 与图片加载摘要（破损图片数、文本预览等）。改完插件 UI 并打开窗口后调用它，快速发现隐藏报错。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "plugin_id": {"type": "string", "description": "用户插件 id（留空返回全部已上报插件）"},
+        "clear": {"type": "boolean", "description": "读取后是否清空旧记录，默认 false"}
+      },
       "additionalProperties": false
     }
   },

@@ -159,3 +159,9 @@ pub async fn open_plugin_window(app: AppHandle, plugin_id: String, route: String
         .map_err(err)?;
     Ok(())
 }
+
+/// 插件页面（iframe）经宿主上报的运行时诊断事件（JS 报错、CSP 拦截、DOM 摘要）。
+#[tauri::command]
+pub fn plugin_report_diagnostics(plugin_id: String, slot: String, payload: Value) {
+    super::authoring::record_diagnostics(&plugin_id, &slot, payload);
+}

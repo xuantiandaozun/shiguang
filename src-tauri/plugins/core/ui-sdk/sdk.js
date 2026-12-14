@@ -50,6 +50,87 @@
   const reportSize = () => window.parent.postMessage({ __sg: true, type: "resize", height: document.documentElement.scrollHeight }, "*");
   new ResizeObserver(reportSize).observe(document.documentElement);
 
+  // 运行时诊断：自动把 JS 报错、CSP 拦截、console.error 和 DOM 渲染摘要回传宿主，方便排查界面问题。
+  const sendDiag = (payload) => {
+    try {
+      window.parent.postMessage({ __sg: true, type: "diag", payload }, "*");
+    } catch (_) {}
+  };
+  const clip = (s, n) => String(s == null ? "" : s).slice(0, n || 320);
+
+  window.addEventListener("error", (ev) => {
+    if (ev && ev.target && ev.target !== window && ev.target.tagName) {
+      const tag = String(ev.target.tagName).toLowerCase();
+      const src = ev.target.currentSrc || ev.target.src || ev.target.href || "";
+      sendDiag({ kind: "resource_error", tag, src: clip(src, 240) });
+      return;
+    }
+    sendDiag({
+      kind: "js_error",
+      message: clip(ev && ev.message, 320),
+      source: clip(ev && ev.filename, 200),
+      line: ev && ev.lineno,
+      col: ev && ev.colno,
+    });
+  }, true);
+
+  window.addEventListener("unhandledrejection", (ev) => {
+    const r = ev && ev.reason;
+    sendDiag({
+      kind: "unhandled_rejection",
+      message: clip(r && (r.stack || r.message || r), 360),
+    });
+  });
+
+  document.addEventListener("securitypolicyviolation", (ev) => {
+    sendDiag({
+      kind: "csp_violation",
+      directive: clip(ev.violatedDirective || ev.effectiveDirective, 120),
+      blocked_uri: clip(ev.blockedURI, 240),
+      source: clip(ev.sourceFile, 160),
+      line: ev.lineNumber,
+    });
+  });
+
+  const origConsoleError = console.error;
+  console.error = function () {
+    try {
+      const msg = Array.from(arguments).map((a) => {
+        if (a instanceof Error) return a.stack || a.message;
+        if (typeof a === "object" && a !== null) {
+          try { return JSON.stringify(a); } catch (_) { return String(a); }
+        }
+        return String(a);
+      }).join(" ");
+      sendDiag({ kind: "console_error", message: clip(msg, 360) });
+    } catch (_) {}
+    return origConsoleError.apply(console, arguments);
+  };
+
+  const reportDomSummary = () => {
+    try {
+      const imgs = Array.from(document.querySelectorAll("img"));
+      const broken = imgs.filter((img) => img.complete && img.naturalWidth === 0);
+      const text = (document.body && document.body.innerText ? document.body.innerText : "")
+        .replace(/\s+/g, " ")
+        .trim();
+      sendDiag({
+        kind: "dom",
+        title: clip(document.title, 120),
+        body_height: document.documentElement ? document.documentElement.scrollHeight : 0,
+        element_count: document.querySelectorAll("*").length,
+        total_images: imgs.length,
+        broken_images: broken.length,
+        broken_image_srcs: broken.slice(0, 5).map((img) => clip(img.currentSrc || img.src, 180)),
+        text_preview: clip(text, 420),
+      });
+    } catch (_) {}
+  };
+  window.addEventListener("load", () => {
+    setTimeout(reportDomSummary, 800);
+    setTimeout(reportDomSummary, 2500);
+  });
+
   window.shiguang = {
     /** 宿主就绪后返回 { pluginId, slot, item, params } */
     ready: () => ready,

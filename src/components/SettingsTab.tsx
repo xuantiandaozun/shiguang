@@ -18,7 +18,6 @@ import {
   catalogOptionLabel,
   catalogSupportsVision,
   catalogContextWindow,
-  catalogVisionModels,
   inferCatalogModel,
   llmProfileStatus,
   llmProfileStatusLabel,
@@ -114,7 +113,6 @@ function CatalogModelSelect({
   onChange,
   allowEmpty,
   emptyLabel = "跟随主模型",
-  visionOnly,
 }: {
   catalogId: string;
   baseUrl: string;
@@ -122,10 +120,9 @@ function CatalogModelSelect({
   onChange: (catalogId: string, apiModel: string) => void;
   allowEmpty?: boolean;
   emptyLabel?: string;
-  visionOnly?: boolean;
 }) {
   const provider = providerByBaseUrl(baseUrl);
-  const pool = visionOnly ? catalogVisionModels() : catalogForProvider(provider?.id);
+  const pool = catalogForProvider(provider?.id);
   const knownIds = new Set(pool.map((m) => m.id));
   const effectiveId =
     allowEmpty && !catalogId
@@ -158,9 +155,9 @@ function CatalogModelSelect({
         className={SELECT_CLASS}
       >
         {allowEmpty && <option value="">{emptyLabel}</option>}
-        {(visionOnly ? [["视觉", pool] as const] : (Object.entries(groups) as [string, CatalogModel[]][])).map(
+        {(Object.entries(groups) as [string, CatalogModel[]][]).map(
           ([group, items]) => {
-            const list = visionOnly ? pool : items.filter((m) => knownIds.has(m.id));
+            const list = items.filter((m) => knownIds.has(m.id));
             if (!list.length) return null;
             return (
               <optgroup key={group} label={group}>
@@ -255,11 +252,6 @@ export default function SettingsTab() {
             llm_profiles: profiles,
             active_llm_profile_id: s.active_llm_profile_id ?? "",
             context_window: automaticWindow ?? s.context_window,
-            vision_catalog_model:
-              s.vision_catalog_model ||
-              (s.vision_model
-                ? inferCatalogModel(s.vision_model, s.vision_base_url)
-                : ""),
             subagent_catalog_model:
               s.subagent_catalog_model ||
               (s.subagent_model ? inferCatalogModel(s.subagent_model, s.base_url) : ""),
@@ -414,47 +406,13 @@ export default function SettingsTab() {
           图像识别 / OCR
           <span className="ml-2 text-xs font-normal text-slate-500">
             {chatSeesImages
-              ? "当前聊天模型可直接查看附件、截图及 read_image 打开的图片，无需独立视觉接口。关闭图片读取工具不影响附件看图。"
-              : "主模型不能看图时，read_image 会调用下面这套视觉接口；OCR 始终可用"}
+              ? "当前聊天模型可直接查看附件、截图及 read_image 打开的图片；纯文字提取可用本地 OCR。"
+              : "当前聊天模型不支持直接看图，请切换为支持视觉的主模型（如 deepseek-flash）；本地 OCR 始终可用。"}
           </span>
         </div>
         <label className="flex items-center gap-2 text-sm text-slate-300">
           <input type="checkbox" checked={settings.read_image_enabled} onChange={(e) => update({ read_image_enabled: e.target.checked })} />
           允许 AI 读取本地图片（read_image）
-        </label>
-        <label className="block">
-          <div className="text-xs text-slate-400 mb-1">Base URL（OpenAI 兼容接口）</div>
-          <input
-            value={settings.vision_base_url}
-            onChange={(e) => update({ vision_base_url: e.target.value })}
-            placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
-            className={INPUT_CLASS}
-          />
-        </label>
-        <label className="block">
-          <div className="text-xs text-slate-400 mb-1">视觉模型 API Key（与聊天 Key 分开，仅保存在本机）</div>
-          <input
-            type="password"
-            value={settings.vision_api_key}
-            onChange={(e) => update({ vision_api_key: e.target.value })}
-            placeholder="sk-..."
-            className={INPUT_CLASS}
-          />
-        </label>
-        <label className="block">
-          <div className="text-xs text-slate-400 mb-1">视觉模型</div>
-          <CatalogModelSelect
-            catalogId={settings.vision_catalog_model || ""}
-            baseUrl={settings.vision_base_url}
-            apiModel={settings.vision_model}
-            onChange={(catalogId, apiModel) =>
-              update({
-                vision_catalog_model: catalogId,
-                vision_model: apiModel,
-              })
-            }
-            visionOnly
-          />
         </label>
       </section>
 

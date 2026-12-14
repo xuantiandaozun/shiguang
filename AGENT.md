@@ -70,7 +70,7 @@ LLM 走 OpenAI 兼容接口（默认 DeepSeek），Function Calling + SSE 流式
 - 检查：`cargo check --manifest-path src-tauri/Cargo.toml`、`npx tsc --noEmit`
 - 测试：`cargo test --manifest-path src-tauri/Cargo.toml --lib`
 - 辅助程序测试：`cargo test --manifest-path src-tauri/sidecars/Cargo.toml --target-dir src-tauri/target/sidecars --locked --bins`
-- 构建 EXE（不生成安装程序）：`npm run tauri:build`
+- 构建 EXE（不生成安装程序）：`npm run tauri:build`。Windows SSH 使用静态 OpenSSL 支持 Ed25519，编译需原生 Perl（非 Git Bash Perl）；本机可先执行 `$env:Path="$env:LOCALAPPDATA\sg-build\strawberry\perl\bin;$env:Path"`。
 - 构建安装程序（含更新产物）：`npm run tauri:bundle`
 - 本地 EXE 固定交付位置（用户约定）：`D:\openspace\deskHelper\release\current\shiguang.exe`。桌面 `shiguang.exe - 快捷方式.lnk` 始终指向此文件，工作目录为该目录。每次打包成功后，将新 EXE 与运行所需的 sidecar、DLL、资源（当前包括 `shiguang-index-helper.exe`、`shiguang-mcp.exe`、`DirectML.dll`、`browser-extension.zip`，以及 `plugins/` 目录：`node scripts/sync-plugins.mjs release/current`）同步到此目录；不得把临时构建目录作为交付路径，也不得随意更换快捷方式指向。若文件被运行中程序占用，先告知用户并协调退出，不能悄悄换目录。可使用其他 Cargo target 目录绕过构建文件占用，但最终仍交付到固定目录。验证同步成功再报告打包完成；提醒用户从托盘退出旧进程后通过桌面快捷方式启动。
 - 打包约定：用户说「打包」「打个包」「重新打包」时，默认只执行 `npm run tauri:build`，生成 EXE，不生成安装程序。只有明确要求发版、更新 GitHub 版本或生成安装包时，才执行 `npm run tauri:bundle`。发布、上传等操作按用户要求另行执行，构建安装包不代表已发布。

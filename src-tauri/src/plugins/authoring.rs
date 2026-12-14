@@ -3,13 +3,108 @@
 use super::{build_snapshot, Dirs, PLUGIN_FILE};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use tauri::{AppHandle, Emitter};
 use tokio_util::sync::CancellationToken;
 
 const MAX_FILE_BYTES: usize = 512 * 1024;
 const MAX_FILES: usize = 200;
 const KEEP_VERSIONS: usize = 20;
+const MAX_DIAG_EVENTS: usize = 50;
+
+/// 会话级插件写入授权：(session_id, plugin_id) -> 已授权的 permissions 集合。
+/// 首次同意后，同一会话继续修改该插件且未新增权限时不再反复弹窗确认。
+static SESSION_WRITE_GRANTS: LazyLock<Mutex<HashMap<(i64, String), HashSet<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Default, Clone)]
+struct PluginDiagStore {
+    events: VecDeque<Value>,
+    latest_dom: Option<Value>,
+}
+
+/// 插件 iframe 运行时诊断缓冲（JS 报错、CSP 拦截、console.error、DOM 摘要）。
+static PLUGIN_DIAGNOSTICS: LazyLock<Mutex<HashMap<String, PluginDiagStore>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn new_permissions_requiring_confirm(
+    granted: Option<&HashSet<String>>,
+    requested: &HashSet<String>,
+) -> Option<Vec<String>> {
+    let Some(existing) = granted else {
+        return Some(Vec::new());
+    };
+    let mut added: Vec<String> = requested.difference(existing).cloned().collect();
+    added.sort();
+    if added.is_empty() {
+        None
+    } else {
+        Some(added)
+    }
+}
+
+pub fn record_diagnostics(plugin_id: &str, slot: &str, payload: Value) {
+    let id = plugin_id.trim();
+    if id.is_empty() {
+        return;
+    }
+    let mut map = PLUGIN_DIAGNOSTICS.lock().unwrap_or_else(|e| e.into_inner());
+    let store = map.entry(id.to_string()).or_default();
+    let is_dom = payload.get("kind").and_then(Value::as_str) == Some("dom");
+    let mut entry = payload;
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert("slot".into(), json!(slot));
+        obj.insert("at".into(), json!(crate::db::now_str()));
+    }
+    if is_dom {
+        store.latest_dom = Some(entry);
+        return;
+    }
+    store.events.push_back(entry);
+    while store.events.len() > MAX_DIAG_EVENTS {
+        store.events.pop_front();
+    }
+}
+
+pub fn diagnostics(args: &Value) -> Result<Value> {
+    let id = args.get("plugin_id").and_then(Value::as_str).unwrap_or("").trim();
+    let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
+    let mut map = PLUGIN_DIAGNOSTICS.lock().unwrap_or_else(|e| e.into_inner());
+    if id.is_empty() {
+        let out: Vec<Value> = map
+            .iter()
+            .map(|(pid, st)| {
+                json!({
+                    "plugin_id": pid,
+                    "error_count": st.events.len(),
+                    "events": st.events.iter().cloned().collect::<Vec<_>>(),
+                    "latest_dom": st.latest_dom,
+                })
+            })
+            .collect();
+        if clear {
+            map.clear();
+        }
+        return Ok(json!({ "plugins": out }));
+    }
+    let snapshot = map.get(id).cloned().unwrap_or_default();
+    if clear {
+        map.remove(id);
+    }
+    Ok(json!({
+        "plugin_id": id,
+        "error_count": snapshot.events.len(),
+        "events": snapshot.events.into_iter().collect::<Vec<_>>(),
+        "latest_dom": snapshot.latest_dom,
+        "hint": if snapshot.latest_dom.is_none() {
+            "暂未收到该插件界面的运行上报，请先用 applet_open 打开对应窗口后再检查。"
+        } else {
+            "events 包含最近捕获的 JS 报错、未处理 Promise 拒绝、CSP 拦截（securitypolicyviolation）与 console.error；latest_dom 为页面最近一次渲染与图片加载摘要。"
+        }
+    }))
+}
 
 fn user_root() -> Result<PathBuf> {
     super::host().dirs().user.ok_or_else(|| anyhow!("用户插件目录尚未初始化"))
@@ -132,6 +227,20 @@ pub fn validate(dir: &Path, expected_id: &str) -> Vec<String> {
                         if let Err(e) = std::fs::read_to_string(&path).map_err(anyhow::Error::from).and_then(|t| serde_json::from_str::<Value>(&t).map_err(Into::into)) {
                             problems.push(format!("ui.{slot} 的 {rel} 不是合法 JSON：{e}"));
                         }
+                    } else if matches!(
+                        path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+                        Some("html" | "htm")
+                    ) {
+                        if let Ok(html) = std::fs::read_to_string(&path) {
+                            for (idx, script) in extract_inline_scripts(&html).into_iter().enumerate() {
+                                if let Err(e) = html_script_syntax_check(&script) {
+                                    problems.push(format!(
+                                        "ui.{slot} 的 {rel} 第 {} 个内联 <script> 存在语法错误：{e}",
+                                        idx + 1
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(_) => problems.push(format!("ui.{slot} 引用的 {rel} 不存在")),
@@ -176,6 +285,50 @@ fn syntax_check(source: &str) -> Result<()> {
         use rquickjs::CatchResultExt;
         js.globals().set("__src", source.to_string()).map_err(|e| anyhow!("{e}"))?;
         js.eval::<(), _>("new Function('module','exports','sg', __src)").catch(&js).map_err(|e| anyhow!("{e}"))
+    })
+}
+
+/// 从 HTML 中提取不含 src、非纯数据类型的内联 `<script>...</script>` 正文。
+fn extract_inline_scripts(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel_start) = lower[pos..].find("<script") {
+        let tag_start = pos + rel_start;
+        let after_name = tag_start + "<script".len();
+        let next_ch = lower.as_bytes().get(after_name).copied();
+        if !matches!(next_ch, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            pos = after_name;
+            continue;
+        }
+        let Some(rel_gt) = lower[after_name..].find('>') else { break };
+        let open_end = after_name + rel_gt + 1;
+        let attrs = &lower[after_name..after_name + rel_gt];
+        let Some(rel_close) = lower[open_end..].find("</script>") else { break };
+        let body = &html[open_end..open_end + rel_close];
+        pos = open_end + rel_close + "</script>".len();
+
+        let has_src = attrs.contains("src=");
+        let is_non_js = attrs.contains("application/json")
+            || attrs.contains("application/ld+json")
+            || attrs.contains("text/template")
+            || attrs.contains("text/plain")
+            || attrs.contains("type=\"module\"")
+            || attrs.contains("type='module'");
+        if !has_src && !is_non_js && !body.trim().is_empty() {
+            out.push(body.to_string());
+        }
+    }
+    out
+}
+
+fn html_script_syntax_check(source: &str) -> Result<()> {
+    let rt = rquickjs::Runtime::new().map_err(|e| anyhow!("{e}"))?;
+    let ctx = rquickjs::Context::full(&rt).map_err(|e| anyhow!("{e}"))?;
+    ctx.with(|js| {
+        use rquickjs::CatchResultExt;
+        js.globals().set("__src", source.to_string()).map_err(|e| anyhow!("{e}"))?;
+        js.eval::<(), _>("new Function(__src)").catch(&js).map_err(|e| anyhow!("{e}"))
     })
 }
 
@@ -277,6 +430,154 @@ fn emit_preview(app: &AppHandle, id: &str) {
     let _ = app.emit("plugin-preview", json!({"id": id}));
 }
 
+/// 校验暂存目录、按会话授权决定是否弹确认卡，最后保存版本快照并热重载生效。
+async fn apply_staged(
+    app: &AppHandle,
+    session_id: i64,
+    id: &str,
+    summary: &str,
+    live: &Path,
+    stage: &Path,
+    changes: &[String],
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    let mut all = Vec::new();
+    list_files(stage, stage, &mut all)?;
+    if all.len() > MAX_FILES {
+        bail!("插件文件超过 {MAX_FILES} 个");
+    }
+    if changes.is_empty() {
+        return Ok(json!({"applied": false, "note": "内容与现有版本相同，没有变化。"}));
+    }
+    let problems = validate(stage, id);
+    if !problems.is_empty() {
+        return Ok(json!({"applied": false, "valid": false, "problems": problems, "note": "校验没通过，插件没有改动。修正后重新提交。规范见 docs/PLUGINS.md，或用 plugin_read 读取 core 插件的 PLUGIN_GUIDE.md。"}));
+    }
+    let manifest: Value = serde_json::from_str(&std::fs::read_to_string(stage.join(PLUGIN_FILE))?)?;
+    let name = manifest["name"].as_str().unwrap_or(id).to_string();
+    let perm_vec: Vec<String> = manifest["permissions"]
+        .as_array()
+        .map(|p| p.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let perm_set: HashSet<String> = perm_vec.iter().cloned().collect();
+    let permissions = perm_vec.join("、");
+    let has_ui = manifest.get("ui").is_some_and(|ui| !ui.is_null());
+    let verb = if live.is_dir() { "修改" } else { "新增" };
+
+    // 检查本会话是否已对该插件授权且未新增权限。
+    let needs_confirm = if session_id > 0 {
+        let grants = SESSION_WRITE_GRANTS.lock().unwrap_or_else(|e| e.into_inner());
+        new_permissions_requiring_confirm(grants.get(&(session_id, id.to_string())), &perm_set)
+    } else {
+        Some(Vec::new())
+    };
+
+    let mut remark = String::new();
+    let mut auto_approved = false;
+    let mut preview_after_apply = false;
+    let mut remember_grant = false;
+
+    let mut details = format!(
+        "{summary}\n\n权限：{}\n改动：\n- {}",
+        if permissions.is_empty() { "无".to_string() } else { permissions },
+        changes.join("\n- ")
+    );
+
+    if let Some(added_perms) = needs_confirm {
+        if !added_perms.is_empty() {
+            details = format!(
+                "{summary}\n\n新增权限：{}\n全部权限：{}\n改动：\n- {}",
+                added_perms.join("、"),
+                if perm_vec.is_empty() { "无".to_string() } else { perm_vec.join("、") },
+                changes.join("\n- ")
+            );
+        }
+        let mut options = vec!["应用（本会话免确认）", "仅本次应用", "放弃"];
+        if has_ui {
+            options.insert(1, "先预览再决定");
+        }
+        let (choice, r) = confirm(
+            app,
+            session_id,
+            cancel,
+            "插件",
+            format!("{verb}插件「{name}」（{id}）？"),
+            details.clone(),
+            &options,
+        )
+        .await?;
+        remark = r;
+        match choice.as_str() {
+            "应用（本会话免确认）" | "应用" => {
+                remember_grant = true;
+            }
+            "仅本次应用" => {}
+            "先预览再决定" => {
+                preview_after_apply = true;
+                remember_grant = true;
+            }
+            _ => {
+                return Ok(json!({"applied": false, "user_remark": remark, "note": "用户没有同意。按备注调整后可再提交，不要重复弹同样的内容。"}));
+            }
+        }
+    } else {
+        auto_approved = true;
+    }
+
+    let version = snapshot_version(id, &format!("{verb}前：{summary}"))?;
+    replace_live(id, stage)?;
+    super::host().reload();
+    if preview_after_apply {
+        emit_preview(app, id);
+        let (keep, remark2) = confirm(
+            app,
+            session_id,
+            cancel,
+            "插件预览",
+            format!("已在主窗口打开「{name}」预览，保留这次改动吗？"),
+            details,
+            &["保留", "撤销"],
+        )
+        .await?;
+        if keep != "保留" {
+            let root = user_root()?;
+            match &version {
+                Some(v) => restore(id, v)?,
+                None => {
+                    std::fs::remove_dir_all(root.join(id))?;
+                }
+            }
+            super::host().reload();
+            return Ok(json!({"applied": false, "reverted": true, "user_remark": remark2, "note": "用户预览后撤销了改动，已恢复原样。"}));
+        }
+    }
+    if remember_grant && session_id > 0 {
+        let mut grants = SESSION_WRITE_GRANTS.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = grants.entry((session_id, id.to_string())).or_default();
+        entry.extend(perm_set);
+    }
+    let snapshot = super::snapshot();
+    let errors: Vec<_> = snapshot.errors.iter().filter(|e| e.plugin == id).map(|e| e.message.clone()).collect();
+    if id == crate::context_menu::PLUGIN_ID {
+        crate::context_menu::sync(app);
+    }
+    crate::cloud::sync::notify_local_change(app);
+    Ok(json!({
+        "applied": true,
+        "auto_approved": auto_approved,
+        "plugin_id": id,
+        "previous_version": version,
+        "user_remark": remark,
+        "tools": snapshot.tools.iter().filter(|t| t.plugin == id).map(|t| t.name.clone()).collect::<Vec<_>>(),
+        "load_errors": errors,
+        "note": if auto_approved {
+            "已按本会话授权直接生效（工具从下一轮起可用，界面已刷新）。如需撤销用 plugin_rollback。"
+        } else {
+            "已生效（工具从下一轮起可用，界面已刷新）。如需撤销用 plugin_rollback。"
+        }
+    }))
+}
+
 /// plugin_write：files 为 {相对路径: 内容 | null(删除)}。
 pub async fn write(app: &AppHandle, session_id: i64, args: &Value, cancel: &CancellationToken) -> Result<Value> {
     let id = args.get("plugin_id").and_then(Value::as_str).unwrap_or_default().trim().to_string();
@@ -324,68 +625,68 @@ pub async fn write(app: &AppHandle, session_id: i64, args: &Value, cancel: &Canc
                 _ => bail!("{rel} 的内容必须是字符串或 null"),
             }
         }
-        let mut all = Vec::new();
-        list_files(&stage, &stage, &mut all)?;
-        if all.len() > MAX_FILES {
-            bail!("插件文件超过 {MAX_FILES} 个");
+        apply_staged(app, session_id, &id, &summary, &live, &stage, &changes, cancel).await
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&stage_root);
+    result
+}
+
+/// plugin_edit：对现有用户插件里的单个文本文件做精准局部替换，无需重传整份大文件。
+pub async fn edit(app: &AppHandle, session_id: i64, args: &Value, cancel: &CancellationToken) -> Result<Value> {
+    let id = args.get("plugin_id").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+    ensure_editable(&id)?;
+    let rel = args.get("path").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+    check_rel(&rel)?;
+    let old_text = args.get("old_text").and_then(Value::as_str).ok_or_else(|| anyhow!("缺少 old_text"))?;
+    let new_text = args.get("new_text").and_then(Value::as_str).ok_or_else(|| anyhow!("缺少 new_text"))?;
+    if old_text.is_empty() {
+        bail!("old_text 不能为空");
+    }
+    let replace_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let summary = args
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("局部修改 {rel}"));
+
+    let root = user_root()?;
+    let live = root.join(&id);
+    if !live.is_dir() {
+        bail!("用户插件 {id} 不存在，新建插件请先用 plugin_write");
+    }
+    let stage_root = root.join(".staging").join(uuid::Uuid::new_v4().to_string());
+    let stage = stage_root.join(&id);
+    let result = async {
+        copy_dir(&live, &stage)?;
+        let path = stage.join(&rel);
+        if !path.is_file() {
+            bail!("插件 {id} 中不存在文件 {rel}");
         }
-        if changes.is_empty() {
-            return Ok(json!({"applied": false, "note": "内容与现有版本相同，没有变化。"}));
+        let original = std::fs::read_to_string(&path).with_context(|| format!("读取 {rel}"))?;
+        let count = original.matches(old_text).count();
+        if count == 0 {
+            bail!("{rel} 中未找到要替换的 old_text，请先用 plugin_read 核对原文");
         }
-        let problems = validate(&stage, &id);
-        if !problems.is_empty() {
-            return Ok(json!({"applied": false, "valid": false, "problems": problems, "note": "校验没通过，插件没有改动。修正后重新提交。规范见 docs/PLUGINS.md，或用 plugin_read 读取 core 插件的 PLUGIN_GUIDE.md。"}));
+        if !replace_all && count > 1 {
+            bail!("{rel} 中找到 {count} 处匹配，请提供更多上下文确保唯一，或传 all=true 全部替换");
         }
-        let manifest: Value = serde_json::from_str(&std::fs::read_to_string(stage.join(PLUGIN_FILE))?)?;
-        let name = manifest["name"].as_str().unwrap_or(&id).to_string();
-        let permissions = manifest["permissions"].as_array().map(|p| p.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、")).unwrap_or_default();
-        let has_ui = manifest.get("ui").is_some_and(|ui| !ui.is_null());
-        let verb = if live.is_dir() { "修改" } else { "新增" };
-        let details = format!(
-            "{summary}\n\n权限：{}\n改动：\n- {}",
-            if permissions.is_empty() { "无".to_string() } else { permissions },
-            changes.join("\n- ")
-        );
-        let mut options = vec!["应用", "放弃"];
-        if has_ui {
-            options.insert(1, "先预览再决定");
+        let updated = if replace_all {
+            original.replace(old_text, new_text)
+        } else {
+            original.replacen(old_text, new_text, 1)
+        };
+        if updated.len() > MAX_FILE_BYTES {
+            bail!("{rel} 修改后超过 512KB");
         }
-        let (choice, remark) = confirm(app, session_id, cancel, "插件", format!("{verb}插件「{name}」（{id}）？"), details.clone(), &options).await?;
-        if choice != "应用" && choice != "先预览再决定" {
-            return Ok(json!({"applied": false, "user_remark": remark, "note": "用户没有同意。按备注调整后可再提交，不要重复弹同样的内容。"}));
+        if updated == original {
+            return Ok(json!({"applied": false, "note": "替换前后内容一致，没有变化。"}));
         }
-        let version = snapshot_version(&id, &format!("{verb}前：{summary}"))?;
-        replace_live(&id, &stage)?;
-        super::host().reload();
-        if choice == "先预览再决定" {
-            emit_preview(app, &id);
-            let (keep, remark2) = confirm(app, session_id, cancel, "插件预览", format!("已在主窗口打开「{name}」预览，保留这次改动吗？"), details, &["保留", "撤销"]).await?;
-            if keep != "保留" {
-                match &version {
-                    Some(v) => restore(&id, v)?,
-                    None => {
-                        std::fs::remove_dir_all(root.join(&id))?;
-                    }
-                }
-                super::host().reload();
-                return Ok(json!({"applied": false, "reverted": true, "user_remark": remark2, "note": "用户预览后撤销了改动，已恢复原样。"}));
-            }
-        }
-        let snapshot = super::snapshot();
-        let errors: Vec<_> = snapshot.errors.iter().filter(|e| e.plugin == id).map(|e| e.message.clone()).collect();
-        if id == crate::context_menu::PLUGIN_ID {
-            crate::context_menu::sync(app);
-        }
-        crate::cloud::sync::notify_local_change(app);
-        Ok(json!({
-            "applied": true,
-            "plugin_id": id,
-            "previous_version": version,
-            "user_remark": remark,
-            "tools": snapshot.tools.iter().filter(|t| t.plugin == id).map(|t| t.name.clone()).collect::<Vec<_>>(),
-            "load_errors": errors,
-            "note": "已生效（工具从下一轮起可用，界面已刷新）。如需撤销用 plugin_rollback。"
-        }))
+        std::fs::write(&path, &updated)?;
+        let changes = vec![format!("局部修改 {rel}（替换 {count} 处，{} 字节）", updated.len())];
+        apply_staged(app, session_id, &id, &summary, &live, &stage, &changes, cancel).await
     }
     .await;
     let _ = std::fs::remove_dir_all(&stage_root);
@@ -533,6 +834,8 @@ pub async fn execute(app: &AppHandle, name: &str, args: &Value, cancel: &Cancell
         "plugin_list" => Ok(list()),
         "plugin_read" => read(args),
         "plugin_write" => write(app, session_id, args, cancel).await,
+        "plugin_edit" => edit(app, session_id, args, cancel).await,
+        "plugin_diagnostics" => diagnostics(args),
         "plugin_rollback" => rollback(app, session_id, args, cancel).await,
         "plugin_delete" => delete(app, session_id, args, cancel).await,
         "plugin_enable" => {
@@ -619,6 +922,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "plugin_list",
     "plugin_read",
     "plugin_write",
+    "plugin_edit",
+    "plugin_diagnostics",
     "plugin_rollback",
     "plugin_delete",
     "plugin_enable",
@@ -645,6 +950,34 @@ mod tests {
     fn syntax_check_catches_errors() {
         assert!(syntax_check("module.exports.run = (a) => a;").is_ok());
         assert!(syntax_check("function (").is_err());
+    }
+
+    #[test]
+    fn html_inline_script_check_catches_broken_syntax() {
+        let html = r#"<!doctype html><html><head><script src="/__sdk/sdk.js"></script></head><body><script>const x = `unterminated;</script></body></html>"#;
+        let scripts = extract_inline_scripts(html);
+        assert_eq!(scripts.len(), 1);
+        assert!(html_script_syntax_check(&scripts[0]).is_err());
+
+        let ok_html = r#"<script type="application/json">{"a":1}</script><script>function ok(){ return 1 + 2; }</script>"#;
+        let ok_scripts = extract_inline_scripts(ok_html);
+        assert_eq!(ok_scripts.len(), 1);
+        assert!(html_script_syntax_check(&ok_scripts[0]).is_ok());
+    }
+
+    #[test]
+    fn session_grant_skips_confirm_until_new_permission_added() {
+        let mut granted = HashSet::new();
+        granted.insert("command".to_string());
+        let same: HashSet<String> = ["command".to_string()].into_iter().collect();
+        let upgraded: HashSet<String> = ["command".to_string(), "open_url".to_string()].into_iter().collect();
+
+        assert_eq!(new_permissions_requiring_confirm(None, &same), Some(vec![]));
+        assert_eq!(new_permissions_requiring_confirm(Some(&granted), &same), None);
+        assert_eq!(
+            new_permissions_requiring_confirm(Some(&granted), &upgraded),
+            Some(vec!["open_url".to_string()])
+        );
     }
 }
 

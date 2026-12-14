@@ -20,9 +20,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SSH_KEEPALIVE_INTERVAL_SECS: u32 = 20;
-const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(30);
-const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const SSH_KEEPALIVE_INTERVAL_SECS: u32 = 15;
+const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(15);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT_SECS: u64 = 15;
+const LONG_OP_TIMEOUT_SECS: u64 = 120;
+const SFTP_RESUME_MAX_ATTEMPTS: usize = 3;
 const LIBSSH2_ERROR_EAGAIN: i32 = -37;
 use tauri::{Emitter, Manager};
 use tokio_util::sync::CancellationToken;
@@ -52,6 +55,8 @@ pub struct RemoteTask {
     pub kind: String,
     pub status: String,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
     pub started_at: String,
@@ -295,17 +300,32 @@ impl ServerHub {
     }
 
     pub fn cancel_task(&self, app: &tauri::AppHandle, id: &str) -> Result<()> {
+        let mut changed = false;
         {
-            let tasks = self.tasks.lock().unwrap();
-            let t = tasks.get(id).ok_or_else(|| anyhow!("任务不存在"))?;
+            let mut tasks = self.tasks.lock().unwrap();
+            let t = tasks.get_mut(id).ok_or_else(|| anyhow!("任务不存在"))?;
             if t.info.status == "running" {
                 t.cancel.cancel();
-                if let Some(socket) = &t.socket {
+                if let Some(socket) = t.socket.take() {
                     let _ = socket.shutdown(Shutdown::Both);
                 }
+                t.info.status = "cancelled".into();
+                if t.info.error.is_none() {
+                    t.info.error = Some("已主动断开并取消任务；远程进程可能仍运行，请核实实际状态".into());
+                }
+                if t.info.finished_at.is_none() {
+                    t.info.finished_at = Some(chrono::Utc::now().to_rfc3339());
+                }
+                self.db.lock().unwrap().execute(
+                    "INSERT OR REPLACE INTO remote_tasks(id,data) VALUES(?1,?2)",
+                    params![id, serde_json::to_string(&t.info)?],
+                )?;
+                changed = true;
             }
         }
-        let _ = app.emit("remote-tasks-changed", ());
+        if changed {
+            let _ = app.emit("remote-tasks-changed", ());
+        }
         Ok(())
     }
 
@@ -351,20 +371,16 @@ impl ServerHub {
         let mut last_err = None;
         let mut connected = None;
         for attempt in 0..3 {
-            match connect(self, &server) {
-                Ok(session) => {
+            match connect_with_socket(self, &server) {
+                Ok((session, socket)) => {
                     // 部署阶段包含 8MB+ 二进制 SFTP 上传与 curl 下载，放宽至 120s
-                    session.set_timeout(120_000);
+                    configure_long_operation_timeouts(&session, &socket);
                     connected = Some(session);
                     break;
                 }
                 Err(e) => {
-                    let msg = e.to_string();
+                    let transient = is_transient_ssh_error(&e);
                     last_err = Some(e);
-                    let transient = msg.contains("Session(-8)")
-                        || msg.contains("exchange encryption keys")
-                        || msg.contains("timed out")
-                        || msg.contains("WouldBlock");
                     if transient && attempt < 2 {
                         std::thread::sleep(Duration::from_millis(600 * (attempt as u64 + 1)));
                         continue;
@@ -443,6 +459,13 @@ fn configure_tcp_socket(socket: &TcpStream) {
     }
 }
 
+fn configure_long_operation_timeouts(session: &Session, socket: &TcpStream) {
+    let timeout = Duration::from_secs(LONG_OP_TIMEOUT_SECS);
+    let _ = socket.set_read_timeout(Some(timeout));
+    let _ = socket.set_write_timeout(Some(timeout));
+    session.set_timeout((LONG_OP_TIMEOUT_SECS * 1000) as u32);
+}
+
 fn is_ssh_eagain(err: &ssh2::Error) -> bool {
     err.code() == ssh2::ErrorCode::Session(LIBSSH2_ERROR_EAGAIN)
 }
@@ -452,6 +475,68 @@ fn is_ssh_transport_error(err: &ssh2::Error) -> bool {
         err.code(),
         ssh2::ErrorCode::Session(-7 | -13 | -24 | -30 | -43)
     )
+}
+
+fn is_transient_ssh_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(ssh_err) = cause.downcast_ref::<ssh2::Error>() {
+            if is_ssh_transport_error(ssh_err)
+                || is_ssh_eagain(ssh_err)
+                || matches!(
+                    ssh_err.code(),
+                    ssh2::ErrorCode::Session(-8 | -9 | -12 | -14 | -31 | -40 | -42)
+                )
+            {
+                return true;
+            }
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::WouldBlock
+            ) {
+                return true;
+            }
+        }
+    }
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    [
+        "session(-7)",
+        "session(-8)",
+        "session(-13)",
+        "session(-37)",
+        "session(-43)",
+        "exchange encryption keys",
+        "timed out",
+        "wouldblock",
+        "transport read",
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
+}
+
+fn sleep_with_cancel(duration: Duration, cancel: &CancellationToken) -> Result<()> {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if cancel.is_cancelled() {
+            bail!("已取消");
+        }
+        let step = (deadline - Instant::now()).min(Duration::from_millis(100));
+        std::thread::sleep(step);
+    }
+    if cancel.is_cancelled() {
+        bail!("已取消");
+    }
+    Ok(())
 }
 
 fn maybe_send_keepalive(session: &Session, next_keepalive: &mut Instant) -> Result<()> {
@@ -481,18 +566,19 @@ fn handshake(s: &Server) -> Result<(Session, TcpStream, String)> {
         .collect();
     let mut connected = None;
     for addr in addresses {
-        if let Ok(socket) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+        if let Ok(socket) = TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
             connected = Some(socket);
             break;
         }
     }
     let socket = connected.ok_or_else(|| anyhow!("无法连接 {}:{}", s.host, s.port))?;
     configure_tcp_socket(&socket);
-    socket.set_read_timeout(Some(Duration::from_secs(10)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let hs_timeout = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+    socket.set_read_timeout(Some(hs_timeout))?;
+    socket.set_write_timeout(Some(hs_timeout))?;
     let control = socket.try_clone()?;
     let mut session = Session::new()?;
-    session.set_timeout(10000);
+    session.set_timeout((HANDSHAKE_TIMEOUT_SECS * 1000) as u32);
     session.set_tcp_stream(socket);
     session.handshake()?;
     // Periodic SSH global keepalive (want_reply=false avoids libssh2 queuing
@@ -507,6 +593,30 @@ fn handshake(s: &Server) -> Result<(Session, TcpStream, String)> {
     );
     Ok((session, control, fp))
 }
+// libssh2 opens filenames with narrow fopen on Windows. Read Unicode paths
+// through Rust and pass the key to OpenSSL in memory.
+fn authenticate_key(session: &Session, server: &Server, password: &str) -> Result<()> {
+    use zeroize::Zeroizing;
+    let mut key = Zeroizing::new(
+        std::fs::read(&server.private_key).context("无法读取 SSH 私钥，请检查文件路径和访问权限")?,
+    );
+    if key.is_empty() || key.contains(&0) {
+        bail!("SSH 私钥为空或不是文本格式，请选择私钥文件");
+    }
+    if !key.ends_with(b"\n") {
+        key.push(b'\n');
+    }
+    let pem = std::str::from_utf8(&key).context("SSH 私钥不是有效的 UTF-8 文本")?;
+    session
+        .userauth_pubkey_memory(
+            &server.username,
+            None,
+            pem.trim_start_matches('\u{feff}'),
+            (!password.is_empty()).then_some(password),
+        )
+        .map_err(|err| anyhow!("SSH 密钥认证失败：{err}"))
+}
+
 fn authenticate(hub: &ServerHub, session: &Session, server: &Server, fp: &str) -> Result<()> {
     if server.fingerprint.as_deref() != Some(fp) {
         bail!("服务器指纹未信任或已变化：{fp}。请在拾光服务器页核对指纹后信任，尚未发送凭据。");
@@ -521,18 +631,7 @@ fn authenticate(hub: &ServerHub, session: &Session, server: &Server, fp: &str) -
     };
     match server.auth.as_str() {
         "password" => session.userauth_password(&server.username, &password)?,
-        "key" => {
-            session.userauth_pubkey_file(
-                &server.username,
-                None,
-                Path::new(&server.private_key),
-                if password.is_empty() {
-                    None
-                } else {
-                    Some(&password)
-                },
-            )?;
-        }
+        "key" => authenticate_key(session, server, &password)?,
         "agent" => session.userauth_agent(&server.username)?,
         _ => bail!("无效认证方式"),
     }
@@ -543,10 +642,66 @@ fn authenticate(hub: &ServerHub, session: &Session, server: &Server, fp: &str) -
     hub.touch_usage(&server.id);
     Ok(())
 }
-fn connect(hub: &ServerHub, server: &Server) -> Result<Session> {
-    let (session, _, fp) = handshake(server)?;
+fn connect_with_socket(hub: &ServerHub, server: &Server) -> Result<(Session, TcpStream)> {
+    let (session, socket, fp) = handshake(server)?;
     authenticate(hub, &session, server, &fp)?;
+    Ok((session, socket))
+}
+fn connect(hub: &ServerHub, server: &Server) -> Result<Session> {
+    let (session, _) = connect_with_socket(hub, server)?;
     Ok(session)
+}
+fn connect_for_task(
+    hub: &ServerHub,
+    id: &str,
+    server: &Server,
+    cancel: &CancellationToken,
+) -> Result<(Session, TcpStream)> {
+    let mut last_err = None;
+    for attempt in 0..3 {
+        if cancel.is_cancelled() {
+            bail!("已取消");
+        }
+        match handshake(server) {
+            Ok((session, socket, fp)) => {
+                let control = socket.try_clone()?;
+                {
+                    let mut tasks = hub.tasks.lock().unwrap();
+                    if let Some(entry) = tasks.get_mut(id) {
+                        entry.socket = Some(control);
+                    }
+                }
+                if cancel.is_cancelled() {
+                    bail!("已取消");
+                }
+                match authenticate(hub, &session, server, &fp) {
+                    Ok(()) => {
+                        configure_long_operation_timeouts(&session, &socket);
+                        return Ok((session, socket));
+                    }
+                    Err(e) => {
+                        let transient = !cancel.is_cancelled() && is_transient_ssh_error(&e);
+                        last_err = Some(e);
+                        if transient && attempt < 2 {
+                            sleep_with_cancel(Duration::from_millis(800 * (attempt as u64 + 1)), cancel)?;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                let transient = !cancel.is_cancelled() && is_transient_ssh_error(&e);
+                last_err = Some(e);
+                if transient && attempt < 2 {
+                    sleep_with_cancel(Duration::from_millis(800 * (attempt as u64 + 1)), cancel)?;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("无法建立 SSH 会话")))
 }
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
@@ -702,7 +857,7 @@ pub async fn dispatch_in_session(
                 .get("timeout_seconds")
                 .and_then(Value::as_u64)
                 .unwrap_or(30)
-                .clamp(1, 60);
+                .clamp(1, 300);
             if name == "wait_remote_task" {
                 if args.get("mode").and_then(Value::as_str) == Some("notify") {
                     let still_running = {
@@ -718,12 +873,21 @@ pub async fn dispatch_in_session(
                         }
                     };
                     if still_running {
+                        if session_id > 0 {
+                            return Ok(json!({
+                                "ok": true,
+                                "task_id": id,
+                                "status": "running",
+                                "notify": true,
+                                "note": "远程任务已在后台异步运行，完成后系统会自动发来【后台通知】唤醒你。现在简短告知用户并结束本次回复，不要再 wait_remote_task 阻塞聊天。",
+                            }));
+                        }
                         return Ok(json!({
                             "ok": true,
                             "task_id": id,
                             "status": "running",
-                            "notify": true,
-                            "note": "远程任务已在后台异步运行，完成后系统会自动发来【后台通知】唤醒你。现在简短告知用户并结束本次回复，不要再 wait_remote_task 阻塞聊天。",
+                            "notify": false,
+                            "note": "当前为 MCP 调用，无桌面推送通道；远程任务仍在拾光后台持续运行，请继续用 wait_remote_task 或 get_remote_task 查询进度，如需主动停止请用 cancel_remote_task。",
                         }));
                     }
                     return hub.task(id, args.get("output_offset").and_then(Value::as_u64));
@@ -792,17 +956,12 @@ pub async fn dispatch_in_session(
         }
         "cancel_remote_task" => {
             let id = required(args, "task_id")?;
-            {
-                let tasks = hub.tasks.lock().unwrap();
-                let t = tasks.get(id).ok_or_else(|| anyhow!("任务不存在"))?;
-                if t.info.status == "running" {
-                    t.cancel.cancel();
-                    if let Some(socket) = &t.socket {
-                        let _ = socket.shutdown(Shutdown::Both);
-                    }
-                }
+            hub.cancel_task(app, id)?;
+            let mut result = hub.task(id, None)?;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("disconnected".into(), json!(true));
             }
-            hub.task(id, None)
+            Ok(result)
         }
         _ => bail!("未知服务器工具 {name}"),
     }
@@ -846,6 +1005,7 @@ fn start(app: &tauri::AppHandle, kind: &str, args: &Value, session_id: i64) -> R
         kind: kind.into(),
         status: "running".into(),
         bytes: 0,
+        total_bytes: None,
         exit_code: None,
         error: None,
         started_at: chrono::Utc::now().to_rfc3339(),
@@ -884,14 +1044,17 @@ fn start(app: &tauri::AppHandle, kind: &str, args: &Value, session_id: i64) -> R
         let hub = &state.servers;
         let result = run(hub, &id, &server, &kind, &args, &cancel, &log);
         let _ = hub.update_task(&id, |t| {
-            t.status = if cancel.is_cancelled() {
-                "cancelled"
-            } else if result.is_ok() {
-                "done"
-            } else {
-                "failed"
+            if cancel.is_cancelled() {
+                t.status = "cancelled".into();
+                if t.error.is_none() {
+                    t.error = Some("已主动断开并取消任务；远程进程可能仍运行，请核实实际状态".into());
+                }
+                if t.finished_at.is_none() {
+                    t.finished_at = Some(chrono::Utc::now().to_rfc3339());
+                }
+                return;
             }
-            .into();
+            t.status = if result.is_ok() { "done" } else { "failed" }.into();
             if let Err(e) = &result {
                 t.error = Some(format!("{e:#}；命令失败或断开后请核实远程状态，勿自动重试"));
             }
@@ -990,6 +1153,29 @@ fn remote_finish_notice(info: &RemoteTask, tail: &str) -> String {
         info.server_name, info.id, info.id
     )
 }
+fn local_tree_bytes(path: &Path, depth: usize, files: &mut u64) -> Option<u64> {
+    if depth > 64 || *files > 100_000 {
+        return None;
+    }
+    let st = std::fs::symlink_metadata(path).ok()?;
+    if is_link(&st) {
+        return None;
+    }
+    if st.is_file() {
+        *files += 1;
+        return Some(st.len());
+    }
+    if st.is_dir() {
+        let mut total = 0u64;
+        for entry in std::fs::read_dir(path).ok()? {
+            let entry = entry.ok()?;
+            total = total.checked_add(local_tree_bytes(&entry.path(), depth + 1, files)?)?;
+        }
+        return Some(total);
+    }
+    Some(0)
+}
+
 fn run(
     hub: &ServerHub,
     id: &str,
@@ -999,15 +1185,7 @@ fn run(
     cancel: &CancellationToken,
     log: &Path,
 ) -> Result<()> {
-    let (session, socket, fp) = handshake(s)?;
-    {
-        let mut tasks = hub.tasks.lock().unwrap();
-        tasks.get_mut(id).unwrap().socket = Some(socket);
-    }
-    if cancel.is_cancelled() {
-        bail!("已取消");
-    }
-    authenticate(hub, &session, s, &fp)?;
+    let (session, _socket) = connect_for_task(hub, id, s, cancel)?;
     if kind == "ssh_exec" {
         let mut channel = session.channel_session()?;
         channel.handle_extended_data(ExtendedData::Merge)?;
@@ -1040,26 +1218,46 @@ fn run(
             if start.elapsed() >= Duration::from_secs(timeout) {
                 bail!("命令超时；远程进程可能继续运行");
             }
-            maybe_send_keepalive(&session, &mut next_keepalive)?;
             match channel.read(&mut bytes) {
                 Ok(0) if channel.eof() => break,
-                Ok(0) => std::thread::sleep(Duration::from_millis(20)),
+                Ok(0) => {
+                    maybe_send_keepalive(&session, &mut next_keepalive)?;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 Ok(n) => {
                     total += n as u64;
                     if total > 64 * 1024 * 1024 {
                         bail!("命令输出超过 64 MiB，已断开；请在远端重定向日志");
                     }
                     output.write_all(&bytes[..n])?;
+                    maybe_send_keepalive(&session, &mut next_keepalive)?;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(20))
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    maybe_send_keepalive(&session, &mut next_keepalive)?;
+                    std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(e) => return Err(e.into()),
             }
         }
         session.set_blocking(true);
-        channel.wait_close()?;
-        let code = channel.exit_status()?;
+        if cancel.is_cancelled() {
+            bail!("已取消；远程进程可能继续运行");
+        }
+        let close_res = channel.wait_close();
+        let code = match channel.exit_status() {
+            Ok(code) => code,
+            Err(exit_err) => {
+                if let Err(close_err) = close_res {
+                    return Err(close_err.into());
+                }
+                return Err(exit_err.into());
+            }
+        };
         hub.update_task(id, |t| t.exit_code = Some(code))?;
         if code != 0 {
             bail!("远程命令退出码 {code}");
@@ -1069,10 +1267,26 @@ fn run(
     let sftp = session.sftp()?;
     let remote = Path::new(required(args, "remote_path")?);
     let local = Path::new(required(args, "local_path")?);
+    let upload = kind == "sftp_upload";
+    if upload {
+        let mut file_count = 0u64;
+        if let Some(total) = local_tree_bytes(local, 0, &mut file_count) {
+            let _ = hub.update_task(id, |t| t.total_bytes = Some(total));
+        }
+    } else if let Ok(st) = sftp.lstat(remote) {
+        if st.is_file() {
+            if let Some(total) = st.size {
+                let _ = hub.update_task(id, |t| t.total_bytes = Some(total));
+            }
+        }
+    }
     let mut transfer = Transfer {
         hub,
+        server: s,
         id,
-        sftp: &sftp,
+        log,
+        session,
+        sftp,
         cancel,
         overwrite: args
             .get("overwrite")
@@ -1080,18 +1294,23 @@ fn run(
             .unwrap_or(false),
         bytes: 0,
         files: 0,
+        next_keepalive: Instant::now() + Duration::from_secs(SSH_KEEPALIVE_INTERVAL_SECS as u64),
     };
-    transfer.tree(local, remote, kind == "sftp_upload", 0)?;
+    transfer.tree(local, remote, upload, 0)?;
     Ok(())
 }
 struct Transfer<'a> {
     hub: &'a ServerHub,
+    server: &'a Server,
     id: &'a str,
-    sftp: &'a Sftp,
+    log: &'a Path,
+    session: Session,
+    sftp: Sftp,
     cancel: &'a CancellationToken,
     overwrite: bool,
     bytes: u64,
     files: u64,
+    next_keepalive: Instant,
 }
 impl Transfer<'_> {
     fn check(&self) -> Result<()> {
@@ -1100,8 +1319,27 @@ impl Transfer<'_> {
         }
         Ok(())
     }
+    fn append_log(&self, line: &str) {
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(self.log) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+    fn keepalive(&mut self) -> Result<()> {
+        maybe_send_keepalive(&self.session, &mut self.next_keepalive)
+    }
+    fn reconnect(&mut self) -> Result<()> {
+        self.check()?;
+        let (session, _socket) = connect_for_task(self.hub, self.id, self.server, self.cancel)?;
+        let sftp = session.sftp()?;
+        self.session = session;
+        self.sftp = sftp;
+        self.next_keepalive =
+            Instant::now() + Duration::from_secs(SSH_KEEPALIVE_INTERVAL_SECS as u64);
+        Ok(())
+    }
     fn tree(&mut self, local: &Path, remote: &Path, upload: bool, depth: usize) -> Result<()> {
         self.check()?;
+        let _ = self.keepalive();
         if depth > 64 || self.files > 100000 {
             bail!("目录超过传输深度或文件数量上限");
         }
@@ -1137,25 +1375,31 @@ impl Transfer<'_> {
             let st = self.sftp.lstat(remote)?;
             if st.is_dir() {
                 ensure_local_dir(local)?;
-                let mut dir = self.sftp.opendir(remote)?;
-                loop {
-                    match dir.readdir() {
-                        Ok((path, _)) => {
-                            let name = path.to_string_lossy();
-                            if name == "." || name == ".." {
-                                continue;
+                let mut entries = Vec::new();
+                {
+                    let mut dir = self.sftp.opendir(remote)?;
+                    loop {
+                        match dir.readdir() {
+                            Ok((path, _)) => {
+                                let name = path.to_string_lossy().into_owned();
+                                if name == "." || name == ".." {
+                                    continue;
+                                }
+                                safe_local_name(&name)?;
+                                entries.push(name);
                             }
-                            safe_local_name(&name)?;
-                            self.tree(
-                                &local.join(name.as_ref()),
-                                &remote_join(remote, name.as_ref()),
-                                false,
-                                depth + 1,
-                            )?;
+                            Err(e) if e.code() == ssh2::ErrorCode::Session(-16) => break,
+                            Err(e) => return Err(e.into()),
                         }
-                        Err(e) if e.code() == ssh2::ErrorCode::Session(-16) => break,
-                        Err(e) => return Err(e.into()),
                     }
+                }
+                for name in entries {
+                    self.tree(
+                        &local.join(&name),
+                        &remote_join(remote, &name),
+                        false,
+                        depth + 1,
+                    )?;
                 }
                 return Ok(());
             }
@@ -1165,136 +1409,236 @@ impl Transfer<'_> {
         }
         self.files += 1;
         if upload {
-            let permissions = match self.sftp.lstat(remote) {
-                Ok(st) => {
-                    if !st.is_file() || !self.overwrite {
-                        bail!(
-                            "远程目标已存在，覆盖需 overwrite=true：{}",
-                            remote.display()
-                        );
-                    }
-                    st.perm.unwrap_or(0o644) & 0o777
-                }
-                Err(e) if e.code() == ssh2::ErrorCode::SFTP(2) => 0o644,
-                Err(e) => return Err(e.into()),
-            };
-            let temp = remote_temp(remote);
-            let result = (|| -> Result<()> {
-                let mut input = std::fs::File::open(local)?;
-                let mut output = self.sftp.open_mode(
-                    &temp,
-                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
-                    permissions as i32,
-                    OpenType::File,
-                )?;
-                self.copy(&mut input, &mut output)?;
-                output.close()?;
-                self.check()?;
-                let renamed = self.sftp.rename(
-                    &temp,
-                    remote,
-                    Some(if self.overwrite {
-                        RenameFlags::OVERWRITE | RenameFlags::ATOMIC
-                    } else {
-                        RenameFlags::empty()
-                    }),
-                );
-                if let Err(error) = renamed {
-                    // SFTP v3 servers often reject overwrite flags. Preserve the old
-                    // file under a unique name until the replacement is committed.
-                    if !self.overwrite || !matches!(error.code(), ssh2::ErrorCode::SFTP(4 | 8 | 11))
-                    {
-                        return Err(error.into());
-                    }
-                    if !self.sftp.lstat(remote)?.is_file() {
-                        bail!("覆盖目标已变化，停止上传");
-                    }
-                    let backup = remote_temp(remote);
-                    self.sftp
-                        .rename(remote, &backup, Some(RenameFlags::empty()))?;
-                    if let Err(commit) = self.sftp.rename(&temp, remote, Some(RenameFlags::empty()))
-                    {
-                        if self
-                            .sftp
-                            .rename(&backup, remote, Some(RenameFlags::empty()))
-                            .is_err()
-                        {
-                            bail!(
-                                "替换失败：{commit}；原文件保留于 {}，请核实并恢复",
-                                backup.display()
-                            );
-                        }
-                        return Err(anyhow!("替换失败，原文件已恢复：{commit}"));
-                    }
-                    if self.sftp.unlink(&backup).is_err() {
-                        let log = self
-                            .hub
-                            .tasks
-                            .lock()
-                            .unwrap()
-                            .get(self.id)
-                            .unwrap()
-                            .info
-                            .log_path
-                            .clone();
-                        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(log) {
-                            let _ = writeln!(
-                                file,
-                                "上传完成；旧文件备份未能清理：{}",
-                                backup.display()
-                            );
-                        }
-                    }
-                }
-                Ok(())
-            })();
-            if result.is_err() {
-                let _ = self.sftp.unlink(&temp);
-            }
-            result?;
+            self.upload_file(local, remote)?;
         } else {
-            ensure_local_dir(local.parent().ok_or_else(|| anyhow!("无效本地路径"))?)?;
-            if let Ok(st) = std::fs::symlink_metadata(local) {
-                if !st.is_file() || is_link(&st) || !self.overwrite {
-                    bail!("本地目标已存在，覆盖需 overwrite=true：{}", local.display());
-                }
-            }
-            let temp = local.with_file_name(format!(".shiguang-{}.part", uuid::Uuid::new_v4()));
-            let result = (|| -> Result<()> {
-                let mut input = self.sftp.open(remote)?;
-                let mut output = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&temp)?;
-                self.copy(&mut input, &mut output)?;
-                output.sync_all()?;
-                drop(output);
-                self.check()?;
-                if self.overwrite {
-                    std::fs::rename(&temp, local)?;
-                } else {
-                    std::fs::hard_link(&temp, local)?;
-                    std::fs::remove_file(&temp)?;
-                }
-                Ok(())
-            })();
-            if result.is_err() {
-                let _ = std::fs::remove_file(&temp);
-            }
-            result?;
+            self.download_file(local, remote)?;
         }
         Ok(())
     }
-    fn copy(&mut self, input: &mut impl Read, output: &mut impl Write) -> Result<()> {
+    fn upload_file(&mut self, local: &Path, remote: &Path) -> Result<()> {
+        let permissions = match self.sftp.lstat(remote) {
+            Ok(st) => {
+                if !st.is_file() || !self.overwrite {
+                    bail!(
+                        "远程目标已存在，覆盖需 overwrite=true：{}",
+                        remote.display()
+                    );
+                }
+                st.perm.unwrap_or(0o644) & 0o777
+            }
+            Err(e) if e.code() == ssh2::ErrorCode::SFTP(2) => 0o644,
+            Err(e) => return Err(e.into()),
+        };
+        let temp = remote_temp(remote);
+        let base_bytes = self.bytes;
+        let result = (|| -> Result<()> {
+            for attempt in 0..=SFTP_RESUME_MAX_ATTEMPTS {
+                self.check()?;
+                let step = (|| -> Result<()> {
+                    let mut input = std::fs::File::open(local)?;
+                    let (mut output, offset) = if attempt == 0 {
+                        let out = self.sftp.open_mode(
+                            &temp,
+                            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
+                            permissions as i32,
+                            OpenType::File,
+                        )?;
+                        (out, 0u64)
+                    } else {
+                        let remote_offset = match self.sftp.lstat(&temp) {
+                            Ok(st) => st.size.unwrap_or(0),
+                            Err(e) if e.code() == ssh2::ErrorCode::SFTP(2) => 0,
+                            Err(e) => return Err(e.into()),
+                        };
+                        input.seek(SeekFrom::Start(remote_offset))?;
+                        let mut out = self.sftp.open_mode(
+                            &temp,
+                            OpenFlags::WRITE | OpenFlags::CREATE,
+                            permissions as i32,
+                            OpenType::File,
+                        )?;
+                        out.seek(SeekFrom::Start(remote_offset))?;
+                        self.bytes = base_bytes + remote_offset;
+                        self.hub.update_task(self.id, |t| t.bytes = self.bytes)?;
+                        self.append_log(&format!(
+                            "[sftp_upload] 连接已恢复，从 {remote_offset} 字节继续上传 {}",
+                            remote.display()
+                        ));
+                        (out, remote_offset)
+                    };
+                    let _ = offset;
+                    self.copy_stream(&mut input, &mut output)?;
+                    output.close()?;
+                    Ok(())
+                })();
+                match step {
+                    Ok(()) => break,
+                    Err(err)
+                        if !self.cancel.is_cancelled()
+                            && attempt < SFTP_RESUME_MAX_ATTEMPTS
+                            && is_transient_ssh_error(&err) =>
+                    {
+                        self.append_log(&format!(
+                            "[sftp_upload] 传输中断（第 {}/{} 次重试）：{err:#}",
+                            attempt + 1,
+                            SFTP_RESUME_MAX_ATTEMPTS
+                        ));
+                        sleep_with_cancel(
+                            Duration::from_millis(1500 * (attempt as u64 + 1)),
+                            self.cancel,
+                        )?;
+                        self.reconnect()?;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            self.check()?;
+            let renamed = self.sftp.rename(
+                &temp,
+                remote,
+                Some(if self.overwrite {
+                    RenameFlags::OVERWRITE | RenameFlags::ATOMIC
+                } else {
+                    RenameFlags::empty()
+                }),
+            );
+            if let Err(error) = renamed {
+                // SFTP v3 servers often reject overwrite flags. Preserve the old
+                // file under a unique name until the replacement is committed.
+                if !self.overwrite || !matches!(error.code(), ssh2::ErrorCode::SFTP(4 | 8 | 11)) {
+                    return Err(error.into());
+                }
+                if !self.sftp.lstat(remote)?.is_file() {
+                    bail!("覆盖目标已变化，停止上传");
+                }
+                let backup = remote_temp(remote);
+                self.sftp
+                    .rename(remote, &backup, Some(RenameFlags::empty()))?;
+                if let Err(commit) = self.sftp.rename(&temp, remote, Some(RenameFlags::empty())) {
+                    if self
+                        .sftp
+                        .rename(&backup, remote, Some(RenameFlags::empty()))
+                        .is_err()
+                    {
+                        bail!(
+                            "替换失败：{commit}；原文件保留于 {}，请核实并恢复",
+                            backup.display()
+                        );
+                    }
+                    return Err(anyhow!("替换失败，原文件已恢复：{commit}"));
+                }
+                if self.sftp.unlink(&backup).is_err() {
+                    self.append_log(&format!(
+                        "上传完成；旧文件备份未能清理：{}",
+                        backup.display()
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.sftp.unlink(&temp);
+        }
+        result
+    }
+    fn download_file(&mut self, local: &Path, remote: &Path) -> Result<()> {
+        ensure_local_dir(local.parent().ok_or_else(|| anyhow!("无效本地路径"))?)?;
+        if let Ok(st) = std::fs::symlink_metadata(local) {
+            if !st.is_file() || is_link(&st) || !self.overwrite {
+                bail!("本地目标已存在，覆盖需 overwrite=true：{}", local.display());
+            }
+        }
+        let temp = local.with_file_name(format!(".shiguang-{}.part", uuid::Uuid::new_v4()));
+        let base_bytes = self.bytes;
+        let result = (|| -> Result<()> {
+            for attempt in 0..=SFTP_RESUME_MAX_ATTEMPTS {
+                self.check()?;
+                let step = (|| -> Result<()> {
+                    let mut input = self.sftp.open(remote)?;
+                    let mut output = if attempt == 0 {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&temp)?
+                    } else {
+                        let local_offset = std::fs::metadata(&temp).map(|m| m.len()).unwrap_or(0);
+                        input.seek(SeekFrom::Start(local_offset))?;
+                        let mut out = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .open(&temp)?;
+                        out.seek(SeekFrom::Start(local_offset))?;
+                        self.bytes = base_bytes + local_offset;
+                        self.hub.update_task(self.id, |t| t.bytes = self.bytes)?;
+                        self.append_log(&format!(
+                            "[sftp_download] 连接已恢复，从 {local_offset} 字节继续下载 {}",
+                            remote.display()
+                        ));
+                        out
+                    };
+                    self.copy_stream(&mut input, &mut output)?;
+                    output.sync_all()?;
+                    Ok(())
+                })();
+                match step {
+                    Ok(()) => break,
+                    Err(err)
+                        if !self.cancel.is_cancelled()
+                            && attempt < SFTP_RESUME_MAX_ATTEMPTS
+                            && is_transient_ssh_error(&err) =>
+                    {
+                        self.append_log(&format!(
+                            "[sftp_download] 传输中断（第 {}/{} 次重试）：{err:#}",
+                            attempt + 1,
+                            SFTP_RESUME_MAX_ATTEMPTS
+                        ));
+                        sleep_with_cancel(
+                            Duration::from_millis(1500 * (attempt as u64 + 1)),
+                            self.cancel,
+                        )?;
+                        self.reconnect()?;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            self.check()?;
+            if self.overwrite {
+                std::fs::rename(&temp, local)?;
+            } else {
+                std::fs::hard_link(&temp, local)?;
+                std::fs::remove_file(&temp)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result
+    }
+    fn copy_stream(&mut self, input: &mut impl Read, output: &mut impl Write) -> Result<()> {
         let mut buf = [0; 65536];
         let mut last = Instant::now();
         loop {
             self.check()?;
-            let n = input.read(&mut buf)?;
+            let _ = self.keepalive();
+            let n = match input.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
             if n == 0 {
                 break;
             }
-            output.write_all(&buf[..n])?;
+            let mut written = 0;
+            while written < n {
+                self.check()?;
+                match output.write(&buf[written..n]) {
+                    Ok(0) => bail!("传输写入返回 0 字节，连接可能已断开"),
+                    Ok(k) => written += k,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
             self.bytes += n as u64;
             if last.elapsed() > Duration::from_millis(500) {
                 self.hub.update_task(self.id, |t| t.bytes = self.bytes)?;
@@ -1520,6 +1864,7 @@ mod tests {
                 kind: kind.into(),
                 status: "running".into(),
                 bytes: 0,
+                total_bytes: None,
                 exit_code: None,
                 error: None,
                 started_at: "test".into(),
@@ -1673,12 +2018,13 @@ mod tests {
         )
         .unwrap();
         server.auth = "key".into();
-        server.private_key = remote.join("client.pem").to_string_lossy().into_owned();
-        hub.save(&server).unwrap();
         hub.set_secret(&server.id, "").unwrap();
-        let session = connect(&hub, &server).unwrap();
-        assert!(session.authenticated());
-        drop(session);
+        for filename in ["client.pem", "测试密钥"] {
+            server.private_key = remote.join(filename).to_string_lossy().into_owned();
+            hub.save(&server).unwrap();
+            let session = connect(&hub, &server).unwrap();
+            assert!(session.authenticated());
+        }
         drop(hub);
         drop(_fixture);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1760,6 +2106,25 @@ mod tests {
         assert!(!is_ssh_transport_error(&ssh2::Error::from_errno(
             ssh2::ErrorCode::Session(LIBSSH2_ERROR_EAGAIN)
         )));
+        assert!(is_transient_ssh_error(&anyhow!(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out"
+        ))));
+        assert!(is_transient_ssh_error(&anyhow!(ssh2::Error::from_errno(
+            ssh2::ErrorCode::Session(-8)
+        ))));
+        assert!(!is_transient_ssh_error(&anyhow!("远程目标已存在，覆盖需 overwrite=true")));
+    }
+    #[test]
+    fn local_tree_bytes_counts_nested_files() {
+        let dir = test_dir();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![1u8; 128]).unwrap();
+        std::fs::write(dir.join("sub/b.bin"), vec![2u8; 256]).unwrap();
+        let mut files = 0u64;
+        assert_eq!(local_tree_bytes(&dir, 0, &mut files), Some(384));
+        assert_eq!(files, 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

@@ -39,6 +39,48 @@ pub const STALE: BoundConfig = BoundConfig {
     tail_chars: STALE_TAIL_CHARS,
 };
 
+/// 按模型上下文窗口动态放宽单次新工具结果保留上限：
+/// 大窗口（如 DeepSeek 1M）不再在 8K 字截断源码，避免逼模型盲背代码。
+pub fn fresh_for_window(context_window: usize) -> BoundConfig {
+    if context_window >= 512_000 {
+        BoundConfig {
+            threshold_chars: 40_000,
+            head_chars: 28_000,
+            tail_chars: 8_000,
+        }
+    } else if context_window >= 200_000 {
+        BoundConfig {
+            threshold_chars: 20_000,
+            head_chars: 14_000,
+            tail_chars: 4_000,
+        }
+    } else {
+        FRESH
+    }
+}
+
+/// 按上下文窗口动态决定回溯压缩旧工具结果的字节门槛，保护长上下文与前缀缓存。
+pub fn trim_bytes_for_window(context_window: usize) -> usize {
+    if context_window >= 512_000 {
+        480_000
+    } else if context_window >= 200_000 {
+        200_000
+    } else {
+        CONTEXT_TRIM_BYTES
+    }
+}
+
+/// 按上下文窗口动态决定旧观察批量折叠门槛，避免高频改写历史击穿前缀缓存。
+pub fn fold_min_batch_for_window(context_window: usize) -> usize {
+    if context_window >= 512_000 {
+        32_000
+    } else if context_window >= 200_000 {
+        16_000
+    } else {
+        FOLD_MIN_BATCH_CHARS
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundText {
     pub text: String,
@@ -118,8 +160,17 @@ pub fn bound_and_spill(
 
 /// 对话过长时压缩较早的 tool 消息；最近若干条保持原样。
 pub fn trim_old_tool_messages(messages: &mut [Value], spill_dir: Option<&Path>) {
+    trim_old_tool_messages_with_budget(messages, spill_dir, CONTEXT_TRIM_BYTES);
+}
+
+/// 按指定字节门槛回溯压缩较早的 tool 消息。
+pub fn trim_old_tool_messages_with_budget(
+    messages: &mut [Value],
+    spill_dir: Option<&Path>,
+    max_bytes: usize,
+) {
     let total: usize = messages.iter().map(|m| m.to_string().len()).sum();
-    if total <= CONTEXT_TRIM_BYTES {
+    if total <= max_bytes {
         return;
     }
     let cutoff = messages.len().saturating_sub(KEEP_RECENT_MESSAGES);

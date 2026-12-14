@@ -155,7 +155,9 @@ module.exports.add = (args, sg) => {
 
 ### 代码页面（entry）
 
-运行在隔离 iframe 里：不能访问 IPC、本机文件、外网，只能通过 SDK。
+运行在严格 CSP 隔离 iframe 里：不能访问 IPC、本机文件或外网（`connect-src 'none'`、`img-src 'self' data: blob: plugin:`、`default-src 'none'`），一切数据与外部资源必须经由宿主 SDK 或后端工具中转。
+
+> **重要（图片 / 音视频 / 外部资源）**：页面里直接写 `<img src="https://...">`、`<video src="https://...">` 或 `fetch("https://...")` 会被 CSP 拦截失败！若需展示远端图片/缩略图/预览，必须由插件后端工具下载或拉取后以 `data:<mime>;base64,...`（`data:` URI）返回给前端渲染。
 
 ```html
 <!doctype html>
@@ -176,7 +178,7 @@ module.exports.add = (args, sg) => {
 
 SDK（`window.shiguang`，都返回 Promise）：`ready()`（返回 `{pluginId, slot, params}`）、`callTool(name, args)`、`getSettings()`、`saveSettings(values)`、`sendChat(text)`（chat 权限）、`openUrl(url)`（open_url 权限）、`openWindow(route, query)`、`toast(text)`、`on(event, cb)`（plugins-changed / todos-changed / workspaces-changed / sessions-changed / llm-message-done）。
 
-`theme.css` 提供 `.card .row .muted button.primary button.danger table input` 等基础样式和颜色变量（`--ink --muted --accent --border`），与主窗口一致。页面高度自动适应内容。资源路径用相对路径（如 `./app.js`）或 `/<插件id>/...`；React 等框架打包成静态文件放进插件目录即可（Vite 设 `base: "./"`）。
+`theme.css` 默认采用拾光暖橙浅色主题（`--page:#ffffff`、`--surface:#ffffff`、`--ink:#1f2329`、`--muted:#646a73`、`--accent:#e8a23a`、`--accent-soft:#fff3df`、`--border:#e2e5e9`、`--danger:#c0392b`），并提供 `.card .row .muted button.primary button.danger table input` 等基础样式。编写自定义样式时直接复用这些变量，避免另起一套冲突的强主色。资源路径用相对路径（如 `./app.js`）或 `/<插件id>/...`；React 等框架打包成静态文件放进插件目录即可（Vite 设 `base: "./"`）。
 
 ## 设置（settings.schema.json）
 
@@ -198,6 +200,6 @@ SDK（`window.shiguang`，都返回 Promise）：`ready()`（返回 `{pluginId, 
 
 1. `plugin_list` 看有没有现成插件；`plugin_read` 参考内置插件写法。
 2. 工具描述写清楚做什么、何时用、参数含义；能用声明式视图就不写代码页面。
-3. `plugin_write` 一次提交全部文件（新插件必须含 plugin.json），`summary` 写给用户看。
-4. 校验不通过会返回 problems，修正后重交；通过后用户确认（有界面可以先预览）。
-5. 生效后实际调用一次新工具验证；出错用 `plugin_write` 修正，或 `plugin_rollback`。
+3. 新建或整文件提交用 `plugin_write`（新插件必须含 plugin.json），`summary` 写给用户看；后续对已有大文件的局部改动优先用 `plugin_edit`，避免重吐整份文件引入语法错误。
+4. 校验会自动检查清单、脚本以及 HTML 内联 `<script>` 语法；同一会话首次同意后，后续同权限修改自动生效不再反复确认（新增权限时才重新确认）。
+5. 生效后实际调用一次新工具验证；有界面的小程序打开后，结合截图和 `plugin_diagnostics` 检查是否有 JS 报错、CSP 拦截或破损图片；改坏了用 `plugin_rollback`。

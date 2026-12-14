@@ -92,6 +92,8 @@ export default function PluginFrame({
       } else if (msg.type === "resize" && !fill) {
         const h = Number(msg.height);
         if (Number.isFinite(h)) setHeight(Math.max(minHeight, Math.min(h + 4, 20000)));
+      } else if (msg.type === "diag" && msg.payload && typeof msg.payload === "object") {
+        void ipc.pluginReportDiagnostics(plugin.id, slot, msg.payload as Record<string, unknown>).catch(() => {});
       } else if (msg.type === "call") {
         handle(String(msg.method), (msg.params ?? {}) as Record<string, any>)
           .then((value) => post({ type: "result", id: msg.id, value }))

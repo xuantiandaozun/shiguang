@@ -76,8 +76,11 @@ Cursor `mcp.json`：
 | `sftp_upload` / `sftp_download` | `server_id,local_path,remote_path`，可选 `overwrite` 默认 false；本地路径必须为绝对路径 |
 | `list_remote_tasks` | 列出远程任务摘要 |
 | `get_remote_task` | `task_id`，可选 `output_offset` 按字节读取；省略时返回日志尾部 |
-| `wait_remote_task` | `task_id`，可选 `timeout_seconds`（默认 30，最大 60）和 `output_offset` |
-| `cancel_remote_task` | `task_id`，请求中止并断开本地 SSH 连接 |
+| `wait_remote_task` | `task_id`，可选 `timeout_seconds`（默认 25，带 `progressToken` 默认 60，最大 300）和 `output_offset`；期间通过短轮询与 MCP `notifications/progress` 上报进度，并响应 `notifications/cancelled` |
+| `cancel_remote_task` | `task_id`，立即中止等待/传输、关闭底层 SSH/SFTP 连接并标记 `cancelled` |
+| `list_shiguang_skills` | 按需查询拾光已启用的 Skills（支持 `query` 关键词与中文复合词筛选），仅在用户明确要求调用拾光 skill 时使用 |
+| `get_shiguang_skill` | `name`，可选 `resource_path`；读取技能 `SKILL.md`、资源清单或指定附属文件 |
+| `run_shiguang_skill_program` | `name,entry`，可选 `runtime,args,stdin,timeout_secs`；直接执行拾光技能目录内的脚本/程序 |
 
 `ssh_exec` 和传输操作立即返回 `task_id`。后续始终使用原任务编号等待；`running` 不代表完成，`failed/cancelled/unknown` 不代表远程操作未发生。`wait_remote_task` 返回 `task`、`output`、`next_offset`、`has_more`。传 `output_offset=0` 从日志开头读取，后续传上次的 `next_offset`；不传则只读尾部。stdout/stderr 合并，保留退出码；每项命令日志上限 64 MiB。
 
@@ -86,6 +89,7 @@ AI/MCP 的 `ssh_exec` 每次命令使用独立 Shell，与桌面交互终端隔�
 ## 执行约定
 
 - 最多并行 8 项命令/传输；运行中的服务器连接不能修改或删除。
+- 长任务在认证后放宽 SSH/SFTP 读写超时至 120 秒，并开启 15 秒 SSH/TCP 保活；SFTP 单文件上传/下载在偶发网络抖动断开时会自动重连并基于 `.part` 临时文件最多续传 3 次（主动取消不会重试）。`RemoteTask` 会附带 `total_bytes` 供实时进度汇报。
 - 取消、超时、客户端断线、应用退出均不能保证远程进程已经停止。需要先查实际进程或结果，不能自动重试部署等有副作用的命令。
 - 应用重启后，原运行中任务标记为 `unknown`，不会自动重新执行。启动恢复最近 200 项任务摘要。
 - 文件通过同目录临时文件传输，成功后改名；默认拒绝覆盖。目录传输按文件提交，中途失败时已完成文件保留，无法整目录回滚。

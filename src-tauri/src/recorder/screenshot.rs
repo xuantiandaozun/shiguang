@@ -85,10 +85,15 @@ fn deliver(app: &AppHandle, img: &RgbaImage, label: &str, copy: bool) -> Result<
         }
     };
     let _ = app.emit("screenshot-saved", json!({"path": path.to_string_lossy()}));
-    Ok(json!({
+    let vision = crate::commands::load_settings(&app.state::<crate::AppState>().db).model_supports_vision;
+    let mut out = json!({
         "path": path.to_string_lossy(), "width": img.width(), "height": img.height(), "copied": copied,
-        "note": "需要看图片内容时用 read_image 读这个路径。",
-    }))
+        "note": if vision { "图片已直接附给你。" } else { "截图已保存，提取文字请用 ocr_image。" },
+    });
+    if vision {
+        out["native_image"] = json!(true);
+    }
+    Ok(out)
 }
 
 // ---------- 拾光自身窗口 ----------

@@ -1,7 +1,7 @@
 //! Loopback bridge used by the stdio MCP sidecar. The random token is stored in the user's app data.
 use serde_json::{json, Value};
 use std::path::Path;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}};
 
 pub fn spawn(app: AppHandle, app_dir: &Path) {
@@ -24,6 +24,20 @@ async fn serve(app: AppHandle, path: std::path::PathBuf) -> anyhow::Result<()> {
     }
 }
 
+const MAX_BRIDGE_HEADER_BYTES: usize = 65536;
+const MAX_BRIDGE_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+async fn write_http_json(socket: &mut TcpStream, status: &str, body: &Value) -> anyhow::Result<()> {
+    let body_text = body.to_string();
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_text.len()
+    );
+    socket.write_all(head.as_bytes()).await?;
+    socket.write_all(body_text.as_bytes()).await?;
+    Ok(())
+}
+
 async fn handle(mut socket: TcpStream, app: AppHandle, token: &str) -> anyhow::Result<()> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -31,12 +45,18 @@ async fn handle(mut socket: TcpStream, app: AppHandle, token: &str) -> anyhow::R
         let n = socket.read(&mut chunk).await?;
         if n == 0 { return Ok(()); }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.len() > 65536 { return Ok(()); }
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break i + 4; }
+        if buf.len() > MAX_BRIDGE_HEADER_BYTES {
+            write_http_json(&mut socket, "431 Request Header Fields Too Large", &json!({"error":"request header too large"})).await?;
+            return Ok(());
+        }
     };
     let header = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     let len: usize = header.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0);
-    if len > 65536 { return Ok(()); }
+    if len > MAX_BRIDGE_BODY_BYTES {
+        write_http_json(&mut socket, "413 Payload Too Large", &json!({"error":"request body exceeds 4 MiB limit"})).await?;
+        return Ok(());
+    }
     while buf.len() < header_end + len {
         let n = socket.read(&mut chunk).await?;
         if n == 0 { return Ok(()); }
@@ -52,33 +72,68 @@ async fn handle(mut socket: TcpStream, app: AppHandle, token: &str) -> anyhow::R
             Err(e) => json!({"error":e.to_string()}),
         }
     };
-    let body = response.to_string();
     let status = if auth { "200 OK" } else { "403 Forbidden" };
-    let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-    socket.write_all(head.as_bytes()).await?;
-    socket.write_all(body.as_bytes()).await?;
+    write_http_json(&mut socket, status, &response).await?;
     Ok(())
 }
 
 async fn dispatch(app: &AppHandle, r: &Value) -> anyhow::Result<Value> {
     if r.get("action").and_then(Value::as_str) == Some("server_tool_definitions") {
-        // 以 MCP 格式返回 servers 插件当前的工具定义。
+        // 以 MCP 格式返回 servers 插件当前的工具定义，并对仅桌面聊天有效的参数文案做适配。
         let snapshot = crate::plugins::snapshot();
         let tools: Vec<Value> = snapshot
             .tools
             .iter()
             .filter(|t| t.plugin == "servers")
-            .map(|t| json!({
-                "name": t.name,
-                "description": t.definition["function"]["description"],
-                "inputSchema": t.definition["function"]["parameters"],
-            }))
+            .map(|t| {
+                let mut schema = t.definition["function"]["parameters"].clone();
+                let mut description = t.definition["function"]["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                if t.name == "wait_remote_task" {
+                    description = "等待远程命令或传输任务，默认 25 秒（最长 300 秒），期间定期上报进度，支持长任务续等。若仍为 running，复用原 task_id 继续等待即可，勿重复执行命令或传输；如需主动中止并断开 SSH/SFTP，调用 cancel_remote_task。".into();
+                    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                        if let Some(ts) = props.get_mut("timeout_seconds").and_then(Value::as_object_mut) {
+                            ts.insert("maximum".into(), json!(300));
+                        }
+                        props.remove("mode");
+                    }
+                } else if matches!(t.name.as_str(), "ssh_exec" | "sftp_upload" | "sftp_download") {
+                    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                        props.remove("notify");
+                    }
+                }
+                json!({
+                    "name": t.name,
+                    "description": description,
+                    "inputSchema": schema,
+                })
+            })
             .collect();
         return Ok(json!({ "tools": tools }));
     }
     if r.get("action").and_then(Value::as_str) == Some("server_tool") {
         let name = r.get("name").and_then(Value::as_str).unwrap_or("");
         return crate::servers::dispatch(app, name, &r.get("arguments").cloned().unwrap_or_else(|| json!({}))).await;
+    }
+    match r.get("action").and_then(Value::as_str).unwrap_or("") {
+        "list_skills" => {
+            let query = r.get("query").and_then(Value::as_str);
+            let include_disabled = r.get("include_disabled").and_then(Value::as_bool).unwrap_or(false);
+            return Ok(app.state::<crate::AppState>().skills.search_for_mcp(query, include_disabled));
+        }
+        "get_skill" => {
+            let name = r.get("name").and_then(Value::as_str).unwrap_or("");
+            let resource_path = r.get("resource_path").and_then(Value::as_str);
+            return app.state::<crate::AppState>().skills.get_for_mcp(name, resource_path);
+        }
+        "run_skill_program" => {
+            let args = r.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let cancel = tokio_util::sync::CancellationToken::new();
+            return crate::llm::tools::execute_skill_program(app, &args, &cancel, 0).await;
+        }
+        _ => {}
     }
     let id = r.get("id").and_then(Value::as_str).unwrap_or("");
     match r.get("action").and_then(Value::as_str).unwrap_or("") {

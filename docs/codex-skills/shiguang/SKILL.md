@@ -26,6 +26,9 @@ description: 通过拾光 MCP 操作 SSH/SFTP 服务器或精准委托任务。�
 | get_shiguang_delegation | id | 必要时读取完整交流记录 |
 | list_shiguang_delegations | 按实际 schema | 找回原任务，避免重复委托 |
 | cancel_shiguang_delegation | id | 中断指定任务 |
+| list_shiguang_skills | query（可选）、include_disabled（可选） | 按需查询拾光已启用的 Skills 及可执行脚本 |
+| get_shiguang_skill | name、resource_path（可选） | 读取指定拾光技能的 SKILL.md 正文或附属资源 |
+| run_shiguang_skill_program | name、entry、runtime（可选）、args（可选） | 直接执行拾光技能目录内的脚本/程序 |
 
 旧版本没有 resume 时用 reply 对原 ID 传明确续跑意见。没有 report_checkpoint 时在目标中要求拾光在关键节点用 ask_peer 回传并暂停。工具未连接就说明缺失，不伪造执行。
 
@@ -37,9 +40,17 @@ description: 通过拾光 MCP 操作 SSH/SFTP 服务器或精准委托任务。�
 - 需要管理连接时使用 `get_server`、`create_server`、`update_server`、`delete_server`。删除连接不等于删除远程文件；不要把查看连接当成删除或修改连接的授权。普通查询不会返回密码，用户可在拾光界面查看和复制。
 - 用 `test_server_connection` 检查登录。返回 `needs_trust` 或指纹变化时，告知用户在拾光“服务器”页通过可信渠道核对指纹并确认；AI 不代替用户信任或绕过校验。
 - 执行命令用 `ssh_exec`；目录和元数据用 `sftp_list`、`sftp_stat`；传输用 `sftp_upload`、`sftp_download`。传本机绝对路径和明确的远程路径，不把文件内容塞进对话。每次命令独立执行，需要工作目录时明确提供 `workdir`。
-- 命令与传输返回 `task_id` 后，用 `wait_remote_task` 等待原任务。`running` 表示尚未完成；不要重复启动。按需用 `get_remote_task` 读取输出，长日志使用 `output_offset` 与返回的 `next_offset` 分段读取；用 `list_remote_tasks` 找回编号。
-- 取消用 `cancel_remote_task`。取消、超时、断线或 `unknown` 不保证远程进程停止，先核实实际状态，再决定是否重试。目录传输可能已有部分文件完成，不视为全部回滚。覆盖、删除、重启、部署等操作仍须符合用户已有授权范围。
+- 命令与传输返回 `task_id` 后，用 `wait_remote_task` 等待原任务（长任务在拾光后台保持长连接与保活，SFTP 中断可自动续传，等待期间定期汇报进度）。`running` 表示仍在执行，复用原 `task_id` 继续等待，不要重复启动。按需用 `get_remote_task` 读取输出，长日志使用 `output_offset` 与返回的 `next_offset` 分段读取；用 `list_remote_tasks` 找回编号。
+- 需要主动中止或断开连接时，直接调用 `cancel_remote_task`（会立即关闭底层 SSH/SFTP 连接并标记 `cancelled`）。取消、超时、断线或 `unknown` 不保证远程进程停止，先核实实际状态，再决定是否重试。目录传输可能已有部分文件完成，不视为全部回滚。覆盖、删除、重启、部署等操作仍须符合用户已有授权范围。
 - 当前版本未提供服务器工具或连接不可用时，主动说明缺失及影响；未经用户同意不切换到其他连接方式。
+
+## 调用拾光 Skills（按需触发）
+
+- **触发条件**：仅当用户明确要求调用、查询或使用拾光 skill/技能（如“调用拾光 skill 刷新长虹白名单”“用拾光的技能处理 XX”）时，再去查询和执行；普通任务不要主动扫描拾光技能列表。
+- **执行流程**：
+  1. 用 `list_shiguang_skills(query=...)` 按关键词检索已启用的拾光技能（支持中文无空格复合词，如 `长虹白名单`）。
+  2. 用 `get_shiguang_skill(name=...)` 读取完整 `SKILL.md` 及脚本/资源清单；需要看脚本或参考文件时传 `resource_path`。
+  3. 技能正文中包含脚本程序（`run_skill_program`）时，直接调用 `run_shiguang_skill_program` 执行并返回真实结果；纯命令/规范类技能按正文要求执行；依赖拾光内置浏览器或桌面自动化能力时，用 `delegate_to_shiguang` 委托并明确注明使用该技能。
 
 ## 工具问题与 bug 反馈
 

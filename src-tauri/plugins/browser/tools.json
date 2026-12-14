@@ -316,7 +316,7 @@
   {
     "name": "browser_screenshot",
     "label": "页面截图",
-    "description": "截取当前页面保存为 PNG 并返回路径。只要文字用 ocr_image 更省 token；理解画面时若当前模型能看图请直接看图，否则用 read_image。",
+    "description": "截取当前页面保存为 PNG 并返回路径。支持视觉的模型会直接收到图片，可直接检查布局、元素和文字；不支持看图时再用 ocr_image。",
     "parameters": {
       "properties": {},
       "required": [],

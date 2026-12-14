@@ -322,6 +322,7 @@ pub fn run() {
             plugins::ipc::plugins_boot_ok,
             plugins::ipc::plugin_call_tool,
             plugins::ipc::open_plugin_window,
+            plugins::ipc::plugin_report_diagnostics,
             applets::list_applets,
             applets::open_applet_window,
             applets::create_applet_shortcut,

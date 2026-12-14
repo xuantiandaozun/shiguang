@@ -253,7 +253,7 @@
     "name": "read_image",
     "label": "看图理解",
     "when": "setting:read_image_enabled",
-    "description": "打开本地图片以理解布局、含义或图表。聊天模型支持图片时直接交给它查看，否则调用独立视觉模型。纯提取文字可用本地 ocr_image。支持 png/jpg/jpeg/gif/webp/bmp。",
+    "description": "打开本地图片直接交给支持视觉的聊天模型理解布局、含义或图表。纯提取文字可用本地 ocr_image。支持 png/jpg/jpeg/gif/webp/bmp。",
     "parameters": {
       "properties": {
         "path": {
@@ -274,7 +274,7 @@
   {
     "name": "ocr_image",
     "label": "OCR 提取文字",
-    "description": "本地 OCR 提取图片中的文字（百度 PaddleOCR PP-OCRv5 mobile，离线、免费、无需 API Key）。适合截图/扫描件/证件等「只要文字」的场景，比把整图交给模型更省 token。首次调用会自动下载约 15MB 模型。需要理解画面含义时：当前模型能看图请直接看图，否则用 read_image。",
+    "description": "本地离线 OCR 提取图片纯文字（PaddleOCR PP-OCRv5 mobile，免费无需联网）。适用于当前模型不支持看图、或批量扫描件/证件仅需纯文本抽取的场景；检查 UI 布局、图表、图标、缩略图等视觉效果时请直接看图，不要用 OCR 替代。",
     "parameters": {
       "properties": {
         "path": {
@@ -292,7 +292,7 @@
     "name": "deepseek_parse_file",
     "label": "云端解析文档",
     "when": "deepseek_available",
-    "description": "用 DeepSeek 云端解析文档（pdf/doc/docx/ppt/pptx/xlsx/图片/文本等），兜底工具：必须先用本地方式（read_file、office-docs、ocr_image）；仅当本地读不出内容（扫描件、版式复杂、图表多）或本地结果明显乱/缺时才用。较慢且会上传文件到 DeepSeek，涉及敏感文件先问用户。结果可能有遗漏，关键数据要交叉核对。",
+    "description": "使用 DeepSeek Files API 图文版式解析（rich_layout_recognition）读取文档（pdf/doc/docx/ppt/pptx/xlsx/图片等）。遇到扫描件、含图表/公式/复杂多栏排版的 PDF/PPT/Word 时优先选用，能同时还原版式与图表文字；普通纯文本或简单表格可直接用本地 read_file。会上传文件到 DeepSeek，涉及高度敏感文件先征得用户同意。",
     "parameters": {
       "properties": {
         "path": {

@@ -109,11 +109,6 @@ export interface Settings {
   desktop_path: string;
   thinking_enabled: boolean;
   reasoning_effort: string;
-  vision_base_url: string;
-  vision_api_key: string;
-  vision_model: string;
-  /** 视觉模型在统一目录中的 id */
-  vision_catalog_model?: string;
   subagent_thinking_enabled: boolean;
   subagent_reasoning_effort: string;
   subagent_model: string;
@@ -713,6 +708,8 @@ export const ipc = {
     invoke<T>("plugin_call_tool", { pluginId, tool, args }),
   openPluginWindow: (pluginId: string, route: string, query?: string) =>
     invoke<void>("open_plugin_window", { pluginId, route, query: query ?? null }),
+  pluginReportDiagnostics: (pluginId: string, slot: string, payload: Record<string, unknown>) =>
+    invoke<void>("plugin_report_diagnostics", { pluginId, slot, payload }),
   listApplets: () => invoke<AppletEntry[]>("list_applets"),
   openAppletWindow: (
     pluginId: string,

@@ -785,7 +785,11 @@ async fn run_inner(
             })
             .to_string());
         }
-        crate::retention::trim_old_tool_messages(&mut messages, spill_dir.as_deref());
+        crate::retention::trim_old_tool_messages_with_budget(
+            &mut messages,
+            spill_dir.as_deref(),
+            crate::retention::trim_bytes_for_window(settings.context_window),
+        );
         let mut body = request_body(&cfg, &settings, &messages);
         let allowed: Vec<_> = tools_for_role(role).into_iter().filter(|name| *name != "read_image" || !settings.model_supports_vision).collect();
         body["tools"] = tools::definitions_for(&allowed);
@@ -869,7 +873,7 @@ async fn run_inner(
                 &call.name,
                 &call.id,
                 &result.to_string(),
-                crate::retention::FRESH,
+                crate::retention::fresh_for_window(settings.context_window),
             );
             messages.push(json!({
                 "role": "tool",
@@ -899,28 +903,27 @@ fn request_body(
     settings: &crate::commands::Settings,
     messages: &[Value],
 ) -> Value {
-    let native_vision = crate::llm::models::supports_vision(&cfg.model);
+    let native_vision = settings.model_supports_vision || crate::llm::models::supports_vision(&cfg.model);
     let api_messages = if native_vision {
         crate::llm::agent::prepare_messages_for_api(messages)
     } else {
         messages.to_vec()
     };
-    let tools = if native_vision {
+    let tools = if settings.read_image_enabled {
+        tools::definitions_for(ALLOWED_TOOLS)
+    } else {
         let names: Vec<&str> = ALLOWED_TOOLS
             .iter()
             .copied()
             .filter(|name| *name != "read_image")
             .collect();
         tools::definitions_for(&names)
-    } else {
-        tools::definitions_for(ALLOWED_TOOLS)
     };
     let mut body = json!({
         "model": cfg.model,
         "messages": api_messages,
         "stream": true,
         "stream_options": { "include_usage": true },
-        "temperature": 0.2,
         "tools": tools,
         "tool_choice": "auto",
     });
@@ -930,7 +933,10 @@ fn request_body(
             body["reasoning_effort"] = json!(settings.subagent_reasoning_effort);
         } else {
             body["thinking"] = json!({ "type": "disabled" });
+            body["temperature"] = json!(0.2);
         }
+    } else {
+        body["temperature"] = json!(0.2);
     }
     crate::llm::provider_headers::sanitize_agentrouter_body(&mut body, &cfg.base_url, &cfg.model);
     body

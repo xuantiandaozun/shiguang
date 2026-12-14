@@ -57,7 +57,9 @@ umya-spreadsheet = "2.3"
 tauri-plugin-dialog = "2.7.2"
 rapidocr-core = "0.2.2"
 trash = "5"
-ssh2 = "0.9.6"
+# WinCNG lacks Ed25519. Link OpenSSL statically so users need no extra DLLs.
+ssh2 = { version = "0.9.6", features = ["openssl-on-win32", "vendored-openssl"] }
+zeroize = "1"
 socket2 = "0.6"
 sha2 = "0.10"
 sysinfo = "0.36.1"

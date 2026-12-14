@@ -225,15 +225,52 @@ impl SkillStore {
         self.catalog_reminder()
     }
 
+    /// 解析外部技能目录名（优先精确目录名，其次匹配 frontmatter name）。
+    fn resolve_external_folder(&self, raw_name: &str) -> Result<String> {
+        let name = sanitize_name(raw_name)?;
+        if self.dir.join(&name).join("SKILL.md").is_file() {
+            return Ok(name);
+        }
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for e in entries.flatten() {
+                let path = e.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(folder) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if folder.starts_with('.') {
+                    continue;
+                }
+                let skill_md = path.join("SKILL.md");
+                if !skill_md.is_file() {
+                    continue;
+                }
+                if let Ok(parsed) = parse_skill_file(&skill_md) {
+                    if parsed.name == name || parsed.name.eq_ignore_ascii_case(&name) {
+                        return Ok(folder.to_string());
+                    }
+                }
+            }
+        }
+        Ok(name)
+    }
+
     /// AI load_skill：禁用则拒绝
     pub fn load(&self, name: &str) -> Result<String> {
         let name = sanitize_name(name)?;
+        let key = if Self::is_internal(&name) {
+            name.clone()
+        } else {
+            self.resolve_external_folder(&name)?
+        };
         let meta = self.meta.lock().map_err(|e| anyhow!(e.to_string()))?;
-        if meta.enabled.get(&name) == Some(&false) {
+        if meta.enabled.get(&key) == Some(&false) || meta.enabled.get(&name) == Some(&false) {
             bail!("技能「{}」已禁用，请先启用再加载", name);
         }
         drop(meta);
-        self.read_raw(&name)
+        self.read_raw(&key)
     }
 
     /// UI 预览：允许读禁用技能
@@ -242,7 +279,8 @@ impl SkillStore {
         if let Some(content) = builtin_skills::get(&name) {
             return Ok(clamp_content(&content, "builtin"));
         }
-        let path = self.dir.join(&name).join("SKILL.md");
+        let folder = self.resolve_external_folder(&name)?;
+        let path = self.dir.join(&folder).join("SKILL.md");
         if !path.is_file() {
             bail!("技能不存在: {}", name);
         }
@@ -259,7 +297,8 @@ impl SkillStore {
         if Self::is_internal(&name) {
             bail!("内部技能「{}」没有可写资源目录", name);
         }
-        let root = self.dir.join(&name);
+        let folder = self.resolve_external_folder(&name)?;
+        let root = self.dir.join(&folder);
         if !root.join("SKILL.md").is_file() {
             bail!("外部技能不存在: {}", name);
         }
@@ -306,6 +345,86 @@ impl SkillStore {
         let mut out = Vec::new();
         collect_resources(&root, &root, &mut out, 200)?;
         Ok(out)
+    }
+
+    /// 为外部 MCP 客户端按需查询技能目录（支持关键词与中文无空格复合词模糊匹配）。
+    pub fn search_for_mcp(&self, query: Option<&str>, include_disabled: bool) -> Value {
+        let all: Vec<SkillInfo> = self
+            .list()
+            .into_iter()
+            .filter(|s| include_disabled || s.enabled)
+            .collect();
+        let trimmed = query.map(str::trim).filter(|s| !s.is_empty());
+        let matched: Vec<SkillInfo> = if let Some(q) = trimmed {
+            filter_skills_by_query(&all, q)
+        } else {
+            all
+        };
+        let items: Vec<Value> = matched
+            .into_iter()
+            .map(|s| {
+                let programs = if s.scope == "external" {
+                    self.list_resources(&s.name)
+                        .ok()
+                        .map(|res| runnable_resource_paths(&res))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                json!({
+                    "name": s.name,
+                    "description": s.description,
+                    "scope": s.scope,
+                    "source": s.source,
+                    "enabled": s.enabled,
+                    "programs": programs,
+                })
+            })
+            .collect();
+        json!({
+            "count": items.len(),
+            "query": trimmed,
+            "skills": items,
+            "hint": "匹配到目标技能后，调用 get_shiguang_skill(name) 读取完整说明和脚本清单；若技能包含脚本程序，调用 run_shiguang_skill_program 执行；若依赖拾光内置浏览器或桌面自动化，调用 delegate_to_shiguang 委托并注明使用该技能。",
+        })
+    }
+
+    /// 为外部 MCP 客户端加载指定技能的完整 SKILL.md 或读取其附属资源文件。
+    pub fn get_for_mcp(&self, name: &str, resource_path: Option<&str>) -> Result<Value> {
+        let content = self.load(name)?;
+        if let Some(rel) = resource_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let text = self.read_resource(name, rel)?;
+            return Ok(json!({
+                "name": name,
+                "resource_path": rel,
+                "content": text,
+            }));
+        }
+        let info = self
+            .list()
+            .into_iter()
+            .find(|s| s.name == name || s.name.eq_ignore_ascii_case(name));
+        let scope = info
+            .as_ref()
+            .map(|s| s.scope.as_str())
+            .unwrap_or(if Self::is_internal(name) { "internal" } else { "external" });
+        let (resources, programs) = if scope == "external" {
+            let res = self.list_resources(name).unwrap_or_default();
+            let progs = runnable_resource_paths(&res);
+            (res, progs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Ok(json!({
+            "name": info.as_ref().map(|s| s.name.as_str()).unwrap_or(name),
+            "description": info.as_ref().map(|s| s.description.as_str()).unwrap_or(""),
+            "scope": scope,
+            "path": info.as_ref().map(|s| s.path.as_str()).unwrap_or(""),
+            "content": wrap_skill_content(name, &content),
+            "resources": resources,
+            "programs": programs,
+            "note": "若技能正文中提到 run_skill_program，请直接调用 MCP 工具 run_shiguang_skill_program 执行；若提到 skill_resource 读取附属文件，请调用 get_shiguang_skill(name, resource_path)；若需要拾光内置浏览器或桌面自动化能力，请用 delegate_to_shiguang 委托并明确注明使用该技能。",
+        }))
     }
 
     pub fn executable_resource(&self, name: &str, relative: &str) -> Result<(PathBuf, PathBuf)> {
@@ -949,6 +1068,101 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn runnable_resource_paths(resources: &[Value]) -> Vec<String> {
+    resources
+        .iter()
+        .filter(|item| item.get("kind").and_then(Value::as_str) == Some("file"))
+        .filter_map(|item| item.get("path").and_then(Value::as_str))
+        .filter(|path| {
+            let ext = Path::new(path)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            matches!(
+                ext.as_str(),
+                "py" | "js" | "mjs" | "cjs" | "ps1" | "exe" | "cmd" | "bat" | "com"
+            )
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn filter_skills_by_query(skills: &[SkillInfo], query: &str) -> Vec<SkillInfo> {
+    let tokens: Vec<String> = query
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、' | '/' | '|' | ';'))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return skills.to_vec();
+    }
+    let exact: Vec<SkillInfo> = skills
+        .iter()
+        .filter(|s| {
+            let hay = format!("{} {} {} {}", s.name, s.description, s.scope, s.source)
+                .to_ascii_lowercase();
+            tokens.iter().all(|tok| hay.contains(tok))
+        })
+        .cloned()
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    // 中文无空格复合词（如“长虹白名单”）拆成 2 字切片 + ASCII 词做相关性打分
+    let mut terms: Vec<String> = Vec::new();
+    for tok in &tokens {
+        let mut ascii_word = String::new();
+        let mut cjk_run: Vec<char> = Vec::new();
+        let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<String>| {
+            if run.len() >= 2 {
+                for w in run.windows(2) {
+                    out.push(w.iter().collect());
+                }
+            } else if run.len() == 1 {
+                out.push(run[0].to_string());
+            }
+            run.clear();
+        };
+        for ch in tok.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                flush_cjk(&mut cjk_run, &mut terms);
+                ascii_word.push(ch);
+            } else if !ch.is_whitespace() {
+                if ascii_word.len() >= 2 {
+                    terms.push(std::mem::take(&mut ascii_word));
+                } else {
+                    ascii_word.clear();
+                }
+                cjk_run.push(ch);
+            }
+        }
+        flush_cjk(&mut cjk_run, &mut terms);
+        if ascii_word.len() >= 2 {
+            terms.push(ascii_word);
+        }
+    }
+    terms.sort();
+    terms.dedup();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, SkillInfo)> = skills
+        .iter()
+        .filter_map(|s| {
+            let hay = format!("{} {}", s.name, s.description).to_ascii_lowercase();
+            let hits = terms.iter().filter(|t| hay.contains(t.as_str())).count();
+            if hits > 0 {
+                Some((hits, s.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    scored.into_iter().map(|(_, s)| s).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,6 +1305,44 @@ mod tests {
         let block = store.catalog_reminder().unwrap();
         assert!(block.contains("a &lt;b&gt; &amp; c"));
         assert!(!block.contains("a <b> & c"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_skill_search_matches_compound_chinese_and_lists_programs() {
+        let dir = std::env::temp_dir().join(format!("dh-skills-mcp-{}", uuid::Uuid::new_v4()));
+        let _ = fs::create_dir_all(&dir);
+        let store = SkillStore::new(&dir);
+        store
+            .create(
+                "aliyun-sg-ssh-ip-refresh-zh",
+                "刷新阿里云安全组 22 端口的 SSH 白名单 IP（成都长虹、深圳长虹新能源）",
+                "# 刷新白名单\n用 run_skill_program 执行 scripts/refresh.ps1",
+            )
+            .unwrap();
+        store
+            .write_resource("aliyun-sg-ssh-ip-refresh-zh", "scripts/refresh.ps1", "Write-Output ok")
+            .unwrap();
+        store
+            .create("disabled-skill", "长虹旧脚本", "# disabled")
+            .unwrap();
+        store.set_enabled("disabled-skill", false).unwrap();
+
+        let res = store.search_for_mcp(Some("长虹白名单"), false);
+        let skills = res["skills"].as_array().unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0]["name"], "aliyun-sg-ssh-ip-refresh-zh");
+        assert_eq!(skills[0]["programs"], json!(["scripts/refresh.ps1"]));
+
+        let loaded = store.get_for_mcp("aliyun-sg-ssh-ip-refresh-zh", None).unwrap();
+        assert!(loaded["content"].as_str().unwrap().contains("刷新白名单"));
+        assert_eq!(loaded["programs"], json!(["scripts/refresh.ps1"]));
+        let script = store
+            .get_for_mcp("aliyun-sg-ssh-ip-refresh-zh", Some("scripts/refresh.ps1"))
+            .unwrap();
+        assert_eq!(script["content"], "Write-Output ok");
+        assert!(store.get_for_mcp("disabled-skill", None).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

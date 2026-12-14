@@ -543,12 +543,27 @@ async fn run_task(app: &AppHandle, id: &str, cancel: &CancellationToken) -> Resu
         if round == MAX_ROUNDS - 3 {
             messages.push(json!({"role":"system","content":"本轮步骤预算即将用完，请优先核验结果并收尾；若仍受阻，明确记录已完成内容、阻碍及继续所需的信息。"}));
         }
-        crate::retention::trim_old_tool_messages(&mut messages, spill_dir.as_deref());
-        let mut body = json!({"model":cfg.model,"messages":messages,"stream":true,
-            "stream_options":{"include_usage":true},"temperature":0.3,"tools":definitions,"tool_choice":"auto"});
+        crate::retention::trim_old_tool_messages_with_budget(
+            &mut messages,
+            spill_dir.as_deref(),
+            crate::retention::trim_bytes_for_window(settings.context_window),
+        );
+        let api_messages = if settings.model_supports_vision {
+            crate::llm::agent::prepare_messages_for_api(&messages)
+        } else {
+            messages.clone()
+        };
+        let mut body = json!({"model":cfg.model,"messages":api_messages,"stream":true,
+            "stream_options":{"include_usage":true},"tools":definitions,"tool_choice":"auto"});
         if cfg.base_url.contains("deepseek") {
             body["thinking"] = json!({"type":if settings.thinking_enabled {"enabled"} else {"disabled"}});
-            if settings.thinking_enabled { body["reasoning_effort"] = json!(settings.reasoning_effort); }
+            if settings.thinking_enabled {
+                body["reasoning_effort"] = json!(settings.reasoning_effort);
+            } else {
+                body["temperature"] = json!(0.3);
+            }
+        } else {
+            body["temperature"] = json!(0.3);
         }
         crate::llm::provider_headers::sanitize_agentrouter_body(&mut body, &cfg.base_url, &cfg.model);
         let resp = client::stream_chat(&http, &cfg, &body, cancel, |_| {}, |_| {}).await?;

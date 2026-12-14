@@ -12,7 +12,7 @@ const MAX_NATIVE_IMAGES: usize = 8;
 /// 先加载足够多的历史，再由 token 预算和持久化检查点裁剪；不能用固定 30 条
 /// 代替上下文管理，否则短消息会在尚未触发摘要前静默丢失。
 const MAX_HISTORY_MESSAGES: usize = 200;
-const NATIVE_VISION_NOTICE: &str = "\n当前对话模型可以直接看图：用户附件和工具截图中的图片已嵌入消息，请直接理解画面。只要文字、想省 token 时用 ocr_image。";
+const NATIVE_VISION_NOTICE: &str = "\n当前对话模型原生支持看图：用户附件和工具截图中的图片会直接嵌入消息，请直接观察画面布局、视觉元素与文字；无需为此降级使用 OCR。";
 
 /// 单次任务的工具调用轮次初始预算。快用完时按进度续：有进展每次加
 /// EXTEND_TOOL_ROUNDS，最多到 HARD_MAX_TOOL_ROUNDS；原地打转则按时收尾。
@@ -255,10 +255,6 @@ pub async fn run_chat(
         tail.push_str("\n\n");
         tail.push_str(&peer_note);
     }
-    messages.push(json!({
-        "role": "system",
-        "content": tail,
-    }));
     // 本轮已完成的工具调用清单（名称+参数+结果摘要），中断时随内容入库，
     // 让下一轮对话能看到已收集的资料而不是从零开始
     let mut tool_log: Vec<String> = Vec::new();
@@ -312,7 +308,8 @@ pub async fn run_chat(
                 jev_workspace = plan.workspace.clone();
                 if let Some(name) = &plan.skill {
                     let description = skill_cards.iter().find(|s| &s.name == name).map(|s| s.description.as_str()).unwrap_or("");
-                    messages.push(json!({ "role": "system", "content": skill_relevance_note(name, description) }));
+                    tail.push_str("\n\n");
+                    tail.push_str(&skill_relevance_note(name, description));
                 }
                 match plan.route {
                     Some(route)
@@ -350,7 +347,8 @@ pub async fn run_chat(
             .chat_windows
             .set_session_workspace(session_id, ws.name.clone(), ws.root.clone());
         let _ = app.emit("chat-windows-changed", ());
-        messages.push(json!({ "role": "system", "content": crate::workspaces::brief(ws) }));
+        tail.push_str("\n\n");
+        tail.push_str(&crate::workspaces::brief(ws));
         // 路由精简了类别时，保证工作区与外派工具可用。
         if !routed_categories.is_empty() {
             for category in ["workspaces", "agents", "commands", "files"] {
@@ -360,6 +358,12 @@ pub async fn run_chat(
             }
         }
     }
+    // 把本轮动态上下文（时间、后台事件、推荐技能、工作区简报）合并为单条消息插在历史之后，
+    // 既保护前面历史的前缀缓存，也避免在末尾堆叠多条分散的 system 消息。
+    messages.push(json!({
+        "role": "system",
+        "content": tail,
+    }));
 
     let mut budget = BASE_TOOL_ROUNDS;
     let mut window = ProgressWindow::default();
@@ -412,7 +416,7 @@ pub async fn run_chat(
                 }));
             }
         }
-        trim_context(&app, &mut messages);
+        trim_context(&app, &mut messages, settings.context_window);
         let compacted = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -645,7 +649,7 @@ pub async fn run_chat(
                 biased;
                 _ = cancel.cancelled() => {
                     let cancelled = json!({ "status": "cancelled", "error": "用户已中断" });
-                    let content = model_tool_content(&app, &call.name, &call.id, &cancelled);
+                    let content = model_tool_content(&app, &call.name, &call.id, &cancelled, settings.context_window);
                     {
                         let state = app.state::<crate::AppState>();
                         state.db.finish_tool_call(tool_record_id, "cancelled", &content)?;
@@ -673,7 +677,7 @@ pub async fn run_chat(
             // 若工具内部因 cancel 返回了错误/状态且与外层 select 同时就绪，立即按取消收尾，不记为工具报错或继续下一轮。
             if cancel.is_cancelled() {
                 let cancelled = json!({ "status": "cancelled", "error": "用户已中断" });
-                let content = model_tool_content(&app, &call.name, &call.id, &cancelled);
+                let content = model_tool_content(&app, &call.name, &call.id, &cancelled, settings.context_window);
                 {
                     let state = app.state::<crate::AppState>();
                     let _ = state.db.finish_tool_call(tool_record_id, "cancelled", &content);
@@ -705,7 +709,7 @@ pub async fn run_chat(
             if tool_status == "error" {
                 window.failures += 1;
             }
-            let content = model_tool_content(&app, &call.name, &call.id, &result);
+            let content = model_tool_content(&app, &call.name, &call.id, &result, settings.context_window);
             {
                 let state = app.state::<crate::AppState>();
                 state
@@ -892,7 +896,6 @@ fn request_body_with_tools(
         "messages": api_messages,
         "stream": true,
         "stream_options": { "include_usage": true },
-        "temperature": 0.3,
         "tools": tool_definitions,
         "tool_choice": if allow_tools { json!("auto") } else { json!("none") },
     });
@@ -902,7 +905,10 @@ fn request_body_with_tools(
             body["reasoning_effort"] = json!(settings.reasoning_effort);
         } else {
             body["thinking"] = json!({ "type": "disabled" });
+            body["temperature"] = json!(0.3);
         }
+    } else {
+        body["temperature"] = json!(0.3);
     }
     crate::llm::provider_headers::sanitize_agentrouter_body(&mut body, &cfg.base_url, &cfg.model);
     body
@@ -976,7 +982,7 @@ async fn finalize_with_summary(
         "role": "system",
         "content": "工具调用轮次已用完。请基于已获得的信息，直接用自然语言给出阶段性回答：1) 已完成的部分；2) 卡在什么地方；3) 如果用户说「继续」，你接下来打算怎么做。不要声称完成了并未完成的步骤。严禁输出任何工具调用语法（例如 <tool_call>…</tool_call>、<｜tool▁call▁begin｜>…、<｜｜DSML｜｜tool_calls>…</｜｜DSML｜｜tool_calls>、或带 \"name\"/\"arguments\" 字段的 JSON 代码块），只能输出给用户看的自然语言。",
     }));
-    trim_context(app, &mut messages);
+    trim_context(app, &mut messages, settings.context_window);
     let body = request_body(cfg, settings, &messages, false);
     let resp = stream_filtered(http, cfg, &body, cancel, app, session_id).await;
     match resp {
@@ -1421,44 +1427,104 @@ pub(crate) fn visible_assistant_content(content: &str) -> String {
     text
 }
 
-fn model_tool_content(app: &AppHandle, name: &str, call_id: &str, result: &Value) -> String {
+fn model_tool_content(
+    app: &AppHandle,
+    name: &str,
+    call_id: &str,
+    result: &Value,
+    context_window: usize,
+) -> String {
     let dir = crate::tempfs::tool_spill_dir(app).ok();
     crate::retention::bound_and_spill(
         dir.as_deref(),
         name,
         call_id,
         &result.to_string(),
-        crate::retention::FRESH,
+        crate::retention::fresh_for_window(context_window),
     )
 }
 
 /// 对话过长时压缩较早的工具结果：保留头尾，全文落到 temp/tool-spills。
-fn trim_context(app: &AppHandle, messages: &mut [Value]) {
-    // 先折叠被更新观察取代的旧结果（按内容是否过时），再按长度压缩剩下的较早结果。
-    let folded = crate::retention::fold_superseded(messages, crate::retention::FOLD_MIN_BATCH_CHARS);
+fn trim_context(app: &AppHandle, messages: &mut [Value], context_window: usize) {
+    // 先折叠被更新观察取代的旧结果（按内容是否过时），再按窗口预算压缩剩下的较早结果。
+    let folded = crate::retention::fold_superseded(
+        messages,
+        crate::retention::fold_min_batch_for_window(context_window),
+    );
     if folded > 0 {
         log::info!("折叠了 {folded} 条被更新观察取代的旧工具结果");
     }
     let dir = crate::tempfs::tool_spill_dir(app).ok();
-    crate::retention::trim_old_tool_messages(messages, dir.as_deref());
+    crate::retention::trim_old_tool_messages_with_budget(
+        messages,
+        dir.as_deref(),
+        crate::retention::trim_bytes_for_window(context_window),
+    );
 }
 
 /// 主模型能看图时，把用户附件和工具截图编成 OpenAI 兼容的 image_url 块。
 /// 历史仍以纯文本入库；只在发给接口前展开，避免摘要/裁剪被 base64 撑爆。
+/// 超过 MAX_NATIVE_IMAGES 时优先保留最新出现的图片（逆序选满名额），避免长会话后期新截图被静默丢弃。
 pub(crate) fn prepare_messages_for_api(messages: &[Value]) -> Vec<Value> {
-    let mut out = Vec::with_capacity(messages.len() + 4);
-    let mut embedded = 0usize;
+    let mut selected: std::collections::HashMap<(usize, String), Value> =
+        std::collections::HashMap::new();
     let mut seen: HashSet<String> = HashSet::new();
+
+    // 第一遍：从最新消息往前收集最多 MAX_NATIVE_IMAGES 张唯一且可编码的图片。
+    'scan: for (idx, m) in messages.iter().enumerate().rev() {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "user" {
+            let Some(content) = m.get("content").and_then(Value::as_str) else {
+                continue;
+            };
+            for path in crate::llm::models::image_paths_in_user_text(content)
+                .into_iter()
+                .rev()
+            {
+                if selected.len() >= MAX_NATIVE_IMAGES {
+                    break 'scan;
+                }
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                if let Some(part) = encode_image_part(&path) {
+                    selected.insert((idx, path), part);
+                } else {
+                    seen.remove(&path);
+                }
+            }
+        } else if role == "tool" {
+            if selected.len() >= MAX_NATIVE_IMAGES {
+                break 'scan;
+            }
+            let Some(path) = crate::llm::models::image_path_from_tool_content(
+                m.get("content").unwrap_or(&Value::Null),
+            ) else {
+                continue;
+            };
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            if let Some(part) = encode_image_part(&path) {
+                selected.insert((idx, path), part);
+            } else {
+                seen.remove(&path);
+            }
+        }
+    }
+
+    // 第二遍：按原顺序输出消息，只把选中的最新图片嵌入对应位置。
+    let mut out = Vec::with_capacity(messages.len() + 4);
     // 同一轮可能并行调用多个工具：assistant 的 tool_calls 后面必须连续跟完所有 tool 结果，
     // 截图生成的图片消息要等这一串 tool 结果结束后再插入，否则接口返回 400。
     let mut pending: Vec<Value> = Vec::new();
-    for m in messages {
+    for (idx, m) in messages.iter().enumerate() {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
         if role != "tool" {
             out.append(&mut pending);
         }
         if role == "user" {
-            out.push(expand_user_message(m, &mut embedded, &mut seen));
+            out.push(expand_user_message(idx, m, &mut selected));
             continue;
         }
         out.push(m.clone());
@@ -1470,21 +1536,19 @@ pub(crate) fn prepare_messages_for_api(messages: &[Value]) -> Vec<Value> {
         ) else {
             continue;
         };
-        if embedded >= MAX_NATIVE_IMAGES || !seen.insert(path.clone()) {
-            continue;
-        }
-        if let Some(img) = native_image_user_message(&path) {
-            embedded += 1;
-            pending.push(img);
-        } else {
-            seen.remove(&path);
+        if let Some(part) = selected.remove(&(idx, path.clone())) {
+            pending.push(native_image_user_message_from_part(&path, part));
         }
     }
     out.append(&mut pending);
     out
 }
 
-fn expand_user_message(msg: &Value, embedded: &mut usize, seen: &mut HashSet<String>) -> Value {
+fn expand_user_message(
+    idx: usize,
+    msg: &Value,
+    selected: &mut std::collections::HashMap<(usize, String), Value>,
+) -> Value {
     let Some(content) = msg.get("content").and_then(Value::as_str) else {
         return msg.clone();
     };
@@ -1494,14 +1558,8 @@ fn expand_user_message(msg: &Value, embedded: &mut usize, seen: &mut HashSet<Str
     }
     let mut parts = vec![json!({ "type": "text", "text": content })];
     for path in paths {
-        if *embedded >= MAX_NATIVE_IMAGES || !seen.insert(path.clone()) {
-            continue;
-        }
-        if let Some(part) = encode_image_part(&path) {
+        if let Some(part) = selected.remove(&(idx, path)) {
             parts.push(part);
-            *embedded += 1;
-        } else {
-            seen.remove(&path);
         }
     }
     if parts.len() == 1 {
@@ -1524,15 +1582,14 @@ fn encode_image_part(path: &str) -> Option<Value> {
     }))
 }
 
-fn native_image_user_message(path: &str) -> Option<Value> {
-    let part = encode_image_part(path)?;
-    Some(json!({
+fn native_image_user_message_from_part(path: &str, part: Value) -> Value {
+    json!({
         "role": "user",
         "content": [
             { "type": "text", "text": format!("（系统附上图片，请直接查看）\n{path}") },
             part
         ]
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -1676,9 +1733,7 @@ mod tests {
             desktop_path: String::new(),
             thinking_enabled: false,
             reasoning_effort: "low".into(),
-            vision_base_url: String::new(),
-            vision_api_key: String::new(),
-            vision_model: String::new(), read_image_enabled: true,
+            read_image_enabled: true,
             subagent_thinking_enabled: false,
             subagent_reasoning_effort: "low".into(),
             subagent_model: String::new(),
@@ -1744,9 +1799,7 @@ mod tests {
             desktop_path: String::new(),
             thinking_enabled: false,
             reasoning_effort: "low".into(),
-            vision_base_url: String::new(),
-            vision_api_key: String::new(),
-            vision_model: String::new(), read_image_enabled: true,
+            read_image_enabled: true,
             subagent_thinking_enabled: false,
             subagent_reasoning_effort: "low".into(),
             subagent_model: String::new(),
@@ -1895,6 +1948,34 @@ mod tests {
         assert_eq!(roles, ["assistant", "tool", "tool", "user"]);
         let _ = std::fs::remove_file(&user_img);
         let _ = std::fs::remove_file(&shot_img);
+    }
+
+    #[test]
+    fn prepare_messages_keeps_most_recent_native_images() {
+        let tmp = std::env::temp_dir();
+        let mut files = Vec::new();
+        let mut msgs = Vec::new();
+        for i in 0..10 {
+            let p = tmp.join(format!("sg-recent-img-{}-{i}.png", uuid::Uuid::new_v4()));
+            std::fs::write(&p, [137u8, 80, 78, 71, i as u8]).unwrap();
+            let s = p.to_string_lossy().replace('\\', "/");
+            msgs.push(json!({"role": "tool", "tool_call_id": format!("t{i}"), "content": json!({"path": s, "native_image": true}).to_string()}));
+            msgs.push(json!({"role": "assistant", "content": format!("ok {i}")}));
+            files.push((p, s));
+        }
+        let expanded = prepare_messages_for_api(&msgs);
+        let attached: Vec<String> = expanded
+            .iter()
+            .filter(|m| m["role"] == "user" && m["content"].is_array())
+            .filter_map(|m| m["content"][0]["text"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(attached.len(), MAX_NATIVE_IMAGES);
+        assert!(!attached.iter().any(|t| t.contains(&files[0].1)));
+        assert!(!attached.iter().any(|t| t.contains(&files[1].1)));
+        assert!(attached.last().unwrap().contains(&files[9].1));
+        for (p, _) in files {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[test]

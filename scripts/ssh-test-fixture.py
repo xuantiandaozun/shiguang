@@ -16,12 +16,19 @@ import time
 
 sys.path.insert(0, str(Path(os.environ["APPDATA"]) / "com.deskhelper.win/temp/ssh-test-python"))
 import paramiko
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 root = Path(sys.argv[1]).resolve()
 root.mkdir(parents=True, exist_ok=True)
 host_key = paramiko.RSAKey.generate(2048)
 client_key = paramiko.RSAKey.generate(2048)
 client_key.write_private_key_file(str(root / "client.pem"))
+ed_path = root / "测试密钥"
+ed_path.write_bytes(Ed25519PrivateKey.generate().private_bytes(
+    serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption()
+))
+ed_key = paramiko.Ed25519Key.from_private_key_file(str(ed_path))
 
 
 class SSH(paramiko.ServerInterface):
@@ -29,7 +36,7 @@ class SSH(paramiko.ServerInterface):
         return paramiko.AUTH_SUCCESSFUL if (username, password) == ("fixture", "fixture-password") else paramiko.AUTH_FAILED
 
     def check_auth_publickey(self, username, key):
-        return paramiko.AUTH_SUCCESSFUL if username == "fixture" and key == client_key else paramiko.AUTH_FAILED
+        return paramiko.AUTH_SUCCESSFUL if username == "fixture" and key in (client_key, ed_key) else paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
         return "password,publickey"

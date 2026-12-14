@@ -22,8 +22,8 @@ pub fn definitions() -> Vec<Value> {
         ("sftp_download", "下载文件或目录到本机绝对路径（目录目标为根目录）；拒绝符号链接，默认拒绝覆盖。返回 task_id；大文件传输默认后台异步跑完后自动通知。", json!({"server_id":s(),"local_path":s(),"remote_path":s(),"overwrite":{"type":"boolean"},"notify":{"type":"boolean","description":"默认 true：完成后自动发【后台通知】"}}), vec!["server_id","local_path","remote_path"]),
         ("list_remote_tasks", "列出远程命令及传输任务，不返回命令正文。", json!({}), vec![]),
         ("get_remote_task", "查询任务、传输字节数及日志尾部。output_offset 可按字节读取日志，返回 next_offset；日志可能包含敏感命令输出。", json!({"task_id":s(),"output_offset":{"type":"integer","minimum":0}}), vec!["task_id"]),
-        ("wait_remote_task", "挂起等待原任务，最长 60 秒；耗时较长的远程任务可设 mode=notify 转为后台异步运行、完成后自动通知，不阻塞聊天。", json!({"task_id":s(),"timeout_seconds":{"type":"integer","minimum":1,"maximum":60},"output_offset":{"type":"integer","minimum":0},"mode":{"type":"string","enum":["wait","notify"],"description":"wait（默认）：短暂挂起等待；notify：立即返回，完成后自动发【后台通知】"}}), vec!["task_id"]),
-        ("cancel_remote_task", "取消本地等待或传输并断开 SSH；远程命令可能仍运行，需核实实际状态。", json!({"task_id":s()}), vec!["task_id"]),
+        ("wait_remote_task", "等待原远程任务，默认 25 秒（最长 300 秒），期间支持进度汇报；仍为 running 时复用原 task_id 继续等待即可，勿重复执行或重传；如需主动中止并断开 SSH/SFTP，调用 cancel_remote_task。", json!({"task_id":s(),"timeout_seconds":{"type":"integer","minimum":1,"maximum":300},"output_offset":{"type":"integer","minimum":0}}), vec!["task_id"]),
+        ("cancel_remote_task", "主动中止等待或传输并立即断开 SSH/SFTP 连接；远程命令可能仍运行，需核实实际状态。", json!({"task_id":s()}), vec!["task_id"]),
     ];
     entries.into_iter().map(|(name,description,properties,required)| json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})).collect()
 }
