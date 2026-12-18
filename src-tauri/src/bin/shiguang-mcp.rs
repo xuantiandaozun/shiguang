@@ -1,4 +1,6 @@
 //! Stdio MCP entry point for Codex and Cursor. The desktop app owns all task execution.
+#[path = "../mcp_control.rs"]
+mod control;
 #[path = "../server_tools.rs"]
 mod server_tools;
 use anyhow::{anyhow, Result};
@@ -219,7 +221,7 @@ async fn handle(req: &Value, ctx: RequestContext) -> Result<Value> {
             "protocolVersion":"2025-11-25",
             "capabilities":{"tools":{}},
             "serverInfo":{"name":"shiguang-delegation","version":env!("CARGO_PKG_VERSION")},
-            "instructions":"服务器操作直接使用 list_servers/ssh_exec/sftp_* 等工具，不需要委托模型；ssh_exec/sftp_upload/sftp_download 在拾光后台保持长连接与自动保活（SFTP 断线可自动续传）并返回 task_id，用 wait_remote_task 等待（返回 running 表示仍在后台运行，复用原 task_id 继续等待即可，勿重复执行或重传）；需要主动中止或断开连接时调用 cancel_remote_task。已有密码不会自动返回；首次信任主机指纹需在拾光服务器页确认；取消或断线后远程命令可能继续，先核实状态再操作。拾光技能（Skills）仅在用户明确要求调用、查询或使用拾光 skill/技能时按需触发（普通任务不要主动扫描）：先用 list_shiguang_skills（可带 query 关键词）查询，再用 get_shiguang_skill 读取完整说明和脚本清单；包含脚本的技能可直接用 run_shiguang_skill_program 执行；需要拾光内置浏览器或桌面自动化能力时再使用 delegate_to_shiguang 并注明该技能名。新目标才使用 delegate_to_shiguang，goal 必须明确对象、环境、验收标准、输出绝对路径和范围；复杂任务约定少量关键节点并用 wait_shiguang_delegation/reply/resume 跟进原 id。"
+            "instructions":"网页和桌面软件默认直接操控：由 MCP 客户端调用 browser_* 或 desktop_*，观察结果并决定下一步，无需创建委托。用户明确指定直接操作或委托时遵从用户，不擅自切换。委托时用 delegate_to_shiguang 让拾光自主执行。两种方式可并行处理独立目标，勿争用同一页面、窗口或输入焦点；操作前核实授权和目标，结果不明先核实，勿重复提交。服务器操作直接使用 list_servers/ssh_exec/sftp_* 等工具，不需要委托模型；ssh_exec/sftp_upload/sftp_download 在拾光后台保持长连接与自动保活（SFTP 断线可自动续传）并返回 task_id，用 wait_remote_task 等待（返回 running 表示仍在后台运行，复用原 task_id 继续等待即可，勿重复执行或重传）；需要主动中止或断开连接时调用 cancel_remote_task。已有密码不会自动返回；首次连接自动记住主机指纹，无需人工确认；指纹变化且未允许自动连接时才需在服务器页核对；取消或断线后远程命令可能继续，先核实状态再操作。拾光技能（Skills）仅在用户明确要求调用、查询或使用拾光 skill/技能时按需触发（普通任务不要主动扫描）：先用 list_shiguang_skills（可带 query 关键词）查询，再用 get_shiguang_skill 读取完整说明和脚本清单；包含脚本的技能可直接用 run_shiguang_skill_program 执行；技能涉及网页或桌面时同样优先直接操控。新目标才使用 delegate_to_shiguang，goal 必须明确对象、环境、验收标准、输出绝对路径和范围；复杂任务约定少量关键节点并用 wait_shiguang_delegation/reply/resume 跟进原 id。"
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools":tool_list().await})),
@@ -229,6 +231,7 @@ async fn handle(req: &Value, ctx: RequestContext) -> Result<Value> {
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let output = call(name, args, ctx).await;
             match output {
+                Ok(data) if control::plugin(name).is_some() => control_result(data),
                 Ok(data) => {
                     let data = with_continuation(data);
                     Ok(json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":{"data":data}}))
@@ -252,8 +255,34 @@ async fn server_tool_definitions() -> Vec<Value> {
     }
 }
 
+fn control_result(mut response: Value) -> Result<Value> {
+    // Page content can itself contain id/status/error. Never interpret it as a task.
+    let data = response.get_mut("data").ok_or_else(|| anyhow!("拾光未返回直接操控结果，请核对桌面端版本"))?.take();
+    let mut content = vec![json!({"type":"text", "text":data.to_string()})];
+    if response["png"].is_string() {
+        content.push(json!({"type":"image", "mimeType":"image/png", "data":response["png"].take()}));
+    }
+    Ok(json!({"content":content, "structuredContent":{"data":data}}))
+}
+
+async fn control_tool_definitions() -> Vec<Value> {
+    if let Ok(mut live) = bridge(json!({"action":"control_tool_definitions"})).await {
+        if let Value::Array(tools) = live["tools"].take() {
+            return tools;
+        }
+    }
+    // Clients may cache tools/list before the desktop app starts. Execution always
+    // checks the live plugin and enabled registry again, even for cached schemas.
+    [include_str!("../../plugins/browser/tools.json"), include_str!("../../plugins/desktop/tools.json")]
+        .into_iter()
+        .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).expect("invalid control plugin tools.json"))
+        .filter_map(|tool| control::definition(&tool))
+        .collect()
+}
+
 async fn tool_list() -> Vec<Value> {
-    let mut tools = delegation_tools();
+    let mut tools = control_tool_definitions().await;
+    tools.extend(delegation_tools());
     tools.extend(skill_tools());
     tools.extend(server_tool_definitions().await);
     tools
@@ -261,7 +290,7 @@ async fn tool_list() -> Vec<Value> {
 
 fn delegation_tools() -> Vec<Value> {
     vec![
-        json!({"name":"delegate_to_shiguang","description":"为新目标创建精准委托。goal 写清对象/环境、必要上下文、允许与排除范围、完成标准、产出绝对路径及关键节点。缺项先由委托方补齐，不让拾光主动搜源码/全盘找文件。约定节点要求 report_checkpoint 回传证据并暂停审核。已有任务用原 id reply/resume 继续。","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"goal":{"type":"string"},"origin":{"type":"string"}},"required":["goal"]}}),
+        json!({"name":"delegate_to_shiguang","description":"用户指定委托或需要拾光自主执行时，为新目标创建精准委托。网页/桌面默认直接用 browser_* / desktop_*，不必委托。goal 写清对象/环境、必要上下文、允许与排除范围、完成标准、产出绝对路径及关键节点。缺项先由委托方补齐，不让拾光主动搜源码/全盘找文件。约定节点要求 report_checkpoint 回传证据并暂停审核。已有任务用原 id reply/resume 继续。","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"goal":{"type":"string"},"origin":{"type":"string"}},"required":["goal"]}}),
         json!({"name":"wait_shiguang_delegation","description":"挂起等待关键节点、问题或结果，返回任务状态及 checkpoint，不重复返回完整历史。waiting_peer 时审核结果/证据/下一步，用 reply 批准限定阶段或及时纠偏；常规阶段自主执行，不逐次监控。running 超时继续等待，勿新建。","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":180}},"required":["id"]}}),
         json!({"name":"get_shiguang_delegation","description":"读取一项委托的状态及完整交流记录。","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}),
         json!({"name":"list_shiguang_delegations","description":"列出拾光中的委托任务。","inputSchema":{"type":"object","properties":{}}}),
@@ -478,6 +507,10 @@ async fn wait_remote_task(args: Value, mut ctx: RequestContext) -> Result<Value>
 }
 
 async fn call(name: &str, args: Value, mut ctx: RequestContext) -> Result<Value> {
+    if control::plugin(name).is_some() {
+        if ctx.is_cancelled() { return Err(anyhow!("直接操控已取消")); }
+        return bridge(json!({"action":"control_tool", "name":name, "arguments":args})).await;
+    }
     if name == "wait_remote_task" {
         return wait_remote_task(args, ctx).await;
     }

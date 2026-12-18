@@ -30,7 +30,7 @@
   {
     "name": "create_server",
     "label": "新增服务器",
-    "description": "新增本地 SSH 连接。secret 为密码或私钥口令。首次连接需要用户在拾光服务器页核对并信任指纹。",
+    "description": "新增本地 SSH 连接。secret 为密码或私钥口令。首次连接自动记住主机指纹，无需人工确认。",
     "parameters": {
       "additionalProperties": false,
       "properties": {
@@ -90,7 +90,7 @@
   {
     "name": "update_server",
     "label": "修改服务器",
-    "description": "修改本地连接，仅更新提供的字段。修改地址、端口会清除指纹信任。",
+    "description": "修改本地连接，仅更新提供的字段。修改地址或端口会重置指纹，不能沿用已保存的登录密码，请同时提供新 secret。",
     "parameters": {
       "additionalProperties": false,
       "properties": {
@@ -166,7 +166,7 @@
   {
     "name": "test_server_connection",
     "label": "测试连接",
-    "description": "检查 SSH 主机指纹；未信任时不发送凭据，返回待确认的指纹。已信任则测试登录。",
+    "description": "测试 SSH 登录，首次自动记住主机指纹。指纹变化且未允许自动连接时返回 needs_trust，不发送凭据。",
     "parameters": {
       "additionalProperties": false,
       "properties": {

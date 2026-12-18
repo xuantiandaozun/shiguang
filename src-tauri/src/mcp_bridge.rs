@@ -1,4 +1,6 @@
 //! Loopback bridge used by the stdio MCP sidecar. The random token is stored in the user's app data.
+#[path = "mcp_control.rs"]
+mod control;
 use serde_json::{json, Value};
 use std::path::Path;
 use tauri::{AppHandle, Manager};
@@ -77,7 +79,68 @@ async fn handle(mut socket: TcpStream, app: AppHandle, token: &str) -> anyhow::R
     Ok(())
 }
 
+fn control_tools(app: &AppHandle, requested: Option<&str>) -> anyhow::Result<Vec<Value>> {
+    let state = app.state::<crate::AppState>();
+    let snapshot = crate::plugins::snapshot();
+    let mut tools = Vec::new();
+    for entry in state.db.enabled_tool_registry()? {
+        if requested.is_some_and(|name| name != entry.name) { continue; }
+        let Some(owner) = control::plugin(&entry.name) else { continue };
+        let Some(spec) = snapshot.tool(&entry.name) else { continue };
+        if spec.plugin != owner || !snapshot.plugin(owner).is_some_and(|p| p.builtin)
+            || spec.executor_kind() != "builtin" || entry.executor_kind != "builtin"
+            || snapshot.retired_message(&entry.name).is_some()
+            || !crate::llm::tools::tool_condition_met(&state.db, &entry.name) {
+            continue;
+        }
+        let definition = if entry.revision <= 1 { &spec.definition } else { &entry.definition };
+        if definition["function"]["name"] == entry.name {
+            tools.extend(control::definition(&definition["function"]));
+        }
+    }
+    Ok(tools)
+}
+
+fn screenshot_png(app: &AppHandle, name: &str, data: &Value) -> anyhow::Result<String> {
+    use base64::Engine as _;
+    let (dir, path) = match name {
+        "browser_screenshot" => (app.path().app_data_dir()?.join("screenshots"), &data["saved"]),
+        "desktop_screenshot" => (crate::tempfs::ensure_temp_dir(app)?.join("desktop"), &data["path"]),
+        _ => anyhow::bail!("不是截图工具"),
+    };
+    // Never turn an arbitrary path in a tool/hook result into an MCP attachment.
+    let path = Path::new(path.as_str().unwrap_or_default()).canonicalize()?;
+    anyhow::ensure!(path.parent() == Some(dir.canonicalize()?.as_path()) && path.extension().is_some_and(|e| e == "png"), "截图路径无效");
+    let bytes = std::fs::read(path)?;
+    anyhow::ensure!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "截图格式无效");
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 async fn dispatch(app: &AppHandle, r: &Value) -> anyhow::Result<Value> {
+    match r["action"].as_str() {
+        Some("control_tool_definitions") => return Ok(json!({"tools": control_tools(app, None)?})),
+        Some("control_tool") => {
+            let name = r["name"].as_str().unwrap_or_default();
+            anyhow::ensure!(!control_tools(app, Some(name))?.is_empty(), "直接操控工具未启用或不在允许范围：{name}");
+            anyhow::ensure!(r["arguments"].is_object(), "工具参数必须是对象");
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut data = crate::llm::tools::execute(app, name, &r["arguments"], &cancel, 0).await?;
+            let mut image = None;
+            if matches!(name, "browser_screenshot" | "desktop_screenshot") {
+                let png = screenshot_png(app, name, &data);
+                if let Some(obj) = data.as_object_mut() {
+                    obj.remove("hint");
+                    obj.remove("native_image");
+                    match png {
+                        Ok(value) => image = Some(value),
+                        Err(e) => { obj.insert("image_error".into(), json!(e.to_string())); }
+                    }
+                }
+            }
+            return Ok(json!({"data":data,"png":image}));
+        }
+        _ => {}
+    }
     if r.get("action").and_then(Value::as_str) == Some("server_tool_definitions") {
         // 以 MCP 格式返回 servers 插件当前的工具定义，并对仅桌面聊天有效的参数文案做适配。
         let snapshot = crate::plugins::snapshot();

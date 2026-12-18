@@ -385,7 +385,7 @@ impl SkillStore {
             "count": items.len(),
             "query": trimmed,
             "skills": items,
-            "hint": "匹配到目标技能后，调用 get_shiguang_skill(name) 读取完整说明和脚本清单；若技能包含脚本程序，调用 run_shiguang_skill_program 执行；若依赖拾光内置浏览器或桌面自动化，调用 delegate_to_shiguang 委托并注明使用该技能。",
+            "hint": "匹配到目标技能后，调用 get_shiguang_skill(name) 读取完整说明和脚本清单；若技能包含脚本程序，调用 run_shiguang_skill_program 执行；网页或桌面操作默认直接使用 browser_* / desktop_*；用户指定委托时用 delegate_to_shiguang 并注明该技能。",
         })
     }
 
@@ -423,7 +423,7 @@ impl SkillStore {
             "content": wrap_skill_content(name, &content),
             "resources": resources,
             "programs": programs,
-            "note": "若技能正文中提到 run_skill_program，请直接调用 MCP 工具 run_shiguang_skill_program 执行；若提到 skill_resource 读取附属文件，请调用 get_shiguang_skill(name, resource_path)；若需要拾光内置浏览器或桌面自动化能力，请用 delegate_to_shiguang 委托并明确注明使用该技能。",
+            "note": "若技能正文中提到 run_skill_program，请直接调用 MCP 工具 run_shiguang_skill_program 执行；若提到 skill_resource 读取附属文件，请调用 get_shiguang_skill(name, resource_path)；网页或桌面操作默认直接使用 browser_* / desktop_*；用户指定委托时用 delegate_to_shiguang 并注明该技能。",
         }))
     }
 

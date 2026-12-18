@@ -44,8 +44,17 @@ pub struct Server {
     pub auth: String,
     pub private_key: String,
     pub fingerprint: Option<String>,
+    pub allow_host_key_changes: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<i64>,
+}
+impl Server {
+    // First use pins the key under the config lock, before sending credentials.
+    fn accepts_host_key(&self, fp: &str) -> bool {
+        !fp.is_empty() && self.fingerprint.as_deref().is_none_or(|pin| {
+            pin == fp || self.allow_host_key_changes
+        })
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RemoteTask {
@@ -346,7 +355,13 @@ impl ServerHub {
     }
 
     pub(crate) fn import_from_sync(&self, server: &Server, secret: Option<&str>) -> Result<()> {
-        self.save_with_secret(server, secret)
+        let _guard = self.config.lock().unwrap();
+        let mut incoming = server.clone();
+        // A desktop exception is local to this machine and endpoint.
+        incoming.allow_host_key_changes = self.get(&server.id).is_ok_and(|local| {
+            local.host == server.host && local.port == server.port && local.allow_host_key_changes
+        });
+        self.save_with_secret(&incoming, secret)
     }
 
     pub(crate) fn delete_from_sync(&self, id: &str) -> Result<()> {
@@ -618,14 +633,26 @@ fn authenticate_key(session: &Session, server: &Server, password: &str) -> Resul
 }
 
 fn authenticate(hub: &ServerHub, session: &Session, server: &Server, fp: &str) -> Result<()> {
-    if server.fingerprint.as_deref() != Some(fp) {
+    if !server.accepts_host_key(fp) {
         bail!("服务器指纹未信任或已变化：{fp}。请在拾光服务器页核对指纹后信任，尚未发送凭据。");
     }
     let password = {
         let _guard = hub.config.lock().unwrap();
-        let current = hub.get(&server.id)?;
-        if serde_json::to_value(&current)? != serde_json::to_value(server)? {
+        let mut current = hub.get(&server.id)?;
+        // Concurrent first connects and reconnects can hold an unpinned snapshot.
+        let mut snapshot = server.clone();
+        if snapshot.fingerprint.is_none() {
+            snapshot.fingerprint.clone_from(&current.fingerprint);
+        }
+        if serde_json::to_value(&current)? != serde_json::to_value(&snapshot)? {
             bail!("连接配置已变化，请重新操作");
+        }
+        if !current.accepts_host_key(fp) {
+            bail!("服务器指纹已变化：{fp}，请重新测试连接，尚未发送凭据。");
+        }
+        if current.fingerprint.is_none() {
+            current.fingerprint = Some(fp.to_owned());
+            hub.save(&current)?;
         }
         hub.secret(&server.id)?
     };
@@ -717,6 +744,16 @@ pub async fn dispatch_in_session(
     args: &Value,
     session_id: i64,
 ) -> Result<Value> {
+    dispatch_inner(app, name, args, session_id, false).await
+}
+
+async fn dispatch_inner(
+    app: &tauri::AppHandle,
+    name: &str,
+    args: &Value,
+    session_id: i64,
+    desktop: bool,
+) -> Result<Value> {
     let state = app.state::<crate::AppState>();
     let hub = &state.servers;
     match name {
@@ -757,7 +794,19 @@ pub async fn dispatch_in_session(
             updated.tags = normalize_tags(updated.tags);
             validate(&updated)?;
             if updated.host != old.host || updated.port != old.port {
+                // Auto-pinning must not let a tool redirect a saved password to another host.
+                if !desktop && !is_new && updated.auth == "password" && old.auth == "password"
+                    && args.get("secret").is_none() && !hub.secret(&old.id)?.is_empty()
+                {
+                    bail!("修改地址或端口时请提供新主机的 secret，不能自动沿用原主机密码");
+                }
                 updated.fingerprint = None;
+                updated.allow_host_key_changes = false;
+            }
+            if desktop && (is_new || (updated.host == old.host && updated.port == old.port)) {
+                if let Some(allow) = args.get("allow_host_key_changes").and_then(Value::as_bool) {
+                    updated.allow_host_key_changes = allow;
+                }
             }
             // Credentials and connection metadata commit together.
             let secret = if let Some(value) = args.get("secret") {
@@ -800,7 +849,15 @@ pub async fn dispatch_in_session(
         "test_server_connection" => {
             let s = hub.get(required(args, "server_id")?)?;
             let app = app.clone();
-            tokio::task::spawn_blocking(move || { let state = app.state::<crate::AppState>(); let (session, _, fp) = handshake(&s)?; if s.fingerprint.as_deref() != Some(&fp) { return Ok(json!({"status":"needs_trust","fingerprint":fp,"previous_fingerprint":s.fingerprint})); } authenticate(&state.servers,&session,&s,&fp)?; Ok(json!({"status":"connected","fingerprint":fp})) }).await?
+            tokio::task::spawn_blocking(move || {
+                let state = app.state::<crate::AppState>();
+                let (session, _, fp) = handshake(&s)?;
+                if !s.accepts_host_key(&fp) {
+                    return Ok(json!({"status":"needs_trust","fingerprint":fp,"previous_fingerprint":s.fingerprint}));
+                }
+                authenticate(&state.servers, &session, &s, &fp)?;
+                Ok(json!({"status":"connected","fingerprint":fp,"fingerprint_changed":s.fingerprint.as_ref().is_some_and(|pin| pin != &fp)}))
+            }).await?
         }
         "sftp_list" | "sftp_stat" => {
             let s = hub.get(required(args, "server_id")?)?;
@@ -975,9 +1032,6 @@ fn start(app: &tauri::AppHandle, kind: &str, args: &Value, session_id: i64) -> R
     let hub = &state.servers;
     let _guard = hub.config.lock().unwrap();
     let server = hub.get(required(args, "server_id")?)?;
-    if server.fingerprint.is_none() {
-        bail!("请先测试连接并在服务器页信任主机指纹");
-    }
     if kind == "ssh_exec" {
         required(args, "command")?;
     } else {
@@ -1710,11 +1764,11 @@ pub async fn server_action(
     name: String,
     args: Value,
 ) -> std::result::Result<Value, String> {
-    dispatch(&app, &name, &args)
+    dispatch_inner(&app, &name, &args, 0, true)
         .await
         .map_err(|e| format!("{e:#}"))
 }
-// Trust can only be changed from the desktop, never by an AI/MCP tool.
+// Only the desktop can replace an existing pin.
 #[tauri::command]
 pub async fn trust_server_host(
     app: tauri::AppHandle,
@@ -1833,20 +1887,27 @@ mod tests {
             port: fixture["port"].as_u64().unwrap() as u16,
             username: "fixture".into(),
             auth: "password".into(),
-            fingerprint: Some(fixture["fingerprint"].as_str().unwrap().into()),
+            fingerprint: None,
             ..Default::default()
         };
         hub.save(&server).unwrap();
         hub.set_secret("fixture", "fixture-password").unwrap();
         let (session, _, fp) = handshake(&server).unwrap();
-        assert_eq!(fp, server.fingerprint.clone().unwrap());
+        assert_eq!(fp, fixture["fingerprint"].as_str().unwrap());
         authenticate(&hub, &session, &server, &fp).unwrap();
+        assert!(authenticate(&hub, &session, &server, "SHA256:other").is_err());
+        server = hub.get(&server.id).unwrap();
+        assert_eq!(server.fingerprint.as_deref(), Some(fp.as_str()));
         drop(session);
         let mut wrong = server.clone();
         wrong.fingerprint = Some("SHA256:wrong".into());
         let (session, _, fp) = handshake(&wrong).unwrap();
         assert!(authenticate(&hub, &session, &wrong, &fp).is_err());
+        wrong.allow_host_key_changes = true;
+        hub.save(&wrong).unwrap();
+        authenticate(&hub, &session, &wrong, &fp).unwrap();
         drop(session);
+        hub.save(&server).unwrap();
         fn job(
             hub: &ServerHub,
             s: &Server,

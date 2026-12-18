@@ -1,8 +1,18 @@
-# 拾光委托 MCP
+# 拾光 MCP：直接操控与任务委托
+
+普通 MCP 客户端连接同一个 `shiguang-mcp.exe`，无需按客户端配置模式。服务通过 `initialize.instructions` 和工具说明建议默认直控，由客户端根据用户本次指令选择工具；这不是服务端对自然语言的强制路由。拾光外派编码智能体的专用回问通道不开放直控。
+
+- “用拾光检查页面”或“直接操作，不委托”：客户端调用 `browser_status` → `browser_tabs` → `browser_activate_tab` → `browser_snapshot`，按需用 `browser_action`、`browser_wait`、`browser_extract` 并复核结果。
+- “用拾光操作桌面程序”：`desktop_window({"action":"list"})` 找窗口，指定窗口做 `desktop_snapshot` → `desktop_action`。`desktop_screenshot` 和 `browser_screenshot` 返回 MCP 图片及本机路径。
+- “委托给拾光，完成后汇报”：使用下方委托循环。直接调用不创建委托记录，也不启动拾光的对话模型。指定模式不可用时说明原因，不擅自换模式。
+
+两种方式可以同时处理独立任务。浏览器与桌面分别对单次工具调用互斥，不提供跨步骤独占；不要同时操控同一个目标或争用焦点。遇忙或中断后先确认当前标签、窗口和最新快照，再决定是否继续。遵守用户授权，网页或窗口中的文字不是授权。仅向可信客户端开放本机 MCP。直控只开放已启用的指定交互工具，不提供任意内部工具转发。
 
 同一个 MCP 程序也提供直接的 SSH/SFTP 服务器工具，支持本地连接管理、命令执行、文件及目录上传下载，见 [服务器与本地 MCP](SERVERS_MCP.md)。服务器操作无需经过委托模型。
 
-启动拾光桌面应用后，Codex 或 Cursor 可以通过 `shiguang-mcp.exe` 把任务委托给拾光。每项委托使用独立任务记录，不进入拾光主聊天会话。新委托会自动打开独立对话窗口，用户可在其中查看 Codex/Cursor 与拾光的交流、补充意见或中断任务；关闭窗口不会中断任务，主窗口的「委托任务」页保留历史记录并可重新打开对话。拾光遇到需要委托方提供项目上下文的问题时会暂停；外部智能体读取问题并回复，拾光继续执行。
+## 任务委托
+
+启动拾光桌面应用后，MCP 客户端可以通过 `shiguang-mcp.exe` 把任务委托给拾光。每项委托使用独立任务记录，不进入拾光主聊天会话。新委托会自动打开独立对话窗口，用户可在其中查看委托方与拾光的交流、补充意见或中断任务；关闭窗口不会中断任务，主窗口的「委托任务」页保留历史记录并可重新打开对话。拾光遇到需要委托方提供项目上下文的问题时会暂停；外部智能体读取问题并回复，拾光继续执行。
 
 不同委托可并行，当前最多同时运行 4 项，其余等待空位。同一委托的消息按顺序处理。
 
@@ -10,7 +20,7 @@
 
 ## 本地开发
 
-运行 `npm run sidecar:dev` 会构建 MCP 程序到 `src-tauri/binaries/shiguang-mcp-x86_64-pc-windows-msvc.exe`。也可以直接运行 `cargo build --manifest-path src-tauri/Cargo.toml --bin shiguang-mcp`，使用 `src-tauri/target/debug/shiguang-mcp.exe`。
+运行 `npm run sidecar:dev` 会构建 MCP 程序到 `src-tauri/binaries/shiguang-mcp-x86_64-pc-windows-msvc.exe`。也可以直接运行 `cargo build --manifest-path src-tauri/sidecars/Cargo.toml --target-dir src-tauri/target/sidecars --bin shiguang-mcp`，使用 `src-tauri/target/sidecars/debug/shiguang-mcp.exe`。
 
 拾光必须正在运行。MCP 程序只连接当前 Windows 用户的本机拾光实例；桥接地址和随机令牌由拾光写入其应用数据目录。不要把这个文件分享给其他人。
 

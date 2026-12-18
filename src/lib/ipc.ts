@@ -990,7 +990,7 @@ export function onEvent<T>(name: string, cb: (payload: T) => void): Promise<() =
 }
 
 export interface ServerConnection {
-  id: string; name: string; host: string; port: number; username: string; group: string; tags?: string[]; note: string; auth: "password" | "key" | "agent"; private_key: string; fingerprint: string | null; last_used_at?: number | null;
+  id: string; name: string; host: string; port: number; username: string; group: string; tags?: string[]; note: string; auth: "password" | "key" | "agent"; private_key: string; fingerprint: string | null; allow_host_key_changes?: boolean; last_used_at?: number | null;
 }
 export interface RemoteTask {
   id: string; server_id: string; server_name: string; kind: string; status: string; bytes: number; exit_code: number | null; error: string | null; started_at: string; finished_at: string | null; log_path: string;

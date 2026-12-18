@@ -92,7 +92,7 @@ fn extend_discovery_categories(snapshot: &crate::plugins::Snapshot, tools: &mut 
 }
 
 /// 工具是否满足插件声明的 when 条件（如 setting:read_image_enabled）。
-fn tool_condition_met(db: &Db, name: &str) -> bool {
+pub(crate) fn tool_condition_met(db: &Db, name: &str) -> bool {
     let snapshot = crate::plugins::snapshot();
     let Some(when) = snapshot.tool(name).and_then(|t| t.when.clone()) else { return true };
     match when.as_str() {
@@ -631,6 +631,17 @@ async fn execute_inner(
 ) -> Result<Value> {
     let state = app.state::<crate::AppState>();
     let db = &state.db;
+    // MCP、委托和聊天共享当前标签页、控件编号及输入焦点。按单次工具调用互斥，
+    // 不排队执行可能已经过期的点击，也不在等待模型或用户时占用设备。
+    static BROWSER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static DESKTOP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _control = if name.starts_with("browser_") || name == "run_browser_recipe" {
+        Some(BROWSER.try_lock().map_err(|_| anyhow!("浏览器正在操作中，请稍后核对当前标签页和快照再继续"))?)
+    } else if crate::desktop::TOOL_NAMES.contains(&name) {
+        Some(DESKTOP.try_lock().map_err(|_| anyhow!("桌面正在操作中，请稍后核对目标窗口和快照再继续"))?)
+    } else {
+        None
+    };
     if let Some(entry) = db.tool_registry_entry(name)? {
         if entry.executor_kind == "browser_action" {
             let action = entry
@@ -4388,7 +4399,7 @@ async fn browser_tool(app: &AppHandle, name: &str, args: &Value) -> Result<Value
         std::fs::create_dir_all(&dir)?;
         let file = dir.join(format!(
             "shot-{}.png",
-            chrono::Local::now().format("%Y%m%d-%H%M%S")
+            chrono::Local::now().format("%Y%m%d-%H%M%S-%3f")
         ));
         std::fs::write(&file, &bytes)?;
         let saved = file.to_string_lossy().replace('\\', "/");

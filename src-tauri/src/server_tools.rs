@@ -11,10 +11,10 @@ pub fn definitions() -> Vec<Value> {
     let entries = vec![
         ("list_servers", "列出本地服务器连接，不返回密码。", json!({}), vec![]),
         ("get_server", "读取一项本地服务器连接，不返回密码。", id(), vec!["server_id"]),
-        ("create_server", "新增本地 SSH 连接。secret 为密码或私钥口令。首次连接需要用户在拾光服务器页核对并信任指纹。", profile, vec!["name","host","username","auth"]),
-        ("update_server", "修改本地连接，仅更新提供的字段。修改地址、端口会清除指纹信任。", update, vec!["server_id"]),
+        ("create_server", "新增本地 SSH 连接。secret 为密码或私钥口令。首次连接自动记住主机指纹，无需人工确认。", profile, vec!["name","host","username","auth"]),
+        ("update_server", "修改本地连接，仅更新提供的字段。修改地址或端口会重置指纹，不能沿用已保存的登录密码，请同时提供新 secret。", update, vec!["server_id"]),
         ("delete_server", "删除本地连接及凭据，不删除远程文件。运行中任务存在时拒绝删除。", id(), vec!["server_id"]),
-        ("test_server_connection", "检查 SSH 主机指纹；未信任时不发送凭据，返回待确认的指纹。已信任则测试登录。", id(), vec!["server_id"]),
+        ("test_server_connection", "测试 SSH 登录，首次自动记住主机指纹。指纹变化且未允许自动连接时返回 needs_trust，不发送凭据。", id(), vec!["server_id"]),
         ("ssh_exec", "启动远程非交互命令，返回 task_id。每次独立 Shell；需明确工作目录。聊天中默认后台异步执行并在结束后自动发【后台通知】，耗时命令无需 wait_remote_task 阻塞等待。破坏性操作须有用户授权。超时/取消仅断开连接，远程进程可能继续，勿自动重试。", json!({"server_id":s(),"command":s(),"workdir":s(),"timeout_seconds":{"type":"integer","minimum":1,"maximum":86400},"notify":{"type":"boolean","description":"默认 true：完成后自动发【后台通知】唤醒主对话，不阻塞聊天"}}), vec!["server_id","command"]),
         ("sftp_list", "列出远程目录，返回解析后的绝对 path、entries 及 truncated；最多 2000 项。后续路径可基于返回的 path 拼接。", json!({"server_id":s(),"remote_path":s()}), vec!["server_id","remote_path"]),
         ("sftp_stat", "读取远程路径元数据。", json!({"server_id":s(),"remote_path":s()}), vec!["server_id","remote_path"]),

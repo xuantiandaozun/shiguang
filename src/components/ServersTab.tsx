@@ -235,6 +235,7 @@ export default function ServersTab() {
       id: "",
       name: `${s.name} (副本)`,
       fingerprint: null,
+      allow_host_key_changes: false,
       last_used_at: null,
       tags: [...(s.tags ?? [])],
     });
@@ -1595,6 +1596,24 @@ export default function ServersTab() {
                     复制
                   </button>
                 </div>
+              </label>
+            )}
+
+            {(!editor.id || servers.some((s) =>
+              s.id === editor.id && s.host === editor.host && s.port === editor.port
+            )) && (
+              <label className="block cursor-pointer space-y-1.5 text-xs text-slate-300">
+                <span className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={!!editor.allow_host_key_changes}
+                    onChange={(e) => setEditor({ ...editor, allow_host_key_changes: e.target.checked })}
+                  />
+                  主机指纹变化时自动连接（含 MCP）
+                </span>
+                <span className="block pl-5 leading-5 text-amber-700">
+                  首次连接自动记住指纹。开启后即使指纹变化也会继续登录，可能向冒充的服务器泄露密码或文件。
+                </span>
               </label>
             )}
 
