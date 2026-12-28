@@ -54,6 +54,7 @@ pub struct CloudHub {
     pub last_health: Mutex<Option<HealthResponse>>,
     ws_cancel: Mutex<Option<CancellationToken>>,
     pub push_notify: Arc<Notify>,
+    pub(crate) relay_chat_cancels: Mutex<std::collections::HashMap<String, Arc<CancellationToken>>>,
 }
 
 impl Default for CloudHub {
@@ -69,6 +70,7 @@ impl Default for CloudHub {
             last_health: Mutex::new(None),
             ws_cancel: Mutex::new(None),
             push_notify: Arc::new(Notify::new()),
+            relay_chat_cancels: Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -733,6 +735,201 @@ pub async fn create_web_login_link(app: &AppHandle, ttl_hours: u64) -> Result<We
         expires_at: tok.expires_at,
         ttl_hours: tok.ttl_hours,
     })
+}
+
+pub(crate) mod device_chat;
+pub(crate) mod device_files;
+
+struct DeviceRelayClient {
+    http: reqwest::Client,
+    base: String,
+    token: String,
+}
+
+impl DeviceRelayClient {
+    fn from_app(app: &AppHandle) -> Result<Self, String> {
+        let state = app.state::<crate::AppState>();
+        let cfg = load_config(&state.db);
+        if cfg.app_mode != "server" || cfg.server_url.trim().is_empty() || cfg.device_token.trim().is_empty() {
+            return Err("请先在「云端模式」连接拾光服务端。".into());
+        }
+        Ok(Self { http: state.cloud.http.clone(), base: normalize_server_url(&cfg.server_url), token: cfg.device_token })
+    }
+
+    async fn request(&self, route: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+        self.request_with_timeout(route, body, std::time::Duration::from_secs(15)).await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        route: &str,
+        body: Option<serde_json::Value>,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/v1/device-relay/{route}", self.base);
+        let request = match body {
+            Some(body) => self.http.post(url).json(&body),
+            None => self.http.get(url),
+        };
+        let response = request
+            .bearer_auth(&self.token)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|_| "无法连接拾光服务端".to_string())?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let server_text = response.text().await.unwrap_or_default();
+            let trimmed = server_text.trim();
+            return Err(match status {
+                401 | 403 => "服务端登录已失效，请重新连接".into(),
+                404 if route == "devices" => "当前服务端不支持设备管理，请升级服务端".into(),
+                404 => "设备或任务不存在".into(),
+                429 => "设备正忙，请稍后重试".into(),
+                502 if route.ends_with("/transfers") => "OSS 中转未配置或签名失败，请检查服务端凭证".into(),
+                502 if !trimmed.is_empty() && trimmed.len() <= 200 => trimmed.into(),
+                502 => "设备响应无效或设备端需要更新".into(),
+                503 => "设备已离线".into(),
+                504 => "设备响应超时；操作结果未知，请先刷新核对".into(),
+                _ if !trimmed.is_empty() && trimmed.len() <= 200 => trimmed.into(),
+                _ => "设备请求失败，请重试".into(),
+            });
+        }
+        response.json().await.map_err(|_| "服务端未返回设备数据，请检查服务端版本".into())
+    }
+
+    async fn delete(&self, route: &str) {
+        let url = format!("{}/api/v1/device-relay/{route}", self.base);
+        let _ = self
+            .http
+            .delete(url)
+            .bearer_auth(&self.token)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await;
+    }
+}
+
+#[tauri::command]
+pub async fn cloud_relay_devices(app: AppHandle) -> Result<serde_json::Value, String> {
+    DeviceRelayClient::from_app(&app)?.request("devices", None).await
+}
+
+#[tauri::command]
+pub async fn cloud_relay_directory(app: AppHandle, id: String, path: String) -> Result<serde_json::Value, String> {
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("设备编号无效".into());
+    }
+    DeviceRelayClient::from_app(&app)?.request(&format!("devices/{id}/directory"), Some(serde_json::json!({"path": path}))).await
+}
+
+#[tauri::command]
+pub async fn cloud_relay_read_text(
+    app: AppHandle,
+    id: String,
+    path: String,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("设备编号无效".into());
+    }
+    let mut op = serde_json::json!({"kind": "read_text"});
+    if let Some(o) = offset {
+        op["offset"] = serde_json::json!(o);
+    }
+    if let Some(m) = max_chars {
+        op["max_chars"] = serde_json::json!(m);
+    }
+    DeviceRelayClient::from_app(&app)?
+        .request(&format!("devices/{id}/text"), Some(serde_json::json!({"path": path, "operation": op})))
+        .await
+}
+
+#[tauri::command]
+pub async fn cloud_relay_write_text(
+    app: AppHandle,
+    id: String,
+    path: String,
+    text: String,
+    overwrite: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("设备编号无效".into());
+    }
+    DeviceRelayClient::from_app(&app)?
+        .request(
+            &format!("devices/{id}/text"),
+            Some(serde_json::json!({
+                "path": path,
+                "operation": {
+                    "kind": "create_text",
+                    "text": text,
+                    "overwrite": overwrite.unwrap_or(true)
+                }
+            })),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn cloud_relay_revoke(app: AppHandle, id: String) -> Result<(), String> {
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("设备编号无效".into());
+    }
+    let relay = DeviceRelayClient::from_app(&app)?;
+    let url = format!("{}/api/v1/device-relay/devices/{id}", relay.base);
+    let resp = relay
+        .http
+        .delete(url)
+        .bearer_auth(&relay.token)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|_| "无法连接拾光服务端".to_string())?;
+    if !resp.status().is_success() {
+        return Err("移除设备失败，请重试".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cloud_relay_open_window(app: AppHandle, id: String, name: String) -> Result<String, String> {
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("设备编号无效".into());
+    }
+    let label = format!("device-{id}");
+    if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        return Ok(label);
+    }
+    let display_name = if name.trim().is_empty() {
+        "目标设备".to_string()
+    } else {
+        name.trim().to_string()
+    };
+    let mut encoded = String::new();
+    for b in display_name.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(*b as char);
+        } else {
+            encoded.push_str(&format!("%{:02X}", b));
+        }
+    }
+    let url = tauri::WebviewUrl::App(format!("index.html#/device?id={id}&name={encoded}").into());
+    let w = tauri::WebviewWindowBuilder::new(&app, &label, url)
+        .title(format!("{display_name} — 拾光设备管理"))
+        .inner_size(1360.0, 840.0)
+        .min_inner_size(940.0, 580.0)
+        .resizable(true)
+        .maximizable(true)
+        .maximized(true)
+        .build()
+        .map_err(|e| format!("打开设备窗口失败: {e}"))?;
+    let _ = w.set_focus();
+    Ok(label)
 }
 
 // ---- Tauri IPC Commands ----

@@ -33,6 +33,13 @@
         "icon": "server",
         "order": 52,
         "component": "builtin:CloudTab"
+      },
+      {
+        "id": "device-management",
+        "label": "设备管理",
+        "icon": "files",
+        "order": 53,
+        "component": "builtin:DeviceManagementTab"
       }
     ],
     "tool_labels": {

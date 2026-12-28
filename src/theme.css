@@ -9,7 +9,7 @@ body[data-window="terminal"] .remote-file-row:focus-within { background-color: #
 .server-list-row:hover > td:first-child, .server-list-row:focus-within > td:first-child { box-shadow: inset 3px 0 #e8a23a; }
 .server-list-row > td:first-child { padding-left: 8px; }
 /* Shared light surfaces. Terminal keeps its dedicated dark, high-contrast palette. */
-body:is([data-window="main"], [data-window="applet"], [data-window="sftp"], [data-window="chat"], [data-window="reminder"], [data-window="delegation"]) {
+body:is([data-window="main"], [data-window="applet"], [data-window="sftp"], [data-window="device"], [data-window="chat"], [data-window="reminder"], [data-window="delegation"]) {
   --page: #ffffff;
   --surface: #ffffff;
   --ink: #1f2329;

@@ -3,6 +3,8 @@ pub mod api;
 pub mod cli_mgr;
 pub mod config;
 pub mod crypto;
+mod device_relay;
+mod feishu;
 pub mod llm;
 pub mod scheduler;
 pub mod store;
@@ -37,9 +39,12 @@ pub fn build_app(config: ServerConfig, start_scheduler: bool) -> Result<(Router,
         config.max_concurrent_tasks,
     ));
     if start_scheduler {
+        feishu::spawn_listener(agent.clone());
         spawn_server_scheduler(agent.clone());
     }
+    let device_relay = device_relay::DeviceRelay::open(&config.data_dir)?;
     let state = Arc::new(ServerState {
+        device_relay,
         config,
         store,
         cli,

@@ -1,20 +1,32 @@
 use crate::cli_mgr::CliManager;
 use crate::crypto::sha256_hex;
+use crate::feishu::context::FeishuTurnPlan;
 use crate::llm::{resolve_llm_config, stream_chat_completion};
 use crate::store::{now_iso, Store};
 use anyhow::Result;
 use serde_json::{json, Value};
 use shiguang_protocol::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+pub(crate) const DIRECT_CHAT_MAX_TOOL_ROUNDS: usize = 64;
+
+pub(crate) struct FeishuTurnOutput {
+    pub answer: String,
+    pub assistant_chat_msg_id: i64,
+    pub paused_for_continue: bool,
+}
 
 pub struct AgentRuntime {
     pub store: Arc<Store>,
     pub cli: Arc<CliManager>,
     pub http: reqwest::Client,
+    llm_http: reqwest::Client,
     pub ws_tx: broadcast::Sender<WsServerEvent>,
+    pub(crate) feishu_replies: broadcast::Sender<(String, String)>,
+    pending_feishu_asks: Mutex<HashSet<String>>,
     slots: Arc<Semaphore>,
     cancels: Mutex<HashMap<String, CancellationToken>>,
 }
@@ -27,17 +39,39 @@ impl AgentRuntime {
         max_concurrent_tasks: usize,
     ) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(180))
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("init reqwest client");
+        // 流式大模型请求不能用整请求硬超时（长思考/长输出容易超 180s），改用空闲读超时。
+        let llm_http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .read_timeout(std::time::Duration::from_secs(180))
+            .build()
+            .expect("init llm reqwest client");
         Self {
             store,
             cli,
             http,
+            llm_http,
             ws_tx,
+            feishu_replies: broadcast::channel(32).0,
+            pending_feishu_asks: Mutex::new(HashSet::new()),
             slots: Arc::new(Semaphore::new(max_concurrent_tasks)),
             cancels: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn register_feishu_ask(&self, msg_id: String) {
+        self.pending_feishu_asks.lock().unwrap().insert(msg_id);
+    }
+
+    pub(crate) fn unregister_feishu_ask(&self, msg_id: &str) {
+        self.pending_feishu_asks.lock().unwrap().remove(msg_id);
+    }
+
+    pub(crate) fn is_pending_feishu_ask(&self, msg_id: &str) -> bool {
+        self.pending_feishu_asks.lock().unwrap().contains(msg_id)
     }
 
     pub fn active_task_count(&self) -> usize {
@@ -146,8 +180,8 @@ impl AgentRuntime {
             }
         }
 
-        let tools = server_tool_definitions(true, &policy);
-        let max_rounds = policy.max_rounds.clamp(1, 50);
+        let tools = server_tool_definitions(true, false, &policy);
+        let max_rounds = policy.max_rounds.clamp(1, 64);
 
         for _round in 0..max_rounds {
             if cancel.is_cancelled() {
@@ -156,7 +190,7 @@ impl AgentRuntime {
             let ws_tx = self.ws_tx.clone();
             let tid = task_id.to_string();
             let resp = stream_chat_completion(
-                &self.http,
+                &self.llm_http,
                 &llm_cfg,
                 &model_msgs,
                 Some(&tools),
@@ -359,19 +393,16 @@ impl AgentRuntime {
         Ok(())
     }
 
-    /// Web 端直连对话（独立于桌面本地聊天库），通过 channel 输出 SSE 事件。
+    /// Web 和飞书共享服务端会话；Web 通过 channel 接收 SSE，飞书直接使用最终答复。
     pub async fn run_direct_chat(
         &self,
         session_id: &str,
         user_content: &str,
         model_override: Option<&str>,
         sse_tx: tokio::sync::mpsc::Sender<Value>,
-    ) -> Result<()> {
-        self.store
-            .append_chat_message(session_id, "user", user_content, "")?;
-        let llm_cfg = resolve_llm_config(&self.store, model_override)?;
+    ) -> Result<String> {
+        self.store.append_chat_message(session_id, "user", user_content, "")?;
         let history = self.store.load_chat_messages(session_id, 40)?;
-
         let mut model_msgs = vec![json!({
             "role": "system",
             "content": self.build_system_prompt(false, None)
@@ -382,21 +413,112 @@ impl AgentRuntime {
                 "content": m.content
             }));
         }
+        let (content, reasoning, _paused) = self
+            .run_chat_loop(model_msgs, model_override, Some(&sse_tx), None, None)
+            .await?;
+        self.store.append_chat_message(session_id, "assistant", &content, &reasoning)?;
+        let _ = sse_tx.send(json!({ "type": "done", "content": content })).await;
+        Ok(content)
+    }
 
+    pub(crate) async fn feishu_turn(
+        &self,
+        plan: &FeishuTurnPlan,
+        user_msg_id: &str,
+        progress: &tokio::sync::watch::Sender<String>,
+    ) -> Result<FeishuTurnOutput> {
+        let mut system_prompt = self.build_system_prompt(false, None);
+        system_prompt.push_str(&plan.system_addon);
+        let mut model_msgs = vec![json!({
+            "role": "system",
+            "content": system_prompt
+        })];
+
+        if !plan.parent_messages.is_empty() {
+            model_msgs.push(json!({
+                "role": "system",
+                "content": "以下是用户明确衔接/引用的更早片段对话记录，仅作为本次续接背景："
+            }));
+            for m in &plan.parent_messages {
+                model_msgs.push(json!({
+                    "role": m.role,
+                    "content": m.content
+                }));
+            }
+            model_msgs.push(json!({
+                "role": "system",
+                "content": "以上为衔接背景，以下为当前话题片段对话："
+            }));
+        }
+
+        for m in &plan.history_messages {
+            model_msgs.push(json!({
+                "role": m.role,
+                "content": m.content
+            }));
+        }
+        model_msgs.push(json!({
+            "role": "user",
+            "content": plan.model_question
+        }));
+
+        let recall_ctx = (plan.user_hash.as_str(), plan.day_key.as_str());
+        let (answer, reasoning, paused_for_continue) = self
+            .run_chat_loop(model_msgs, None, None, Some(progress), Some(recall_ctx))
+            .await?;
+        anyhow::ensure!(!answer.trim().is_empty(), "未生成最终答复");
+        let now = now_iso();
+        let (_user_row_id, assistant_chat_msg_id) = self.store.save_feishu_segment_turn(
+            &plan.session_id,
+            plan.segment.id,
+            user_msg_id,
+            &plan.raw_question,
+            &answer,
+            &reasoning,
+            paused_for_continue,
+            &now,
+        )?;
+        Ok(FeishuTurnOutput {
+            answer,
+            assistant_chat_msg_id,
+            paused_for_continue,
+        })
+    }
+
+    async fn run_chat_loop(
+        &self,
+        mut model_msgs: Vec<Value>,
+        model_override: Option<&str>,
+        sse_tx: Option<&tokio::sync::mpsc::Sender<Value>>,
+        progress: Option<&tokio::sync::watch::Sender<String>>,
+        feishu_recall_ctx: Option<(&str, &str)>,
+    ) -> Result<(String, String, bool)> {
+        let llm_cfg = resolve_llm_config(&self.store, model_override)?;
         let policy = ServerExecutionPolicy::default();
-        let tools = server_tool_definitions(false, &policy);
+        let tools = server_tool_definitions(false, feishu_recall_ctx.is_some(), &policy);
         let mut final_content = String::new();
         let mut final_reasoning = String::new();
+        let mut hit_round_limit = true;
+        let mut executed_tools: Vec<String> = Vec::new();
 
-        for _ in 0..16 {
-            let tx_clone = sse_tx.clone();
+        for round in 0..DIRECT_CHAT_MAX_TOOL_ROUNDS {
+            if round >= 4 {
+                prune_old_tool_results(&mut model_msgs);
+            }
             let resp = stream_chat_completion(
-                &self.http,
+                &self.llm_http,
                 &llm_cfg,
                 &model_msgs,
                 Some(&tools),
                 |kind, text| {
-                    let _ = tx_clone.try_send(json!({ "type": kind, "text": text }));
+                    if let Some(tx) = sse_tx {
+                        let _ = tx.try_send(json!({ "type": kind, "text": text }));
+                    }
+                    if let Some(p) = progress {
+                        if kind == "token" {
+                            p.send_modify(|buf| buf.push_str(text));
+                        }
+                    }
                 },
             )
             .await?;
@@ -406,6 +528,7 @@ impl AgentRuntime {
             }
             if resp.tool_calls.is_empty() {
                 final_content = resp.content;
+                hit_round_limit = false;
                 break;
             }
 
@@ -431,20 +554,47 @@ impl AgentRuntime {
             model_msgs.push(assistant_msg);
 
             for call in &resp.tool_calls {
-                let _ = sse_tx
-                    .send(json!({ "type": "tool", "name": call.name, "status": "running" }))
-                    .await;
+                executed_tools.push(call.name.clone());
+                if let Some(tx) = sse_tx {
+                    let _ = tx.send(json!({ "type": "tool", "name": call.name, "status": "running" })).await;
+                }
+                if let Some(p) = progress {
+                    let label = crate::feishu::tool_status(&call.name).trim_end_matches('…');
+                    p.send_replace(format!(
+                        "{label}（第 {}/{} 步）…",
+                        round + 1,
+                        DIRECT_CHAT_MAX_TOOL_ROUNDS
+                    ));
+                }
                 let args: Value =
                     serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
-                let res = self.execute_server_tool(&call.name, &args).await;
-                let _ = sse_tx
-                    .send(json!({
-                        "type": "tool",
-                        "name": call.name,
-                        "status": "done",
+                let res = if call.name == "recall_feishu_history" {
+                    if let Some((user_hash, day_key)) = feishu_recall_ctx {
+                        let date = args.get("date").and_then(Value::as_str);
+                        let segment_seq = args.get("segment_seq").and_then(Value::as_i64);
+                        let keyword = args.get("keyword").and_then(Value::as_str);
+                        let limit = args
+                            .get("limit")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(12) as usize;
+                        self.store
+                            .recall_feishu_history(user_hash, day_key, date, segment_seq, keyword, limit)
+                            .unwrap_or_else(|e| format!("检索飞书历史失败: {e}"))
+                    } else {
+                        "当前会话不支持飞书历史检索".into()
+                    }
+                } else {
+                    self.execute_server_tool(&call.name, &args).await
+                };
+                if let Some(tx) = sse_tx {
+                    let _ = tx.send(json!({
+                        "type": "tool", "name": call.name, "status": "done",
                         "preview": res.chars().take(240).collect::<String>()
-                    }))
-                    .await;
+                    })).await;
+                }
+                if let Some(p) = progress {
+                    p.send_replace(String::new());
+                }
                 model_msgs.push(json!({
                     "role": "tool",
                     "tool_call_id": call.id,
@@ -453,16 +603,69 @@ impl AgentRuntime {
             }
         }
 
-        self.store
-            .append_chat_message(session_id, "assistant", &final_content, &final_reasoning)?;
-        let _ = sse_tx
-            .send(json!({ "type": "done", "content": final_content }))
-            .await;
-        Ok(())
+        // 达到 64 轮上限仍未结束：发起一次无工具的纯文本收尾总结，并明确询问用户是否继续。
+        let mut paused_for_continue = false;
+        if hit_round_limit && final_content.trim().is_empty() {
+            paused_for_continue = true;
+            if let Some(p) = progress {
+                p.send_replace("已达到本轮最大步数，正在整理阶段性进展…".into());
+            }
+            prune_old_tool_results(&mut model_msgs);
+            model_msgs.push(json!({
+                "role": "user",
+                "content": format!(
+                    "系统提示：本次任务已达到单轮最大工具调用步数（{} 轮），请立即停止继续执行，直接用简洁中文向用户汇报：\n\
+                     1. 已完成的操作与关键结果（如涉及文件写入、命令变更或外部接口提交，请明确列出状态）；\n\
+                     2. 尚未完成的部分与下一步计划；\n\
+                     3. 询问用户是否需要接着继续执行。",
+                    DIRECT_CHAT_MAX_TOOL_ROUNDS
+                )
+            }));
+            match stream_chat_completion(
+                &self.llm_http,
+                &llm_cfg,
+                &model_msgs,
+                None,
+                |kind, text| {
+                    if let Some(tx) = sse_tx {
+                        let _ = tx.try_send(json!({ "type": kind, "text": text }));
+                    }
+                    if let Some(p) = progress {
+                        if kind == "token" {
+                            p.send_modify(|buf| buf.push_str(text));
+                        }
+                    }
+                },
+            )
+            .await
+            {
+                Ok(summary_resp) => {
+                    if !summary_resp.reasoning.is_empty() {
+                        final_reasoning.push_str(&summary_resp.reasoning);
+                    }
+                    let mut text = summary_resp.content.trim().to_string();
+                    if text.is_empty() {
+                        text = build_round_limit_fallback(&executed_tools);
+                    } else if !text.contains("继续") {
+                        text.push_str(&format!(
+                            "\n\n---\n已达到单轮最大执行步数（{} 轮）。是否需要我接着继续执行？请直接回复「继续」（或引用本条消息回复）。",
+                            DIRECT_CHAT_MAX_TOOL_ROUNDS
+                        ));
+                    }
+                    final_content = text;
+                }
+                Err(e) => {
+                    tracing::warn!("达到工具轮次上限后生成收尾总结失败：{e:#}");
+                    final_content = build_round_limit_fallback(&executed_tools);
+                }
+            }
+        }
+
+        Ok((final_content, final_reasoning, paused_for_continue))
     }
 
     /// 供服务端 7×24 定时任务调度器调用
-    pub async fn run_scheduled_prompt(&self, job: &ScheduledJob) -> (String, String, String) {
+    pub async fn run_scheduled_prompt(&self, job: &ScheduledJob, run: &JobRunRecord) -> (String, String, String) {
         let llm_cfg = match resolve_llm_config(&self.store, None) {
             Ok(c) => c,
             Err(e) => return ("error".into(), e.to_string(), e.to_string()),
@@ -470,7 +673,7 @@ impl AgentRuntime {
         let mut model_msgs = vec![
             json!({
                 "role": "system",
-                "content": self.build_system_prompt(false, None)
+                "content": self.build_system_prompt(false, None) + crate::feishu::INSTRUCTIONS
             }),
             json!({
                 "role": "user",
@@ -481,12 +684,18 @@ impl AgentRuntime {
             }),
         ];
         let policy = ServerExecutionPolicy::default();
-        let tools = server_tool_definitions(false, &policy);
+        let mut tools = server_tool_definitions(false, false, &policy);
+        if let Value::Array(defs) = &mut tools {
+            defs.push(crate::feishu::tool());
+        }
         let mut transcript = Vec::new();
 
-        for _ in 0..16 {
+        for round in 0..32 {
+            if round >= 4 {
+                prune_old_tool_results(&mut model_msgs);
+            }
             let resp = match stream_chat_completion(
-                &self.http,
+                &self.llm_http,
                 &llm_cfg,
                 &model_msgs,
                 Some(&tools),
@@ -517,15 +726,34 @@ impl AgentRuntime {
                     })
                 })
                 .collect();
-            model_msgs.push(json!({
+            let mut assistant = json!({
                 "role": "assistant",
                 "content": resp.content,
                 "tool_calls": tc_json
-            }));
+            });
+            if !resp.reasoning.is_empty() {
+                assistant["reasoning_content"] = json!(resp.reasoning);
+            }
+            model_msgs.push(assistant);
+            let asking = resp.tool_calls.iter().any(|c| c.name == "ask_feishu");
             for call in &resp.tool_calls {
                 let args: Value =
                     serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
-                let res = self.execute_server_tool(&call.name, &args).await;
+                let res = if asking && resp.tool_calls.len() != 1 {
+                    "本轮未执行，请合并问题单独调用 ask_feishu，确认后再继续。".into()
+                } else if asking {
+                    let question = args["question"].as_str().unwrap_or_default().trim();
+                    match crate::feishu::ask(self, run, question).await {
+                        Ok(answer) => json!({"question":question,"reply":answer}).to_string(),
+                        Err(e) => {
+                            let msg = format!("{e:#}。待确认：{question}");
+                            transcript.push(msg.clone());
+                            return ("error".into(), msg, transcript.join("\n\n"));
+                        }
+                    }
+                } else {
+                    self.execute_server_tool(&call.name, &args).await
+                };
                 transcript.push(format!(
                     "[工具 {}]\n{}",
                     call.name,
@@ -815,7 +1043,62 @@ fn strip_html_tags(raw: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn server_tool_definitions(is_delegation: bool, policy: &ServerExecutionPolicy) -> Value {
+fn build_round_limit_fallback(executed_tools: &[String]) -> String {
+    let recent: Vec<&str> = executed_tools
+        .iter()
+        .rev()
+        .take(6)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let tools_note = if recent.is_empty() {
+        String::new()
+    } else {
+        format!("最近执行的工具：{}。\n", recent.join(" → "))
+    };
+    format!(
+        "本次任务已执行满 {} 轮工具调用，暂未自动收尾。\n{}若涉及文件写入或外部变更，请先核实当前状态；如需我接着往下执行，请直接回复「继续」（或引用本条消息回复）。",
+        DIRECT_CHAT_MAX_TOOL_ROUNDS, tools_note
+    )
+}
+
+/// 保留末尾近期消息完整，对更早的超大工具返回做首尾裁剪，防止长任务 64 轮循环撑爆上下文窗口。
+fn prune_old_tool_results(model_msgs: &mut [Value]) {
+    const KEEP_TAIL: usize = 6;
+    const MAX_OLD_TOOL_CHARS: usize = 1600;
+    if model_msgs.len() <= KEEP_TAIL {
+        return;
+    }
+    let cutoff = model_msgs.len() - KEEP_TAIL;
+    for msg in &mut model_msgs[..cutoff] {
+        if msg.get("role").and_then(Value::as_str) != Some("tool") {
+            continue;
+        }
+        let Some(content) = msg.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        let char_count = content.chars().count();
+        if char_count <= MAX_OLD_TOOL_CHARS {
+            continue;
+        }
+        let head: String = content.chars().take(1000).collect();
+        let tail: String = content
+            .chars()
+            .skip(char_count.saturating_sub(400))
+            .collect();
+        msg["content"] = json!(format!(
+            "{head}\n...[较早工具输出已裁剪，原长 {char_count} 字符]...\n{tail}"
+        ));
+    }
+}
+
+fn server_tool_definitions(
+    is_delegation: bool,
+    include_feishu_recall: bool,
+    policy: &ServerExecutionPolicy,
+) -> Value {
     let mut tools = Vec::new();
     if policy.allow_shell {
         tools.push(json!({
@@ -904,6 +1187,24 @@ fn server_tool_definitions(is_delegation: bool, policy: &ServerExecutionPolicy) 
             "parameters": { "type": "object", "properties": {} }
         }
     }));
+    if include_feishu_recall {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "recall_feishu_history",
+                "description": "按需检索当前用户的飞书历史对话记录。可查今日更早话题详情（传 segment_seq）、查昨天或指定日期的话题列表/详情（传 date，格式 YYYY-MM-DD）、或跨天按关键词搜索（传 keyword）。仅在用户提及更早内容或要求续接时调用。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "date": { "type": "string", "description": "可选，日期 YYYY-MM-DD，默认今天" },
+                        "segment_seq": { "type": "integer", "description": "可选，指定日期内的话题序号（如 1、2）" },
+                        "keyword": { "type": "string", "description": "可选，按关键词模糊搜索飞书历史消息" },
+                        "limit": { "type": "integer", "description": "可选，返回条数上限（默认 12，最大 30）" }
+                    }
+                }
+            }
+        }));
+    }
     if is_delegation {
         tools.push(json!({
             "type": "function",
@@ -934,4 +1235,38 @@ fn server_tool_definitions(is_delegation: bool, policy: &ServerExecutionPolicy) 
         }));
     }
     Value::Array(tools)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prunes_old_large_tool_outputs_but_keeps_recent_tail() {
+        let big = "a".repeat(3000);
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": big}),
+            json!({"role": "assistant", "content": "ok1"}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "short"}),
+            json!({"role": "assistant", "content": "ok2"}),
+            json!({"role": "user", "content": "u1"}),
+            json!({"role": "assistant", "content": "ok3"}),
+            json!({"role": "tool", "tool_call_id": "c3", "content": big}),
+        ];
+        prune_old_tool_results(&mut msgs);
+        let old = msgs[1]["content"].as_str().unwrap();
+        assert!(old.contains("较早工具输出已裁剪"));
+        assert!(old.chars().count() < 1600);
+        // 末尾 6 条中的超大 tool 输出必须完整保留
+        assert_eq!(msgs[7]["content"].as_str().unwrap().len(), 3000);
+    }
+
+    #[test]
+    fn round_limit_fallback_mentions_64_and_continue() {
+        let text = build_round_limit_fallback(&["server_shell".into(), "web_fetch".into()]);
+        assert!(text.contains("64"));
+        assert!(text.contains("继续"));
+        assert!(text.contains("server_shell → web_fetch"));
+    }
 }

@@ -12,6 +12,7 @@
     "agent-run-*",
     "terminal-*",
     "sftp-*",
+    "device-*",
     "reply-*",
     "plugin-*",
     "applet-*",

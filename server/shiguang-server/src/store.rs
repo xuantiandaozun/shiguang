@@ -12,6 +12,32 @@ pub fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
 
+#[derive(Debug, Clone)]
+pub struct FeishuSegment {
+    pub id: i64,
+    pub session_id: String,
+    pub user_hash: String,
+    pub day_key: String,
+    pub seq: i64,
+    pub title: String,
+    pub summary: String,
+    pub parent_segment_id: Option<i64>,
+    pub started_at: String,
+    pub last_active_at: String,
+    pub closed: bool,
+    pub msg_count: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct FeishuMsgLink {
+    pub feishu_message_id: String,
+    pub session_id: String,
+    pub segment_id: i64,
+    pub chat_message_id: Option<i64>,
+    pub role: String,
+    pub content_preview: Option<String>,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     vault: Vault,
@@ -886,6 +912,532 @@ impl Store {
 
     // ---- Server Direct Chat Sessions (isolated from desktop local chat!) ----
 
+    /// Claim before invoking tools: a redelivered IM event must not replay side effects.
+    #[cfg(test)]
+    pub(crate) fn claim_feishu_message(&self, session: &str, message: &str) -> Result<bool> {
+        self.claim_feishu_message_with_title(session, "飞书私信", message)
+    }
+
+    pub(crate) fn claim_feishu_message_with_title(
+        &self,
+        session: &str,
+        title: &str,
+        message: &str,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let fresh = tx.execute(
+            "INSERT OR IGNORE INTO feishu_received(message_id) VALUES(?1)",
+            params![message],
+        )? == 1;
+        if fresh {
+            tx.execute(
+                "INSERT OR IGNORE INTO server_chat_sessions(id,title,created_at,updated_at)
+                 VALUES(?1,?2,?3,?3)",
+                params![session, title, now_iso()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(fresh)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_feishu_turn(&self, session: &str, question: &str, answer: &str, reasoning: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = now_iso();
+        tx.execute(
+            "INSERT INTO server_chat_messages(session_id,role,content,reasoning,created_at)
+             VALUES(?1,'user',?2,'',?5), (?1,'assistant',?3,?4,?5)",
+            params![session, question, answer, reasoning, now],
+        )?;
+        tx.execute("UPDATE server_chat_sessions SET updated_at=?2 WHERE id=?1", params![session, now])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn ensure_feishu_session(
+        &self,
+        session_id: &str,
+        title: &str,
+        now: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO server_chat_sessions(id,title,created_at,updated_at)
+             VALUES(?1,?2,?3,?3)",
+            params![session_id, title, now],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn create_feishu_segment(
+        &self,
+        session_id: &str,
+        user_hash: &str,
+        day_key: &str,
+        parent_segment_id: Option<i64>,
+        now: &str,
+    ) -> Result<FeishuSegment> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let title = format!("飞书私信 · {day_key}");
+        tx.execute(
+            "INSERT OR IGNORE INTO server_chat_sessions(id,title,created_at,updated_at)
+             VALUES(?1,?2,?3,?3)",
+            params![session_id, title, now],
+        )?;
+        let seq: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM feishu_segments WHERE user_hash=?1 AND day_key=?2",
+                params![user_hash, day_key],
+                |r| r.get(0),
+            )?;
+        tx.execute(
+            "INSERT INTO feishu_segments(session_id, user_hash, day_key, seq, title, summary, parent_segment_id, started_at, last_active_at, closed)
+             VALUES(?1, ?2, ?3, ?4, '', '', ?5, ?6, ?6, 0)",
+            params![session_id, user_hash, day_key, seq, parent_segment_id, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(FeishuSegment {
+            id,
+            session_id: session_id.to_string(),
+            user_hash: user_hash.to_string(),
+            day_key: day_key.to_string(),
+            seq,
+            title: String::new(),
+            summary: String::new(),
+            parent_segment_id,
+            started_at: now.to_string(),
+            last_active_at: now.to_string(),
+            closed: false,
+            msg_count: 0,
+        })
+    }
+
+    pub(crate) fn get_feishu_segment(&self, segment_id: i64) -> Result<Option<FeishuSegment>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT s.id, s.session_id, s.user_hash, s.day_key, s.seq, s.title, s.summary,
+                    s.parent_segment_id, s.started_at, s.last_active_at, s.closed,
+                    (SELECT COUNT(*) FROM server_chat_messages m WHERE m.segment_id = s.id)
+             FROM feishu_segments s WHERE s.id = ?1",
+            params![segment_id],
+            map_feishu_segment,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub(crate) fn list_feishu_segments_for_day(
+        &self,
+        user_hash: &str,
+        day_key: &str,
+    ) -> Result<Vec<FeishuSegment>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.session_id, s.user_hash, s.day_key, s.seq, s.title, s.summary,
+                    s.parent_segment_id, s.started_at, s.last_active_at, s.closed,
+                    (SELECT COUNT(*) FROM server_chat_messages m WHERE m.segment_id = s.id)
+             FROM feishu_segments s
+             WHERE s.user_hash = ?1 AND s.day_key = ?2
+             ORDER BY s.seq ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![user_hash, day_key], map_feishu_segment)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub(crate) fn latest_feishu_segment_for_day(
+        &self,
+        user_hash: &str,
+        day_key: &str,
+    ) -> Result<Option<FeishuSegment>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT s.id, s.session_id, s.user_hash, s.day_key, s.seq, s.title, s.summary,
+                    s.parent_segment_id, s.started_at, s.last_active_at, s.closed,
+                    (SELECT COUNT(*) FROM server_chat_messages m WHERE m.segment_id = s.id)
+             FROM feishu_segments s
+             WHERE s.user_hash = ?1 AND s.day_key = ?2
+             ORDER BY s.seq DESC LIMIT 1",
+            params![user_hash, day_key],
+            map_feishu_segment,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub(crate) fn latest_non_empty_feishu_segment(
+        &self,
+        user_hash: &str,
+    ) -> Result<Option<FeishuSegment>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT s.id, s.session_id, s.user_hash, s.day_key, s.seq, s.title, s.summary,
+                    s.parent_segment_id, s.started_at, s.last_active_at, s.closed,
+                    (SELECT COUNT(*) FROM server_chat_messages m WHERE m.segment_id = s.id) AS cnt
+             FROM feishu_segments s
+             WHERE s.user_hash = ?1
+               AND EXISTS (SELECT 1 FROM server_chat_messages m WHERE m.segment_id = s.id)
+             ORDER BY s.last_active_at DESC, s.id DESC LIMIT 1",
+            params![user_hash],
+            map_feishu_segment,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub(crate) fn close_feishu_segments_for_day(&self, user_hash: &str, day_key: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE feishu_segments SET closed = 1 WHERE user_hash = ?1 AND day_key = ?2 AND closed = 0",
+            params![user_hash, day_key],
+        )?;
+        Ok(n)
+    }
+
+    pub(crate) fn reactivate_feishu_segment(&self, segment_id: i64, now: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE feishu_segments SET closed = 0, last_active_at = ?2 WHERE id = ?1",
+            params![segment_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn load_segment_messages(
+        &self,
+        segment_id: i64,
+        limit: usize,
+    ) -> Result<Vec<ServerChatMessage>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, role, content, reasoning, created_at
+             FROM server_chat_messages WHERE segment_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let mut rows = stmt
+            .query_map(params![segment_id, limit as i64], |r| {
+                Ok(ServerChatMessage {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    role: r.get(2)?,
+                    content: r.get(3)?,
+                    reasoning: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_feishu_segment_turn(
+        &self,
+        session_id: &str,
+        segment_id: i64,
+        user_msg_id: &str,
+        question: &str,
+        answer: &str,
+        reasoning: &str,
+        paused_for_continue: bool,
+        now: &str,
+    ) -> Result<(i64, i64)> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO server_chat_messages(session_id, role, content, reasoning, created_at, segment_id, external_msg_id)
+             VALUES(?1, 'user', ?2, '', ?3, ?4, ?5)",
+            params![session_id, question, now, segment_id, user_msg_id],
+        )?;
+        let user_row_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO server_chat_messages(session_id, role, content, reasoning, created_at, segment_id, external_msg_id)
+             VALUES(?1, 'assistant', ?2, ?3, ?4, ?5, '')",
+            params![session_id, answer, reasoning, now, segment_id],
+        )?;
+        let assistant_row_id = tx.last_insert_rowid();
+
+        if !user_msg_id.is_empty() {
+            tx.execute(
+                "INSERT OR REPLACE INTO feishu_msg_links(feishu_message_id, session_id, segment_id, chat_message_id, role, created_at)
+                 VALUES(?1, ?2, ?3, ?4, 'user', ?5)",
+                params![user_msg_id, session_id, segment_id, user_row_id, now],
+            )?;
+        }
+
+        let seg_title = compact_inline(question, 36);
+        let mut seg_summary = compact_inline(answer, 80);
+        if paused_for_continue {
+            if seg_summary.is_empty() {
+                seg_summary = "[已达最大执行步数，待确认继续]".into();
+            } else {
+                seg_summary = format!("[待确认继续] {seg_summary}");
+            }
+        }
+        tx.execute(
+            "UPDATE feishu_segments
+             SET title = CASE WHEN title = '' THEN ?2 ELSE title END,
+                 summary = CASE WHEN ?3 != '' THEN ?3 ELSE summary END,
+                 last_active_at = ?4,
+                 closed = 0
+             WHERE id = ?1",
+            params![segment_id, seg_title, seg_summary, now],
+        )?;
+        tx.execute(
+            "UPDATE server_chat_sessions SET updated_at = ?2 WHERE id = ?1",
+            params![session_id, now],
+        )?;
+        tx.commit()?;
+        Ok((user_row_id, assistant_row_id))
+    }
+
+    pub(crate) fn link_feishu_messages(
+        &self,
+        session_id: &str,
+        segment_id: i64,
+        chat_message_id: Option<i64>,
+        role: &str,
+        feishu_message_ids: &[String],
+    ) -> Result<()> {
+        if feishu_message_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = now_iso();
+        for fid in feishu_message_ids {
+            if fid.trim().is_empty() {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO feishu_msg_links(feishu_message_id, session_id, segment_id, chat_message_id, role, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![fid, session_id, segment_id, chat_message_id, role, now],
+            )?;
+        }
+        if let (Some(cid), Some(first_id)) = (chat_message_id, feishu_message_ids.first()) {
+            let _ = tx.execute(
+                "UPDATE server_chat_messages SET external_msg_id = ?2 WHERE id = ?1 AND external_msg_id = ''",
+                params![cid, first_id],
+            );
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn lookup_feishu_msg_link(&self, feishu_message_id: &str) -> Result<Option<FeishuMsgLink>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT l.feishu_message_id, l.session_id, l.segment_id, l.chat_message_id, l.role, m.content
+             FROM feishu_msg_links l
+             LEFT JOIN server_chat_messages m ON m.id = l.chat_message_id
+             WHERE l.feishu_message_id = ?1",
+            params![feishu_message_id],
+            |r| {
+                let raw_content: Option<String> = r.get(5)?;
+                Ok(FeishuMsgLink {
+                    feishu_message_id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    segment_id: r.get(2)?,
+                    chat_message_id: r.get(3)?,
+                    role: r.get(4)?,
+                    content_preview: raw_content.map(|c| compact_inline(&c, 200)),
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub(crate) fn recall_feishu_history(
+        &self,
+        user_hash: &str,
+        default_day_key: &str,
+        date: Option<&str>,
+        segment_seq: Option<i64>,
+        keyword: Option<&str>,
+        limit: usize,
+    ) -> Result<String> {
+        let limit = limit.clamp(1, 30);
+        let conn = self.conn.lock().unwrap();
+
+        // 1. 若指定了关键词，跨当前用户的全部飞书历史（含按天会话与升级前旧单会话）检索
+        if let Some(kw) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
+            let pattern = format!("%{kw}%");
+            let exact_legacy = format!("feishu_{user_hash}");
+            let daily_prefix = format!("feishu_{user_hash}_%");
+            let day_session = date
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|d| format!("feishu_{user_hash}_{d}"));
+
+            let mut rows_out = Vec::new();
+            if let Some(sess) = day_session {
+                let mut stmt = conn.prepare(
+                    "SELECT m.session_id, COALESCE(s.day_key, ''), COALESCE(s.seq, 0), m.role, m.content, m.created_at
+                     FROM server_chat_messages m
+                     LEFT JOIN feishu_segments s ON s.id = m.segment_id
+                     WHERE m.session_id = ?1 AND m.content LIKE ?2
+                     ORDER BY m.id DESC LIMIT ?3",
+                )?;
+                let iter = stmt.query_map(params![sess, pattern, limit as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?;
+                for row in iter {
+                    rows_out.push(row?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT m.session_id, COALESCE(s.day_key, ''), COALESCE(s.seq, 0), m.role, m.content, m.created_at
+                     FROM server_chat_messages m
+                     LEFT JOIN feishu_segments s ON s.id = m.segment_id
+                     WHERE (m.session_id = ?1 OR m.session_id LIKE ?2) AND m.content LIKE ?3
+                     ORDER BY m.id DESC LIMIT ?4",
+                )?;
+                let iter = stmt.query_map(params![exact_legacy, daily_prefix, pattern, limit as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?;
+                for row in iter {
+                    rows_out.push(row?);
+                }
+            }
+            if rows_out.is_empty() {
+                return Ok(format!("未找到包含关键词「{kw}」的飞书历史记录。"));
+            }
+            rows_out.reverse();
+            let mut out = format!("找到 {} 条匹配关键词「{}」的飞书历史记录：\n", rows_out.len(), kw);
+            for (sess, day, seq, role, content, ts) in rows_out {
+                let tag = if !day.is_empty() && seq > 0 {
+                    format!("{day} #{seq}")
+                } else {
+                    sess
+                };
+                out.push_str(&format!(
+                    "\n[{} | {} | {}]\n{}\n",
+                    tag,
+                    ts,
+                    role,
+                    content.chars().take(1200).collect::<String>()
+                ));
+            }
+            return Ok(out);
+        }
+
+        let target_day = date
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_day_key);
+
+        // 2. 指定了片段序号：拉取该片段详细对话
+        if let Some(seq) = segment_seq {
+            let seg: Option<FeishuSegment> = conn
+                .query_row(
+                    "SELECT s.id, s.session_id, s.user_hash, s.day_key, s.seq, s.title, s.summary,
+                            s.parent_segment_id, s.started_at, s.last_active_at, s.closed,
+                            (SELECT COUNT(*) FROM server_chat_messages m WHERE m.segment_id = s.id)
+                     FROM feishu_segments s
+                     WHERE s.user_hash = ?1 AND s.day_key = ?2 AND s.seq = ?3",
+                    params![user_hash, target_day, seq],
+                    map_feishu_segment,
+                )
+                .optional()?;
+            let Some(seg) = seg else {
+                return Ok(format!("未找到 {target_day} 的话题 #{seq}。"));
+            };
+            let mut stmt = conn.prepare(
+                "SELECT role, content, created_at FROM server_chat_messages
+                 WHERE segment_id = ?1 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let mut msgs: Vec<(String, String, String)> = stmt
+                .query_map(params![seg.id, limit as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            msgs.reverse();
+            if msgs.is_empty() {
+                return Ok(format!("{target_day} 话题 #{seq} 暂无消息记录。"));
+            }
+            let mut out = format!(
+                "【{} 话题 #{}：{}】（共 {} 条，展示最近 {} 条）\n",
+                target_day,
+                seq,
+                if seg.title.is_empty() { "未命名" } else { &seg.title },
+                seg.msg_count,
+                msgs.len()
+            );
+            for (role, content, ts) in msgs {
+                out.push_str(&format!(
+                    "\n[{} | {}]\n{}\n",
+                    ts,
+                    role,
+                    content.chars().take(2000).collect::<String>()
+                ));
+            }
+            return Ok(out);
+        }
+
+        // 3. 仅指定日期（或无参数）：列出该日期的全部话题片段摘要
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.session_id, s.user_hash, s.day_key, s.seq, s.title, s.summary,
+                    s.parent_segment_id, s.started_at, s.last_active_at, s.closed,
+                    (SELECT COUNT(*) FROM server_chat_messages m WHERE m.segment_id = s.id)
+             FROM feishu_segments s
+             WHERE s.user_hash = ?1 AND s.day_key = ?2
+             ORDER BY s.seq ASC LIMIT ?3",
+        )?;
+        let segs: Vec<FeishuSegment> = stmt
+            .query_map(params![user_hash, target_day, limit as i64], map_feishu_segment)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if segs.is_empty() {
+            // 若查不到按天片段，再提示近期有哪些日期有记录
+            let mut dstmt = conn.prepare(
+                "SELECT DISTINCT day_key FROM feishu_segments WHERE user_hash = ?1 ORDER BY day_key DESC LIMIT 7",
+            )?;
+            let days: Vec<String> = dstmt
+                .query_map(params![user_hash], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if days.is_empty() {
+                return Ok(format!("{target_day} 暂无飞书分段会话记录。"));
+            }
+            return Ok(format!(
+                "{target_day} 暂无飞书会话记录。最近有记录的日期：{}。",
+                days.join("、")
+            ));
+        }
+        let mut out = format!("【{target_day} 飞书话题片段列表】（可用 date + segment_seq 查阅详情）：\n");
+        for s in segs {
+            let turns = s.msg_count / 2;
+            out.push_str(&format!(
+                "- #{} ({} ~ {}, {}轮) 主题：{} | 摘要：{}\n",
+                s.seq,
+                s.started_at,
+                s.last_active_at,
+                turns.max(1),
+                if s.title.is_empty() { "未命名" } else { &s.title },
+                if s.summary.is_empty() { "（无）" } else { &s.summary }
+            ));
+        }
+        Ok(out)
+    }
+
     pub fn create_chat_session(&self, title: Option<&str>) -> Result<ServerChatSession> {
         let id = format!("srvchat_{}", uuid::Uuid::new_v4().simple());
         let title = title
@@ -1180,6 +1732,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_server_task_messages ON server_task_messages(task_id, id);
 
+        CREATE TABLE IF NOT EXISTS feishu_received(message_id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS server_chat_sessions(
           id TEXT PRIMARY KEY,
           title TEXT NOT NULL,
@@ -1192,9 +1745,37 @@ fn migrate(conn: &Connection) -> Result<()> {
           role TEXT NOT NULL,
           content TEXT NOT NULL,
           reasoning TEXT NOT NULL DEFAULT '',
-          created_at TEXT NOT NULL
+          created_at TEXT NOT NULL,
+          segment_id INTEGER,
+          external_msg_id TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_server_chat_messages ON server_chat_messages(session_id, id);
+
+        CREATE TABLE IF NOT EXISTS feishu_segments(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL REFERENCES server_chat_sessions(id) ON DELETE CASCADE,
+          user_hash TEXT NOT NULL,
+          day_key TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          title TEXT NOT NULL DEFAULT '',
+          summary TEXT NOT NULL DEFAULT '',
+          parent_segment_id INTEGER,
+          started_at TEXT NOT NULL,
+          last_active_at TEXT NOT NULL,
+          closed INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_feishu_segments_user_day ON feishu_segments(user_hash, day_key, seq);
+        CREATE INDEX IF NOT EXISTS idx_feishu_segments_session ON feishu_segments(session_id, id);
+
+        CREATE TABLE IF NOT EXISTS feishu_msg_links(
+          feishu_message_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          segment_id INTEGER NOT NULL,
+          chat_message_id INTEGER,
+          role TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_feishu_msg_links_seg ON feishu_msg_links(segment_id);
 
         CREATE TABLE IF NOT EXISTS job_runs(
           id TEXT PRIMARY KEY,
@@ -1222,7 +1803,60 @@ fn migrate(conn: &Connection) -> Result<()> {
         );
         "#,
     )?;
+    ensure_column(conn, "server_chat_messages", "segment_id", "INTEGER")?;
+    ensure_column(
+        conn,
+        "server_chat_messages",
+        "external_msg_id",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_server_chat_messages_seg ON server_chat_messages(segment_id, id)",
+        [],
+    )?;
     Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, col: &str, def: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .any(|name| name == col);
+    if !exists {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), [])?;
+    }
+    Ok(())
+}
+
+fn map_feishu_segment(r: &rusqlite::Row<'_>) -> rusqlite::Result<FeishuSegment> {
+    Ok(FeishuSegment {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        user_hash: r.get(2)?,
+        day_key: r.get(3)?,
+        seq: r.get(4)?,
+        title: r.get(5)?,
+        summary: r.get(6)?,
+        parent_segment_id: r.get(7)?,
+        started_at: r.get(8)?,
+        last_active_at: r.get(9)?,
+        closed: r.get::<_, i32>(10)? != 0,
+        msg_count: r.get(11)?,
+    })
+}
+
+pub(crate) fn compact_inline(text: &str, max_chars: usize) -> String {
+    let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (i, ch) in normalized.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(test)]

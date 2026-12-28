@@ -314,6 +314,24 @@ fi"#,
         }
     }
 
+    /// Keep stdin open: an unbounded lark-cli consumer stops on EOF.
+    pub(crate) fn feishu_events(&self, store: &Store) -> Result<tokio::process::Child> {
+        use std::process::Stdio;
+        let mut command = Command::new(if cfg!(windows) { "lark-cli.cmd" } else { "lark-cli" });
+        command.args(["event", "consume", "im.message.receive_v1", "--as", "bot", "--quiet"])
+            .envs(self.materialize_secrets(store)?)
+            .env_remove("SHIGUANG_OSS_ACCESS_KEY_ID")
+            .env_remove("SHIGUANG_OSS_ACCESS_KEY_SECRET")
+            .env("PATH", self.build_path_env())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        if !cfg!(windows) {
+            command.env("HOME", &self.home_dir);
+        }
+        Ok(command.spawn()?)
+    }
+
     pub async fn run_shell(
         &self,
         cmd: &str,
@@ -339,6 +357,8 @@ fi"#,
             command.env(k, v);
         }
 
+        command.env_remove("SHIGUANG_OSS_ACCESS_KEY_ID")
+            .env_remove("SHIGUANG_OSS_ACCESS_KEY_SECRET");
         let res = tokio::time::timeout(std::time::Duration::from_secs(120), command.output()).await;
         match res {
             Ok(Ok(out)) => (

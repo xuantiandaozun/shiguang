@@ -92,7 +92,7 @@ async fn tick_once(
             };
             let _ = rt.store.record_job_run(&rec);
 
-            let (status, summary, output) = rt.run_scheduled_prompt(&job).await;
+            let (status, summary, output) = rt.run_scheduled_prompt(&job, &rec).await;
             rec.status = status;
             rec.summary = summary;
             rec.output = output;
@@ -145,7 +145,7 @@ pub fn trigger_server_job_now(runtime: Arc<AgentRuntime>, job: ScheduledJob) -> 
     let rt = runtime.clone();
     tokio::spawn(async move {
         let mut r = rec;
-        let (status, summary, output) = rt.run_scheduled_prompt(&job).await;
+        let (status, summary, output) = rt.run_scheduled_prompt(&job, &r).await;
         r.status = status;
         r.summary = summary;
         r.output = output;

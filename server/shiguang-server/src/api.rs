@@ -37,10 +37,11 @@ pub struct ServerState {
     pub ws_tx: broadcast::Sender<WsServerEvent>,
     pub online_devices: Mutex<HashSet<String>>,
     pub started_at: Instant,
+    pub(crate) device_relay: crate::device_relay::DeviceRelay,
 }
 
 impl ServerState {
-    fn authenticate(&self, headers: &HeaderMap, query_token: Option<&str>) -> Result<String, Response> {
+    pub(crate) fn authenticate(&self, headers: &HeaderMap, query_token: Option<&str>) -> Result<String, Response> {
         let token = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -101,6 +102,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/schedules/runs", get(list_job_runs).post(report_job_run))
         // WebSocket
         .route("/ws", get(ws_handler))
+        .merge(crate::device_relay::routes())
         .with_state(state);
 
     Router::new()

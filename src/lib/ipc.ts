@@ -1,5 +1,30 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+
+export type RelayMessage = { role: "user" | "assistant"; content: string };
+export type RelayChatEvent =
+  | { type: "status"; text: string }
+  | { type: "delta"; delta: string }
+  | { type: "reasoning"; delta: string }
+  | { type: "round_reset" }
+  | { type: "tool_start"; id: string; name: string; label: string; detail?: string }
+  | { type: "tool_done"; id: string; name: string; label: string; ok: boolean; summary?: string };
+export type RelayDevice = { id: string; name: string; online: boolean };
+export type RelayDirectory = {
+  entries: { name: string; directory: boolean; size: number }[];
+  truncated: boolean;
+  error: string | null;
+};
+export type RelayTextRead = {
+  operation: string;
+  text?: string;
+  offset?: number;
+  returned_chars?: number;
+  total_chars?: number;
+  file_size_bytes?: number;
+  truncated?: boolean;
+  error?: string;
+};
 
 export interface FloatballState {
   x: number;
@@ -740,6 +765,26 @@ export const ipc = {
 
   // ---- 服务端模式（模式切换、自部署、同步、委托、CLI、双端定时任务） ----
   cloudGetStatus: () => invoke<CloudStatusSnapshot>("cloud_get_status"),
+  cloudRelayDevices: () => invoke<{ devices: RelayDevice[] }>("cloud_relay_devices"),
+  cloudRelayDirectory: (id: string, path: string) => invoke<RelayDirectory>("cloud_relay_directory", { id, path }),
+  cloudRelayReadText: (id: string, path: string, offset?: number, maxChars?: number) =>
+    invoke<RelayTextRead>("cloud_relay_read_text", { id, path, offset, maxChars }),
+  cloudRelayWriteText: (id: string, path: string, text: string, overwrite = true) =>
+    invoke<{ operation: string; written_bytes?: number; error?: string }>("cloud_relay_write_text", { id, path, text, overwrite }),
+  cloudRelayRevoke: (id: string) => invoke<void>("cloud_relay_revoke", { id }),
+  cloudRelayOpenWindow: (id: string, name: string) => invoke<string>("cloud_relay_open_window", { id, name }),
+  cloudRelayRecycle: (id: string, path: string) => invoke<void>("cloud_relay_recycle", { id, path }),
+  cloudRelayTransfer: (id: string, local: string, remote: string, downloadSize: number | null, onStatus: (text: string) => void) => {
+    const status = new Channel<string>();
+    status.onmessage = onStatus;
+    return invoke<string>("cloud_relay_transfer", { id, local, remote, downloadSize, status });
+  },
+  cloudRelayChat: (id: string, history: RelayMessage[], reference: string | null, onEvent: (ev: RelayChatEvent) => void) => {
+    const events = new Channel<RelayChatEvent>();
+    events.onmessage = onEvent;
+    return invoke<string>("cloud_relay_chat", { id, history, reference, events });
+  },
+  cloudRelayChatCancel: (id: string) => invoke<void>("cloud_relay_chat_cancel", { id }),
   cloudCreateWebLoginLink: (ttlHours = 24) =>
     invoke<{ url: string; expires_at: string; ttl_hours: number }>("cloud_create_web_login_link", {
       ttlHours,

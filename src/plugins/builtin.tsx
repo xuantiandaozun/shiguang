@@ -21,10 +21,12 @@ import SkillsTab from "../components/SkillsTab";
 import UsageTab from "../components/UsageTab";
 import SettingsTab from "../components/SettingsTab";
 import CloudTab from "../components/CloudTab";
+import DeviceManagementTab from "../components/DeviceManagementTab";
 import PluginsTab from "./PluginsTab";
 
 const ServerTerminal = React.lazy(() => import("../windows/ServerTerminal"));
 const ServerSftp = React.lazy(() => import("../windows/ServerSftp"));
+const DeviceWindow = React.lazy(() => import("../windows/DeviceWindow"));
 
 // 用函数延迟建表：MainWindow 等组件又会引用插件挂载模块，避免循环导入时取到未初始化的绑定。
 const table = (): Record<string, React.ComponentType> => ({
@@ -39,6 +41,7 @@ const table = (): Record<string, React.ComponentType> => ({
   CaptureOverlay,
   ServerTerminal,
   ServerSftp,
+  DeviceWindow,
   TodosTab,
   TasksTab,
   ServersTab,
@@ -50,6 +53,7 @@ const table = (): Record<string, React.ComponentType> => ({
   UsageTab,
   SettingsTab,
   CloudTab,
+  DeviceManagementTab,
   PluginsTab,
 });
 let cached: Record<string, React.ComponentType> | null = null;
@@ -68,6 +72,7 @@ export const BUILTIN_WINDOWS: Record<string, string> = {
   applet: "builtin:AppletWindow",
   terminal: "builtin:ServerTerminal",
   sftp: "builtin:ServerSftp",
+  device: "builtin:DeviceWindow",
   reminder: "builtin:Reminder",
   delegation: "builtin:DelegationWindow",
   "agent-run": "builtin:AgentRunWindow",
