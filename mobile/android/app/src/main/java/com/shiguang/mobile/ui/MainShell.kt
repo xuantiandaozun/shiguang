@@ -29,9 +29,12 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -62,8 +65,12 @@ import com.shiguang.mobile.ui.theme.StatusGreen
 import com.shiguang.mobile.ui.theme.StatusRed
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.util.Locale
+
+private const val BG_EVENT_PREFIX = "【后台通知】"
 
 // 按真实时间顺序交错的 AI 输出块（思考 -> 工具 -> 思考 -> 工具 -> Markdown 正文）
 private sealed class AgentBlock {
@@ -72,9 +79,16 @@ private sealed class AgentBlock {
     data class Markdown(val text: String) : AgentBlock()
 }
 
+private fun LiveBlockDto.toAgentBlock(): AgentBlock = when (kind) {
+    "thinking" -> AgentBlock.Thinking(text)
+    "tool" -> AgentBlock.ToolCall(name, status.ifBlank { "running" }, detail)
+    else -> AgentBlock.Markdown(text)
+}
+
 private data class DisplayMessage(
     val id: String,
     val isUser: Boolean,
+    val isSystemNotice: Boolean = false,
     val workspaceTag: String? = null,
     val userText: String = "",
     val blocks: List<AgentBlock> = emptyList()
@@ -140,11 +154,25 @@ private fun isFeishuSession(session: ServerChatSession): Boolean {
     return t.contains("飞书") || t.contains("feishu") || t.contains("lark") || session.id.startsWith("feishu_")
 }
 
+private fun formatBgEventNotice(raw: String): String {
+    val body = raw.removePrefix(BG_EVENT_PREFIX).trim()
+    val firstLine = body.lineSequence().firstOrNull()?.trim().orEmpty()
+    return firstLine.ifBlank { "后台任务已完成" }
+}
+
 private fun serverMsgToDisplay(
     m: ServerChatMessage,
     cachedBlocks: List<AgentBlock>? = null
 ): DisplayMessage {
     if (m.role == "user") {
+        if (m.content.startsWith(BG_EVENT_PREFIX)) {
+            return DisplayMessage(
+                id = "srv_${m.id}",
+                isUser = false,
+                isSystemNotice = true,
+                userText = formatBgEventNotice(m.content)
+            )
+        }
         val (wsTag, cleanText) = parseUserDisplay(m.content)
         return DisplayMessage(
             id = "srv_${m.id}",
@@ -204,17 +232,26 @@ fun MainShell(
     // 保留本机会话内每条助手消息的有序工具/思考块缓存（切换历史会话再回来依然保留完整顺序）
     val sessionBlocksCache = remember { mutableStateMapOf<String, MutableMap<Long, List<AgentBlock>>>() }
 
-    // 流式输出状态（严格按时间顺序交错追加）
+    // 流式输出与队列/后台状态（服务端独立运行，与手机连接解耦）
     var inputText by remember { mutableStateOf("") }
-    var streaming by remember { mutableStateOf(false) }
+    var sessionRunning by remember { mutableStateOf(false) }
+    var submitting by remember { mutableStateOf(false) }
+    var stopping by remember { mutableStateOf(false) }
+    var detaching by remember { mutableStateOf(false) }
     var streamingBlocks by remember { mutableStateOf<List<AgentBlock>>(emptyList()) }
+    var queuedMessages by remember { mutableStateOf<List<QueuedUserItemDto>>(emptyList()) }
+    var bgTasks by remember { mutableStateOf<List<ActiveBgTaskDto>>(emptyList()) }
+    var activeEventSeq by remember { mutableLongStateOf(0L) }
     var stickToBottom by remember { mutableStateOf(true) }
 
-    // 失败重试卡片 & 熄屏/切后台断流自动无缝恢复状态
+    // 后台任务详情弹窗
+    var showBgTasksSheet by remember { mutableStateOf(false) }
+    var inspectedBgTask by remember { mutableStateOf<BgTaskDetailDto?>(null) }
+    var inspectingBgLoading by remember { mutableStateOf(false) }
+
+    // 失败重试卡片 & 亮屏自动续接触发器
     var failedError by remember { mutableStateOf<String?>(null) }
     var failedRetryPrompt by remember { mutableStateOf<Pair<String, WorkspaceOverview?>?>(null) }
-    var recoveringSessionId by remember { mutableStateOf<String?>(null) }
-    var recoveringBaselineAssistantId by remember { mutableStateOf<Long>(0L) }
     var resumeTrigger by remember { mutableIntStateOf(0) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -306,11 +343,16 @@ fun MainShell(
         }
     }
 
+    suspend fun refreshBgTasks() {
+        runCatching { api.listChatBgTasks(activeSessionId) }.onSuccess { bgTasks = it }
+    }
+
     suspend fun refreshMetadata() {
         runCatching { api.listWorkspaces() }.onSuccess { workspaces = it }
         runCatching { api.listChatSessions() }.onSuccess { list ->
             sessions = list.filterNot(::isFeishuSession)
         }
+        runCatching { api.listChatBgTasks(activeSessionId) }.onSuccess { bgTasks = it }
         runCatching { api.listTasks() }.onSuccess { list ->
             tasks = list
             val waiting = list.count {
@@ -323,11 +365,48 @@ fun MainShell(
         }
     }
 
-    /** 显式加载历史会话消息（每次点击强制拉取并清晰回显，失败不静默吞掉） */
+    /** 同步当前会话的服务端持久化消息与实时运行态（断线/亮屏/后台任务完成时无缝续接） */
+    suspend fun syncSessionSnapshot(sid: String, reloadMessages: Boolean = true) {
+        if (activeSessionId != sid) return
+        if (reloadMessages) {
+            runCatching { api.loadChatMessages(sid) }.onSuccess { list ->
+                if (activeSessionId == sid) {
+                    val cacheForSession = sessionBlocksCache[sid]
+                    displayMessages = list.map { m ->
+                        serverMsgToDisplay(m, cacheForSession?.get(m.id))
+                    }
+                }
+            }
+        }
+        runCatching { api.getChatSessionState(sid) }.onSuccess { st ->
+            if (activeSessionId == sid) {
+                sessionRunning = st.running
+                if (st.lastSeq > activeEventSeq) activeEventSeq = st.lastSeq
+                queuedMessages = st.queuedMessages
+                bgTasks = st.bgTasks
+                if (st.running) {
+                    if (st.activeBlocks.isNotEmpty() || streamingBlocks.isEmpty()) {
+                        streamingBlocks = st.activeBlocks.map { it.toAgentBlock() }
+                    }
+                } else {
+                    streamingBlocks = emptyList()
+                    stopping = false
+                    detaching = false
+                }
+            }
+        }
+    }
+
+    /** 显式加载历史会话消息（支持切换运行中的会话并自动续接实时流） */
     fun openHistorySession(sid: String) {
-        if (streaming) return
         activeApprovalTask = null
         activeSessionId = sid
+        activeEventSeq = 0L
+        sessionRunning = false
+        streamingBlocks = emptyList()
+        queuedMessages = emptyList()
+        stopping = false
+        detaching = false
         failedError = null
         failedRetryPrompt = null
         historyLoadError = null
@@ -340,11 +419,11 @@ fun MainShell(
                         serverMsgToDisplay(m, cacheForSession?.get(m.id))
                     }
                     stickToBottom = true
-                    // 如果会话里曾注入过工作区，自动帮用户恢复选中该工作区
                     val lastWsName = displayMessages.lastOrNull { it.isUser && !it.workspaceTag.isNullOrBlank() }?.workspaceTag
                     if (!lastWsName.isNullOrBlank()) {
                         workspaces.find { it.name == lastWsName }?.let { selectedWorkspace = it }
                     }
+                    syncSessionSnapshot(sid, reloadMessages = false)
                 }
                 .onFailure { e ->
                     historyLoadError = e.message ?: "加载历史记录失败"
@@ -359,10 +438,27 @@ fun MainShell(
         checkForUpdate(manual = false)
     }
 
+    LaunchedEffect(resumeTrigger) {
+        if (resumeTrigger > 0) {
+            refreshBgTasks()
+            activeSessionId?.let { sid ->
+                syncSessionSnapshot(sid, reloadMessages = true)
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         appVm.wsEvents.collect { ev ->
-            if (ev.type == "task_updated" || ev.type == "task_needs_peer" || ev.type == "sync_dirty") {
-                refreshMetadata()
+            when (ev.type) {
+                "task_updated", "task_needs_peer", "sync_dirty" -> refreshMetadata()
+                "bg_tasks_changed" -> refreshBgTasks()
+                "chat_session_updated" -> {
+                    val evSid = ev.raw["session_id"]?.jsonPrimitive?.contentOrNull
+                    if (evSid != null && evSid == activeSessionId) {
+                        syncSessionSnapshot(evSid, reloadMessages = true)
+                    }
+                    refreshMetadata()
+                }
             }
         }
     }
@@ -383,58 +479,6 @@ fun MainShell(
                 is AgentBlock.Markdown -> it.text.length
             }
         }
-    }
-    // 亮屏/切回前台或 SSE 断流后，自动轮询拉回服务端后台已完成的 AI 回复（无额外提示卡片，无缝续上）
-    LaunchedEffect(recoveringSessionId, resumeTrigger) {
-        val sid = recoveringSessionId ?: return@LaunchedEffect
-        val deadline = System.currentTimeMillis() + 120_000L
-        while (recoveringSessionId == sid && System.currentTimeMillis() < deadline) {
-            val latest = runCatching { api.loadChatMessages(sid) }.getOrNull()
-            if (!latest.isNullOrEmpty()) {
-                val lastAssistant = latest.lastOrNull { it.role != "user" }
-                if (lastAssistant != null && lastAssistant.id > recoveringBaselineAssistantId) {
-                    val cacheForSession = sessionBlocksCache[sid]
-                    displayMessages = latest.map { m ->
-                        serverMsgToDisplay(m, cacheForSession?.get(m.id))
-                    }
-                    stickToBottom = true
-                    recoveringSessionId = null
-                    streamingBlocks = emptyList()
-                    failedError = null
-                    failedRetryPrompt = null
-                    refreshMetadata()
-                    return@LaunchedEffect
-                }
-            }
-            delay(2000L)
-        }
-        if (recoveringSessionId == sid) {
-            recoveringSessionId = null
-            streamingBlocks = emptyList()
-            failedError = "连接超时，点击下方重试或重新打开该对话查看结果"
-        }
-    }
-
-    val isGenerating = streaming || recoveringSessionId != null
-
-    LaunchedEffect(displayMessages.size, isGenerating, streamingBlocks.size, streamContentSignal, failedError) {
-        val totalItems = displayMessages.size +
-            (if (isGenerating) 1 else 0) +
-            (if (failedError != null) 1 else 0)
-        if (totalItems > 0 && stickToBottom) {
-            listState.scrollToItem(index = totalItems - 1, scrollOffset = Int.MAX_VALUE)
-        }
-    }
-
-    fun startNewChat() {
-        if (streaming) return
-        activeApprovalTask = null
-        activeSessionId = null
-        displayMessages = emptyList()
-        streamingBlocks = emptyList()
-        failedError = null
-        failedRetryPrompt = null
-        historyLoadError = null
     }
 
     fun appendReasoning(chunk: String) {
@@ -471,11 +515,150 @@ fun MainShell(
         streamingBlocks = cur
     }
 
+    // 订阅当前运行中会话的实时事件流；手机熄屏/断流后自动同步快照并无损续接，永不 120s 误报超时
+    LaunchedEffect(activeSessionId, sessionRunning, resumeTrigger) {
+        val sid = activeSessionId ?: return@LaunchedEffect
+        if (!sessionRunning) return@LaunchedEffect
+        while (activeSessionId == sid && sessionRunning) {
+            var disconnected = false
+            api.subscribeChatSessionEvents(sid, activeEventSeq).collect { ev ->
+                if (ev.seq > activeEventSeq) activeEventSeq = ev.seq
+                when (ev) {
+                    is SessionStreamEvent.TurnStarted -> {
+                        sessionRunning = true
+                        streamingBlocks = emptyList()
+                        failedError = null
+                    }
+                    is SessionStreamEvent.Reasoning -> appendReasoning(ev.text)
+                    is SessionStreamEvent.Tool -> appendTool(ev.name, ev.status, ev.detail)
+                    is SessionStreamEvent.Token -> appendToken(ev.text)
+                    is SessionStreamEvent.QueuedUpdated -> {
+                        queuedMessages = ev.queued
+                    }
+                    is SessionStreamEvent.TurnCheckpoint -> {
+                        val blocksToSave = if (streamingBlocks.isNotEmpty()) {
+                            if (streamingBlocks.none { it is AgentBlock.Markdown } && ev.content.isNotBlank()) {
+                                streamingBlocks + AgentBlock.Markdown(ev.content)
+                            } else streamingBlocks
+                        } else if (ev.content.isNotBlank()) {
+                            listOf(AgentBlock.Markdown(ev.content))
+                        } else emptyList()
+                        if (ev.dbId > 0L && blocksToSave.isNotEmpty()) {
+                            sessionBlocksCache.getOrPut(sid) { mutableMapOf() }[ev.dbId] = blocksToSave
+                        }
+                        streamingBlocks = emptyList()
+                        val msgId = "srv_${ev.dbId}"
+                        if (displayMessages.none { it.id == msgId }) {
+                            displayMessages = displayMessages + DisplayMessage(
+                                id = msgId,
+                                isUser = false,
+                                blocks = blocksToSave
+                            )
+                        }
+                    }
+                    is SessionStreamEvent.QueuedAbsorbed -> {
+                        val msgId = "srv_${ev.dbId}"
+                        if (displayMessages.none { it.id == msgId }) {
+                            val item = if (ev.event || ev.content.startsWith(BG_EVENT_PREFIX)) {
+                                DisplayMessage(
+                                    id = msgId,
+                                    isUser = false,
+                                    isSystemNotice = true,
+                                    userText = formatBgEventNotice(ev.content)
+                                )
+                            } else {
+                                val (wsTag, clean) = parseUserDisplay(ev.content)
+                                DisplayMessage(
+                                    id = msgId,
+                                    isUser = true,
+                                    workspaceTag = wsTag,
+                                    userText = clean
+                                )
+                            }
+                            displayMessages = displayMessages + item
+                        }
+                    }
+                    is SessionStreamEvent.DetachedToBg -> {
+                        val finalBlocks = if (streamingBlocks.none { it is AgentBlock.Markdown } && ev.content.isNotBlank()) {
+                            streamingBlocks + AgentBlock.Markdown(ev.content)
+                        } else streamingBlocks
+                        if (ev.dbId > 0L && finalBlocks.isNotEmpty()) {
+                            sessionBlocksCache.getOrPut(sid) { mutableMapOf() }[ev.dbId] = finalBlocks
+                        }
+                        streamingBlocks = emptyList()
+                        detaching = false
+                        syncSessionSnapshot(sid, reloadMessages = true)
+                        refreshMetadata()
+                    }
+                    is SessionStreamEvent.Done -> {
+                        val finalBlocks = if (streamingBlocks.none { it is AgentBlock.Markdown } && ev.content.isNotBlank()) {
+                            streamingBlocks + AgentBlock.Markdown(ev.content)
+                        } else streamingBlocks
+                        if (ev.dbId > 0L && finalBlocks.isNotEmpty()) {
+                            sessionBlocksCache.getOrPut(sid) { mutableMapOf() }[ev.dbId] = finalBlocks
+                        }
+                        streamingBlocks = emptyList()
+                        stopping = false
+                        detaching = false
+                        syncSessionSnapshot(sid, reloadMessages = true)
+                        refreshMetadata()
+                    }
+                    is SessionStreamEvent.Cancelled -> {
+                        streamingBlocks = emptyList()
+                        stopping = false
+                        detaching = false
+                        syncSessionSnapshot(sid, reloadMessages = true)
+                    }
+                    is SessionStreamEvent.Error -> {
+                        failedError = ev.message
+                        streamingBlocks = emptyList()
+                        sessionRunning = false
+                        stopping = false
+                        detaching = false
+                    }
+                    is SessionStreamEvent.Disconnected -> {
+                        disconnected = true
+                    }
+                }
+            }
+            if (activeSessionId != sid) break
+            if (disconnected || sessionRunning) {
+                delay(1500L)
+                syncSessionSnapshot(sid, reloadMessages = true)
+            }
+        }
+    }
+
+    LaunchedEffect(displayMessages.size, sessionRunning, streamingBlocks.size, streamContentSignal, failedError) {
+        val totalItems = displayMessages.size +
+            (if (sessionRunning) 1 else 0) +
+            (if (failedError != null) 1 else 0)
+        if (totalItems > 0 && stickToBottom) {
+            listState.scrollToItem(index = totalItems - 1, scrollOffset = Int.MAX_VALUE)
+        }
+    }
+
+    fun startNewChat() {
+        activeApprovalTask = null
+        activeSessionId = null
+        activeEventSeq = 0L
+        sessionRunning = false
+        stopping = false
+        detaching = false
+        displayMessages = emptyList()
+        streamingBlocks = emptyList()
+        queuedMessages = emptyList()
+        failedError = null
+        failedRetryPrompt = null
+        historyLoadError = null
+        scope.launch { refreshBgTasks() }
+    }
+
     fun sendChat(customText: String? = null, overrideWs: WorkspaceOverview? = null) {
         val ws = overrideWs ?: selectedWorkspace
         if (overrideWs != null) selectedWorkspace = overrideWs
         val userRaw = (customText ?: inputText).trim()
-        if (userRaw.isEmpty() || streaming) return
+        if (userRaw.isEmpty() || submitting) return
         if (customText == null) inputText = ""
         activeApprovalTask = null
         failedError = null
@@ -493,95 +676,73 @@ fun MainShell(
         }
 
         scope.launch {
-            streaming = true
-            streamingBlocks = emptyList()
-            var streamErr: String? = null
-            var finalDoneContent = ""
-
+            submitting = true
             try {
-        val sid = activeSessionId ?: api.createChatSession(
+                val sid = activeSessionId ?: api.createChatSession(
                     ws?.let { "${it.name} · ${userRaw.take(12)}" } ?: userRaw.take(18)
                 ).also {
                     activeSessionId = it.id
+                    activeEventSeq = 0L
                     runCatching { api.listChatSessions() }.onSuccess { list ->
                         sessions = list.filterNot(::isFeishuSession)
                     }
                 }.id
 
-                val baselineAssistantId = runCatching { api.loadChatMessages(sid) }
-                    .getOrNull()
-                    ?.lastOrNull { it.role != "user" }
-                    ?.id ?: 0L
-
-                displayMessages = displayMessages + DisplayMessage(
-                    id = "local_u_${System.currentTimeMillis()}",
-                    isUser = true,
-                    workspaceTag = ws?.name,
-                    userText = userRaw
-                )
-
-                api.sendChatMessageStream(sid, payloadToServer).collect { ev ->
-                    when (ev) {
-                        is ChatStreamEvent.Reasoning -> appendReasoning(ev.text)
-                        is ChatStreamEvent.Tool -> appendTool(ev.name, ev.status, ev.detail)
-                        is ChatStreamEvent.Token -> appendToken(ev.text)
-                        is ChatStreamEvent.Done -> {
-                            finalDoneContent = ev.content
-                        }
-                        is ChatStreamEvent.Error -> {
-                            streamErr = ev.message
-                        }
-                    }
-                }
-
-                if (streamErr != null) {
-                    // 熄屏/切后台导致的网络断流：服务端 AI 仍在后台继续执行并落库，自动进入无缝恢复轮询！
-                    val isClientAbortOrNetwork = !streamErr!!.contains("HTTP 4")
-                    if (isClientAbortOrNetwork) {
-                        recoveringBaselineAssistantId = baselineAssistantId
-                        recoveringSessionId = sid
-                        failedRetryPrompt = userRaw to ws
-                    } else {
-                        failedError = streamErr
-                        failedRetryPrompt = userRaw to ws
-                    }
+                val res = api.submitChatMessage(sid, payloadToServer)
+                if (res.status == "queued") {
+                    // AI 执行期间的追问：先挂在输入框上方「排队中」，等服务端吸收时再按真实顺序落入消息流
+                    queuedMessages = res.queued
                 } else {
-                    // 如果服务端仅在 done 中返回完整正文且未推 token，补一个 Markdown 块
-                    val finalBlocks = if (streamingBlocks.none { it is AgentBlock.Markdown } && finalDoneContent.isNotBlank()) {
-                        streamingBlocks + AgentBlock.Markdown(finalDoneContent)
-                    } else {
-                        streamingBlocks
-                    }
-                    // 同步拉取服务端持久化的消息 ID，同时把本轮有序块挂到对应助手消息 ID 上
-                    val latestList = runCatching { api.loadChatMessages(sid) }.getOrNull()
-                    if (!latestList.isNullOrEmpty()) {
-                        val lastAssistant = latestList.lastOrNull { it.role != "user" }
-                        if (lastAssistant != null && finalBlocks.isNotEmpty()) {
-                            val map = sessionBlocksCache.getOrPut(sid) { mutableMapOf() }
-                            map[lastAssistant.id] = finalBlocks
-                        }
-                        val cacheForSession = sessionBlocksCache[sid]
-                        displayMessages = latestList.map { m ->
-                            serverMsgToDisplay(m, cacheForSession?.get(m.id))
-                        }
-                    } else if (finalBlocks.isNotEmpty()) {
+                    val msgId = res.msgId?.let { "srv_$it" } ?: "local_u_${System.currentTimeMillis()}"
+                    if (displayMessages.none { it.id == msgId }) {
                         displayMessages = displayMessages + DisplayMessage(
-                            id = "local_a_${System.currentTimeMillis()}",
-                            isUser = false,
-                            blocks = finalBlocks
+                            id = msgId,
+                            isUser = true,
+                            workspaceTag = ws?.name,
+                            userText = userRaw
                         )
                     }
-                    refreshMetadata()
+                    activeEventSeq = res.cursor
+                    streamingBlocks = emptyList()
+                    sessionRunning = true
                 }
             } catch (e: Throwable) {
-                failedError = e.message ?: "请求失败，请检查网络或服务端状态"
+                failedError = e.message ?: "发送失败，请检查网络或服务端状态"
                 failedRetryPrompt = userRaw to ws
             } finally {
-                streaming = false
-                if (recoveringSessionId == null) {
-                    streamingBlocks = emptyList()
-                }
+                submitting = false
             }
+        }
+    }
+
+    fun stopActiveTurn() {
+        val sid = activeSessionId ?: return
+        if (stopping) return
+        stopping = true
+        scope.launch {
+            runCatching { api.stopChatSession(sid) }
+            delay(300L)
+            syncSessionSnapshot(sid, reloadMessages = true)
+            stopping = false
+        }
+    }
+
+    fun detachActiveTurn() {
+        val sid = activeSessionId ?: return
+        if (detaching) return
+        detaching = true
+        scope.launch {
+            runCatching { api.detachChatSession(sid) }
+                .onFailure { detaching = false }
+        }
+    }
+
+    fun inspectBgTask(taskId: String) {
+        inspectingBgLoading = true
+        scope.launch {
+            runCatching { api.getChatBgTaskDetail(taskId) }
+                .onSuccess { inspectedBgTask = it }
+            inspectingBgLoading = false
         }
     }
 
@@ -870,12 +1031,68 @@ fun MainShell(
                 )
             }
         ) { innerPadding ->
+            val runningBgTasks = bgTasks.filter { it.status == "running" }
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
                     .imePadding()
             ) {
+                // 顶部「后台运行中」实时状态条（对标拾光桌面端）
+                if (runningBgTasks.isNotEmpty()) {
+                    val primary = runningBgTasks.first()
+                    Surface(
+                        onClick = {
+                            inspectedBgTask = null
+                            showBgTasksSheet = true
+                            scope.launch { refreshBgTasks() }
+                        },
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.82f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "后台运行中 (${runningBgTasks.size}) · ${primary.title}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (primary.stepSummary.isNotBlank()) {
+                                    Text(
+                                        text = primary.stepSummary,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "查看 ›",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
                 if (activeApprovalTask != null) {
                     InlineApprovalTaskView(
                         detail = activeApprovalTask!!,
@@ -935,7 +1152,7 @@ fun MainShell(
                             }
                         }
                     }
-                } else if (displayMessages.isEmpty() && !streaming && failedError == null) {
+                } else if (displayMessages.isEmpty() && !sessionRunning && failedError == null) {
                     // 极简豆包风欢迎页
                     Box(
                         modifier = Modifier
@@ -1025,13 +1242,13 @@ fun MainShell(
                         contentPadding = PaddingValues(vertical = 12.dp)
                     ) {
                         items(displayMessages, key = { it.id }) { msg ->
-                            if (msg.isUser) {
-                                UserMessageItem(msg.workspaceTag, msg.userText)
-                            } else {
-                                AssistantTurnItem(blocks = msg.blocks, isStreaming = false)
+                            when {
+                                msg.isSystemNotice -> SystemNoticeItem(msg.userText)
+                                msg.isUser -> UserMessageItem(msg.workspaceTag, msg.userText)
+                                else -> AssistantTurnItem(blocks = msg.blocks, isStreaming = false)
                             }
                         }
-                        if (streaming || recoveringSessionId != null) {
+                        if (sessionRunning) {
                             item(key = "streaming_turn") {
                                 AssistantTurnItem(
                                     blocks = streamingBlocks,
@@ -1059,6 +1276,98 @@ fun MainShell(
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    // AI 执行期间排队中的追问胶囊（未落入消息流，保证与模型真实顺序一致）
+                    if (queuedMessages.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.3f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "已排队（${queuedMessages.size} 条，AI 下一步自动回应）",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                                queuedMessages.forEach { q ->
+                                    val (_, clean) = parseUserDisplay(q.content)
+                                    Text(
+                                        text = "• $clean",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // AI 运行中的快捷控制条：支持随时「转后台」或「停止」
+                    if (sessionRunning) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                onClick = { detachActiveTurn() },
+                                enabled = !detaching && !stopping,
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.OpenInNew,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp),
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = if (detaching) "正在转后台..." else "转后台继续跑",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = { stopActiveTurn() },
+                                enabled = !stopping,
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Stop,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp),
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                    Text(
+                                        text = if (stopping) "正在停止..." else "停止",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                            }
+                        }
+                    }
                     selectedWorkspace?.let { ws ->
                         val srvText = if (ws.servers.isNotEmpty()) {
                             val first = ws.servers.first().serverName.ifBlank { ws.servers.first().serverId }
@@ -1150,8 +1459,11 @@ fun MainShell(
                                 onValueChange = { inputText = it },
                                 placeholder = {
                                     Text(
-                                        text = selectedWorkspace?.let { "向「${it.name}」提问..." }
-                                            ?: "点左侧 ＋ 选择工作区，说出问题...",
+                                        text = when {
+                                            sessionRunning -> "AI 执行中，可随时继续提问或插话..."
+                                            selectedWorkspace != null -> "向「${selectedWorkspace!!.name}」提问..."
+                                            else -> "点左侧 ＋ 选择工作区，说出问题..."
+                                        },
                                         style = MaterialTheme.typography.bodyMedium,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -1171,7 +1483,7 @@ fun MainShell(
 
                             IconButton(
                                 onClick = { launchVoice() },
-                                enabled = !streaming,
+                                enabled = !submitting,
                                 modifier = Modifier.size(38.dp)
                             ) {
                                 Icon(Icons.Default.Mic, contentDescription = "语音输入", modifier = Modifier.size(20.dp))
@@ -1179,7 +1491,7 @@ fun MainShell(
 
                             FilledIconButton(
                                 onClick = { sendChat() },
-                                enabled = !streaming && inputText.isNotBlank(),
+                                enabled = !submitting && inputText.isNotBlank(),
                                 modifier = Modifier.size(38.dp)
                             ) {
                                 Icon(
@@ -1393,6 +1705,196 @@ fun MainShell(
         )
     }
 
+    // 后台任务详情与管理半屏弹窗
+    if (showBgTasksSheet) {
+        ModalBottomSheet(onDismissRequest = {
+            showBgTasksSheet = false
+            inspectedBgTask = null
+        }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (inspectedBgTask != null) "后台任务详情" else "后台任务 (${bgTasks.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Row {
+                        if (inspectedBgTask != null) {
+                            TextButton(onClick = { inspectedBgTask = null }) { Text("返回列表") }
+                        }
+                        IconButton(onClick = {
+                            scope.launch {
+                                refreshBgTasks()
+                                inspectedBgTask?.task?.id?.let { inspectBgTask(it) }
+                            }
+                        }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "刷新", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+
+                if (inspectingBgLoading) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
+                    }
+                } else if (inspectedBgTask != null) {
+                    val detail = inspectedBgTask!!
+                    val t = detail.task
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = t.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "${if (t.kind == "remote") "远程命令" else "后台排查"} · 状态: ${t.status} · ${t.stepSummary}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (t.status == "running") {
+                                Button(
+                                    onClick = {
+                                        scope.launch {
+                                            runCatching { api.cancelChatBgTask(t.id) }
+                                            refreshBgTasks()
+                                            inspectBgTask(t.id)
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(32.dp)
+                                ) {
+                                    Text("停止该任务", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                    LazyColumn(
+                        modifier = Modifier.heightIn(max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (detail.blocks.isNotEmpty()) {
+                            item {
+                                AssistantTurnItem(
+                                    blocks = detail.blocks.map { it.toAgentBlock() },
+                                    isStreaming = t.status == "running"
+                                )
+                            }
+                        }
+                        if (detail.output.isNotBlank()) {
+                            item {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = detail.output,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(10.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if (bgTasks.isEmpty()) {
+                    Text(
+                        text = "当前暂无后台任务",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 20.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.heightIn(max = 400.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(bgTasks, key = { it.id }) { t ->
+                            val isRun = t.status == "running"
+                            Surface(
+                                onClick = { inspectBgTask(t.id) },
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                border = if (isRun) BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)) else null,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    if (isRun) {
+                                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                    } else {
+                                        Icon(
+                                            if (t.status == "succeeded") Icons.Default.CheckCircle else Icons.Default.Warning,
+                                            contentDescription = null,
+                                            tint = if (t.status == "succeeded") StatusGreen else StatusAmber,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = t.title,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${if (t.kind == "remote") "远程" else "排查"} · ${t.stepSummary.ifBlank { t.status }}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (isRun) {
+                                        TextButton(onClick = {
+                                            scope.launch {
+                                                runCatching { api.cancelChatBgTask(t.id) }
+                                                refreshBgTasks()
+                                            }
+                                        }) {
+                                            Text("停止", color = MaterialTheme.colorScheme.error)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if (showUnpairConfirm) {
         AlertDialog(
             onDismissRequest = { showUnpairConfirm = false },
@@ -1411,6 +1913,34 @@ fun MainShell(
                 TextButton(onClick = { showUnpairConfirm = false }) { Text("取消") }
             }
         )
+    }
+}
+
+@Composable
+private fun SystemNoticeItem(text: String) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                Icons.Default.Notifications,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer
+            )
+        }
     }
 }
 

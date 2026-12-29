@@ -332,11 +332,11 @@ fi"#,
         Ok(command.spawn()?)
     }
 
-    pub async fn run_shell(
+    pub fn build_shell_command(
         &self,
         cmd: &str,
         extra_env: &BTreeMap<String, String>,
-    ) -> (bool, String, String) {
+    ) -> Command {
         let mut command = if cfg!(windows) {
             let mut c = Command::new("powershell");
             c.args(["-NoProfile", "-Command", cmd]);
@@ -356,9 +356,18 @@ fi"#,
         for (k, v) in extra_env {
             command.env(k, v);
         }
-
-        command.env_remove("SHIGUANG_OSS_ACCESS_KEY_ID")
+        command
+            .env_remove("SHIGUANG_OSS_ACCESS_KEY_ID")
             .env_remove("SHIGUANG_OSS_ACCESS_KEY_SECRET");
+        command
+    }
+
+    pub async fn run_shell(
+        &self,
+        cmd: &str,
+        extra_env: &BTreeMap<String, String>,
+    ) -> (bool, String, String) {
+        let mut command = self.build_shell_command(cmd, extra_env);
         let res = tokio::time::timeout(std::time::Duration::from_secs(120), command.output()).await;
         match res {
             Ok(Ok(out)) => (

@@ -1,3 +1,6 @@
+use crate::chat_queue::{
+    ServerChatQueue, SubmitOutcome, SHELL_FAST_WAIT_MS, SSH_FAST_WAIT_MS,
+};
 use crate::cli_mgr::CliManager;
 use crate::crypto::sha256_hex;
 use crate::db_mgr::DbManager;
@@ -10,10 +13,17 @@ use serde_json::{json, Value};
 use shiguang_protocol::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const DIRECT_CHAT_MAX_TOOL_ROUNDS: usize = 64;
+
+enum DirectTurnExit {
+    Done,
+    Detached,
+    Cancelled,
+}
 
 pub(crate) struct FeishuTurnOutput {
     pub answer: String,
@@ -26,6 +36,7 @@ pub struct AgentRuntime {
     pub cli: Arc<CliManager>,
     pub ssh: Arc<SshManager>,
     pub db: Arc<DbManager>,
+    pub chat_queue: Arc<ServerChatQueue>,
     pub http: reqwest::Client,
     llm_http: reqwest::Client,
     pub ws_tx: broadcast::Sender<WsServerEvent>,
@@ -55,11 +66,13 @@ impl AgentRuntime {
             .read_timeout(std::time::Duration::from_secs(180))
             .build()
             .expect("init llm reqwest client");
+        let chat_queue = Arc::new(ServerChatQueue::new(ws_tx.clone()));
         Self {
             store,
             cli,
             ssh,
             db,
+            chat_queue,
             http,
             llm_http,
             ws_tx,
@@ -401,32 +414,804 @@ impl AgentRuntime {
         Ok(())
     }
 
-    /// Web 和飞书共享服务端会话；Web 通过 channel 接收 SSE，飞书直接使用最终答复。
+    /// 服务端直连对话异步提交入口（对标桌面端 chat_queue）：
+    /// - 会话空闲：立即落库用户消息并拉起后台 driver（与 HTTP 连接生命周期解耦）；
+    /// - 会话运行中：将用户追问入内存队列，不提前入库，同时唤醒等待中的工具转入后台；
+    ///   待主循环安全节点吸收时再按真实时间顺序入库，彻底避免顺序错乱与并发踩踏。
+    pub fn submit_direct_chat(
+        self: &Arc<Self>,
+        session_id: &str,
+        user_content: &str,
+        model_override: Option<&str>,
+    ) -> Result<Value> {
+        let model_ov = model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match self
+            .chat_queue
+            .submit_user(session_id, user_content.to_string(), model_ov.clone())
+        {
+            SubmitOutcome::Start { cancel, cursor } => {
+                let msg_id = match self
+                    .store
+                    .append_chat_message(session_id, "user", user_content, "")
+                {
+                    Ok(id) => id,
+                    Err(e) => {
+                        self.chat_queue.release(session_id);
+                        return Err(e);
+                    }
+                };
+                self.clone()
+                    .spawn_session_driver(session_id.to_string(), model_ov, cancel);
+                Ok(json!({
+                    "status": "started",
+                    "msg_id": msg_id,
+                    "cursor": cursor,
+                    "queued": []
+                }))
+            }
+            SubmitOutcome::Queued {
+                queue_id,
+                queued,
+                cursor,
+            } => Ok(json!({
+                "status": "queued",
+                "queue_id": queue_id,
+                "cursor": cursor,
+                "queued": queued
+            })),
+        }
+    }
+
+    /// 后台任务（如 SSH 远程命令、后台排查）完成后向原会话投递【后台通知】：
+    /// 会话运行中则入队由当前轮吸收，空闲则自动拉起新一轮 AI 汇总结果。
+    pub fn post_bg_event(self: &Arc<Self>, session_id: &str, text: String) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        if let Some((cancel, item)) = self.chat_queue.enqueue_bg_event(session_id, text) {
+            match self
+                .store
+                .append_chat_message(session_id, "user", &item.content, "")
+            {
+                Ok(db_id) => {
+                    self.chat_queue.emit(
+                        session_id,
+                        json!({
+                            "type": "queued_absorbed",
+                            "db_id": db_id,
+                            "content": item.content,
+                            "event": true,
+                            "answering": false,
+                        }),
+                    );
+                    self.clone()
+                        .spawn_session_driver(session_id.to_string(), None, cancel);
+                }
+                Err(e) => {
+                    tracing::warn!("后台通知入库失败({session_id}): {e:#}");
+                    self.chat_queue.release(session_id);
+                }
+            }
+        }
+    }
+
+    /// 兼容旧 SSE `/chat/sessions/:id/send`（供 Web 控制台及旧客户端调用）：
+    /// 底层统一走 `ServerChatQueue`，保证会话串行且不会并发踩踏。
     pub async fn run_direct_chat(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         user_content: &str,
         model_override: Option<&str>,
         sse_tx: tokio::sync::mpsc::Sender<Value>,
     ) -> Result<String> {
-        self.store.append_chat_message(session_id, "user", user_content, "")?;
-        let history = self.store.load_chat_messages(session_id, 40)?;
-        let mut model_msgs = vec![json!({
-            "role": "system",
-            "content": self.build_system_prompt(false, None)
-        })];
-        for m in history {
-            model_msgs.push(json!({
-                "role": m.role,
-                "content": m.content
-            }));
+        let (_, mut rx) = self.chat_queue.subscribe(session_id, u64::MAX);
+        let sub = self.submit_direct_chat(session_id, user_content, model_override)?;
+        if sub.get("status").and_then(Value::as_str) == Some("queued") {
+            let _ = sse_tx
+                .send(json!({
+                    "type": "queued",
+                    "queue_id": sub.get("queue_id"),
+                    "queued": sub.get("queued"),
+                }))
+                .await;
+            let _ = sse_tx.send(json!({ "type": "done", "content": "" })).await;
+            return Ok(String::new());
         }
-        let (content, reasoning, _paused) = self
-            .run_chat_loop(model_msgs, model_override, Some(&sse_tx), None, None)
-            .await?;
-        self.store.append_chat_message(session_id, "assistant", &content, &reasoning)?;
-        let _ = sse_tx.send(json!({ "type": "done", "content": content })).await;
-        Ok(content)
+        let mut final_text = String::new();
+        loop {
+            match rx.recv().await {
+                Ok(env) => {
+                    let kind = env
+                        .event
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    match kind {
+                        "reasoning" | "tool" | "token" => {
+                            let _ = sse_tx.send(env.event.clone()).await;
+                        }
+                        "done" | "detached_to_bg" | "cancelled" => {
+                            final_text = env
+                                .event
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let _ = sse_tx
+                                .send(json!({ "type": "done", "content": final_text }))
+                                .await;
+                            break;
+                        }
+                        "error" => {
+                            let _ = sse_tx.send(env.event.clone()).await;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        Ok(final_text)
+    }
+
+    fn spawn_session_driver(
+        self: Arc<Self>,
+        session_id: String,
+        initial_model_override: Option<String>,
+        initial_cancel: CancellationToken,
+    ) {
+        tokio::spawn(async move {
+            let mut cancel = initial_cancel;
+            let mut model_override = initial_model_override;
+            loop {
+                self.chat_queue.emit(
+                    &session_id,
+                    json!({ "type": "turn_started", "session_id": session_id }),
+                );
+                let exit = self
+                    .run_direct_turn(&session_id, model_override.as_deref(), &cancel)
+                    .await;
+                match exit {
+                    Ok(DirectTurnExit::Done) | Ok(DirectTurnExit::Detached) => {
+                        if let Some((next_cancel, batch)) = self.chat_queue.next_or_idle(&session_id)
+                        {
+                            model_override = batch
+                                .iter()
+                                .rev()
+                                .find_map(|p| p.model_override.clone());
+                            for item in &batch {
+                                match self.store.append_chat_message(
+                                    &session_id,
+                                    "user",
+                                    &item.content,
+                                    "",
+                                ) {
+                                    Ok(db_id) => {
+                                        self.chat_queue.emit(
+                                            &session_id,
+                                            json!({
+                                                "type": "queued_absorbed",
+                                                "db_id": db_id,
+                                                "content": item.content,
+                                                "event": item.event,
+                                                "answering": false,
+                                            }),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("排队消息入库失败({session_id}): {e:#}");
+                                    }
+                                }
+                            }
+                            cancel = next_cancel;
+                            continue;
+                        }
+                        break;
+                    }
+                    Ok(DirectTurnExit::Cancelled) => {
+                        self.chat_queue.release(&session_id);
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::error!("服务端对话执行出错({session_id}): {e:#}");
+                        self.chat_queue.emit(
+                            &session_id,
+                            json!({ "type": "error", "message": e.to_string() }),
+                        );
+                        self.chat_queue.release(&session_id);
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    async fn run_direct_turn(
+        self: &Arc<Self>,
+        session_id: &str,
+        model_override: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<DirectTurnExit> {
+        let history = self.store.load_chat_messages(session_id, 40)?;
+        let mut system_prompt = self.build_system_prompt(false, None);
+        let running_bg = self.chat_queue.running_bg_labels(&self.ssh);
+        if !running_bg.is_empty() {
+            system_prompt.push_str(&format!(
+                "\n<active_background_tasks>\n当前有 {} 个后台任务正在运行：{}\n（如用户询问进度或继续提新问题，直接自然回应，不要重复启动同一任务。）\n</active_background_tasks>\n",
+                running_bg.len(),
+                running_bg.join("；")
+            ));
+        }
+        let mut model_msgs = vec![json!({ "role": "system", "content": system_prompt })];
+        for m in history {
+            // 兼容合并历史上可能遗留的连续同角色消息，避免 DeepSeek 思考模式报 400
+            let same_role = model_msgs
+                .last()
+                .and_then(|v| v.get("role"))
+                .and_then(Value::as_str)
+                == Some(m.role.as_str());
+            if same_role && m.role == "user" {
+                if let Some(prev) = model_msgs.last_mut() {
+                    let old = prev.get("content").and_then(Value::as_str).unwrap_or("");
+                    prev["content"] = json!(format!("{old}\n\n{}", m.content));
+                }
+            } else {
+                model_msgs.push(json!({ "role": m.role, "content": m.content }));
+            }
+        }
+
+        let llm_cfg = resolve_llm_config(&self.store, model_override)?;
+        let policy = ServerExecutionPolicy::default();
+        let tools = server_tool_definitions(false, false, &policy);
+        let mut detach_base = self.chat_queue.detach_seq(session_id);
+        let mut final_content = String::new();
+        let mut final_reasoning = String::new();
+        let mut hit_round_limit = true;
+        let mut executed_tools: Vec<String> = Vec::new();
+        let task_title: String = model_msgs
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            .and_then(|m| m.get("content").and_then(Value::as_str))
+            .map(|s| {
+                let tail = s.rsplit("---\n").next().unwrap_or(s).trim();
+                tail.chars().take(36).collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "后台排查任务".into());
+
+        for round in 0..DIRECT_CHAT_MAX_TOOL_ROUNDS {
+            if cancel.is_cancelled() {
+                let partial = if final_content.trim().is_empty() {
+                    "（已中断）".to_string()
+                } else {
+                    format!("{}\n\n（已中断）", final_content.trim())
+                };
+                let db_id = self
+                    .store
+                    .append_chat_message(session_id, "assistant", &partial, &final_reasoning)?;
+                self.chat_queue.emit(
+                    session_id,
+                    json!({ "type": "cancelled", "db_id": db_id, "content": partial }),
+                );
+                return Ok(DirectTurnExit::Cancelled);
+            }
+
+            // 仅在用户主动点击「转后台」时拆离整轮对话；耗时命令/脚本本身由工具在 8s 后自动转后台，不随意拆离会话。
+            if round > 0 {
+                let manual_detach = self.chat_queue.detach_seq(session_id) != detach_base;
+                if manual_detach {
+                    let initial_blocks = self.chat_queue.active_blocks_clone(session_id);
+                    let step_desc = format!("后台继续排查（已执行 {round} 步）");
+                    let (bg_id, bg_cancel) = self.chat_queue.register_bg_investigation(
+                        session_id,
+                        task_title.clone(),
+                        step_desc,
+                        initial_blocks,
+                        &self.ssh,
+                    );
+                    let notice = format!(
+                        "已按你的要求将该任务转入后台持续执行（已完成 {round} 步，task_id={bg_id}，可在顶部「后台运行中」查看或停止）。现在你可以随时继续提问，完成后会自动汇报结果。"
+                    );
+                    let db_id = self
+                        .store
+                        .append_chat_message(session_id, "assistant", &notice, &final_reasoning)?;
+                    self.chat_queue.emit(
+                        session_id,
+                        json!({
+                            "type": "detached_to_bg",
+                            "task_id": bg_id,
+                            "title": task_title,
+                            "db_id": db_id,
+                            "content": notice,
+                        }),
+                    );
+                    self.clone().spawn_bg_investigation(
+                        bg_id,
+                        session_id.to_string(),
+                        task_title,
+                        model_msgs,
+                        model_override.map(str::to_string),
+                        round,
+                        executed_tools,
+                        final_reasoning,
+                        bg_cancel,
+                    );
+                    return Ok(DirectTurnExit::Detached);
+                }
+
+                // 吸收用户在 AI 执行期间发来的排队追问或后台完成通知（严格保证 DB 顺序与界面一致）
+                let batch = self.chat_queue.take_pending(session_id);
+                if !batch.is_empty() {
+                    let has_user = batch.iter().any(|p| !p.event);
+                    if has_user && (!executed_tools.is_empty() || !final_content.trim().is_empty()) {
+                        let cp_text = if !final_content.trim().is_empty() {
+                            final_content.trim().to_string()
+                        } else {
+                            let recent: Vec<&str> = executed_tools
+                                .iter()
+                                .rev()
+                                .take(4)
+                                .map(String::as_str)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect();
+                            format!(
+                                "（正在排查中，已完成 {} 步操作：{}，下面先回应你的新消息）",
+                                executed_tools.len(),
+                                recent.join(" → ")
+                            )
+                        };
+                        let cp_id = self.store.append_chat_message(
+                            session_id,
+                            "assistant",
+                            &cp_text,
+                            &final_reasoning,
+                        )?;
+                        final_content.clear();
+                        final_reasoning.clear();
+                        self.chat_queue.emit(
+                            session_id,
+                            json!({
+                                "type": "turn_checkpoint",
+                                "db_id": cp_id,
+                                "content": cp_text,
+                            }),
+                        );
+                    }
+                    for item in &batch {
+                        let db_id = self.store.append_chat_message(
+                            session_id,
+                            "user",
+                            &item.content,
+                            "",
+                        )?;
+                        self.chat_queue.emit(
+                            session_id,
+                            json!({
+                                "type": "queued_absorbed",
+                                "db_id": db_id,
+                                "content": item.content,
+                                "event": item.event,
+                                "answering": true,
+                            }),
+                        );
+                        model_msgs.push(json!({ "role": "user", "content": item.content }));
+                    }
+                    if has_user {
+                        model_msgs.push(json!({
+                            "role": "system",
+                            "content": "用户在你工作期间发来了上面的新消息。先在回复里简短回应（一两句即可），然后结合新消息继续或调整原任务；如果用户要求停下、改方向或补充条件，立刻照做。"
+                        }));
+                    }
+                }
+            }
+
+            if round >= 4 {
+                prune_old_tool_results(&mut model_msgs);
+            }
+
+            let cq = self.chat_queue.clone();
+            let sid_str = session_id.to_string();
+            let resp_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let partial = if final_content.trim().is_empty() {
+                        "（已中断）".to_string()
+                    } else {
+                        format!("{}\n\n（已中断）", final_content.trim())
+                    };
+                    let db_id = self.store.append_chat_message(session_id, "assistant", &partial, &final_reasoning)?;
+                    self.chat_queue.emit(session_id, json!({ "type": "cancelled", "db_id": db_id, "content": partial }));
+                    return Ok(DirectTurnExit::Cancelled);
+                }
+                r = stream_chat_completion(
+                    &self.llm_http,
+                    &llm_cfg,
+                    &model_msgs,
+                    Some(&tools),
+                    |kind, text| {
+                        cq.emit(&sid_str, json!({ "type": kind, "text": text }));
+                    },
+                ) => r,
+            };
+            let resp = resp_res?;
+
+            if !resp.reasoning.is_empty() {
+                final_reasoning.push_str(&resp.reasoning);
+            }
+            if resp.tool_calls.is_empty() {
+                final_content = resp.content;
+                hit_round_limit = false;
+                break;
+            }
+
+            let tc_json: Vec<Value> = resp
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": { "name": c.name, "arguments": c.arguments }
+                    })
+                })
+                .collect();
+            let mut assistant_msg = json!({
+                "role": "assistant",
+                "content": resp.content,
+                "tool_calls": tc_json
+            });
+            if !resp.reasoning.is_empty() {
+                assistant_msg["reasoning_content"] = json!(resp.reasoning);
+            }
+            model_msgs.push(assistant_msg);
+
+            for call in &resp.tool_calls {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                executed_tools.push(call.name.clone());
+                self.chat_queue.emit(
+                    session_id,
+                    json!({ "type": "tool", "name": call.name, "status": "running" }),
+                );
+                let args: Value =
+                    serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
+                let res = if call.name == "server_shell" {
+                    let cmd = args
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    self.run_shell_interruptible(cmd, session_id, detach_base)
+                        .await
+                } else {
+                    self.execute_server_tool_ctx(
+                        &call.name,
+                        &args,
+                        Some((session_id, detach_base)),
+                    )
+                    .await
+                };
+                // 若用户点「转后台」已由耗时命令本身接管转后台，消费掉本次 detach 信号，避免再把整个对话拆成后台子任务
+                if res.contains("\"background\": true") {
+                    detach_base = self.chat_queue.detach_seq(session_id);
+                }
+                self.chat_queue.emit(
+                    session_id,
+                    json!({
+                        "type": "tool",
+                        "name": call.name,
+                        "status": "done",
+                        "preview": res.chars().take(240).collect::<String>(),
+                    }),
+                );
+                model_msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": res
+                }));
+            }
+        }
+
+        if hit_round_limit && final_content.trim().is_empty() {
+            final_content = self
+                .summarize_round_limit(
+                    &llm_cfg,
+                    &mut model_msgs,
+                    &executed_tools,
+                    &mut final_reasoning,
+                    Some((session_id, None)),
+                )
+                .await;
+        }
+
+        let db_id = self.store.append_chat_message(
+            session_id,
+            "assistant",
+            &final_content,
+            &final_reasoning,
+        )?;
+        self.chat_queue.emit(
+            session_id,
+            json!({ "type": "done", "db_id": db_id, "content": final_content }),
+        );
+        Ok(DirectTurnExit::Done)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_bg_investigation(
+        self: Arc<Self>,
+        bg_id: String,
+        session_id: String,
+        title: String,
+        mut model_msgs: Vec<Value>,
+        model_override: Option<String>,
+        start_round: usize,
+        mut executed_tools: Vec<String>,
+        mut final_reasoning: String,
+        cancel: CancellationToken,
+    ) {
+        tokio::spawn(async move {
+            let llm_cfg = match resolve_llm_config(&self.store, model_override.as_deref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.chat_queue.finish_bg_investigation(
+                        &bg_id,
+                        "failed",
+                        format!("初始化失败：{e}"),
+                        e.to_string(),
+                        &self.ssh,
+                    );
+                    self.post_bg_event(&session_id, format!("后台排查「{title}」失败：{e}"));
+                    return;
+                }
+            };
+            let policy = ServerExecutionPolicy::default();
+            let tools = server_tool_definitions(false, false, &policy);
+            let mut final_content = String::new();
+            let mut hit_round_limit = true;
+
+            for round in start_round..DIRECT_CHAT_MAX_TOOL_ROUNDS {
+                if cancel.is_cancelled() {
+                    self.chat_queue.finish_bg_investigation(
+                        &bg_id,
+                        "cancelled",
+                        "已手动停止".into(),
+                        String::new(),
+                        &self.ssh,
+                    );
+                    return;
+                }
+                if round >= 4 {
+                    prune_old_tool_results(&mut model_msgs);
+                }
+                self.chat_queue.update_bg_investigation_event(
+                    &bg_id,
+                    Some(format!("已执行第 {} 步 · 整理分析中…", round + 1)),
+                    None,
+                );
+                let cq = self.chat_queue.clone();
+                let bid = bg_id.clone();
+                let resp_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        self.chat_queue.finish_bg_investigation(&bg_id, "cancelled", "已手动停止".into(), String::new(), &self.ssh);
+                        return;
+                    }
+                    r = stream_chat_completion(
+                        &self.llm_http,
+                        &llm_cfg,
+                        &model_msgs,
+                        Some(&tools),
+                        |kind, text| {
+                            let ev = json!({ "type": kind, "text": text });
+                            cq.update_bg_investigation_event(&bid, None, Some(&ev));
+                        },
+                    ) => r,
+                };
+                let resp = match resp_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::error!("后台排查任务失败({bg_id}): {e:#}");
+                        self.chat_queue.finish_bg_investigation(
+                            &bg_id,
+                            "failed",
+                            format!("执行失败：{e}"),
+                            e.to_string(),
+                            &self.ssh,
+                        );
+                        self.post_bg_event(&session_id, format!("后台排查「{title}」执行出错：{e}"));
+                        return;
+                    }
+                };
+                if !resp.reasoning.is_empty() {
+                    final_reasoning.push_str(&resp.reasoning);
+                }
+                if resp.tool_calls.is_empty() {
+                    final_content = resp.content;
+                    hit_round_limit = false;
+                    break;
+                }
+
+                let tc_json: Vec<Value> = resp
+                    .tool_calls
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "id": c.id,
+                            "type": "function",
+                            "function": { "name": c.name, "arguments": c.arguments }
+                        })
+                    })
+                    .collect();
+                let mut assistant_msg = json!({
+                    "role": "assistant",
+                    "content": resp.content,
+                    "tool_calls": tc_json
+                });
+                if !resp.reasoning.is_empty() {
+                    assistant_msg["reasoning_content"] = json!(resp.reasoning);
+                }
+                model_msgs.push(assistant_msg);
+
+                for call in &resp.tool_calls {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    executed_tools.push(call.name.clone());
+                    let start_ev = json!({ "type": "tool", "name": call.name, "status": "running" });
+                    self.chat_queue.update_bg_investigation_event(
+                        &bg_id,
+                        Some(format!("已执行第 {} 步 · {}", round + 1, call.name)),
+                        Some(&start_ev),
+                    );
+                    let args: Value =
+                        serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
+                    // 后台排查子任务内部直接执行工具（不再递归转后台）
+                    let res = self.execute_server_tool_ctx(&call.name, &args, None).await;
+                    let done_ev = json!({
+                        "type": "tool",
+                        "name": call.name,
+                        "status": "done",
+                        "preview": res.chars().take(240).collect::<String>(),
+                    });
+                    self.chat_queue
+                        .update_bg_investigation_event(&bg_id, None, Some(&done_ev));
+                    model_msgs.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": res
+                    }));
+                }
+            }
+
+            if cancel.is_cancelled() {
+                self.chat_queue.finish_bg_investigation(
+                    &bg_id,
+                    "cancelled",
+                    "已手动停止".into(),
+                    String::new(),
+                    &self.ssh,
+                );
+                return;
+            }
+
+            if hit_round_limit && final_content.trim().is_empty() {
+                final_content = self
+                    .summarize_round_limit(
+                        &llm_cfg,
+                        &mut model_msgs,
+                        &executed_tools,
+                        &mut final_reasoning,
+                        Some((&session_id, Some(&bg_id))),
+                    )
+                    .await;
+            }
+
+            let finished_text = if final_content.trim().is_empty() {
+                build_round_limit_fallback(&executed_tools)
+            } else {
+                final_content.trim().to_string()
+            };
+            self.chat_queue.finish_bg_investigation(
+                &bg_id,
+                "succeeded",
+                format!("已完成（共 {} 步）", executed_tools.len()),
+                finished_text.clone(),
+                &self.ssh,
+            );
+
+            // 若当前会话空闲，直接将完整无损的后台排查报告落库并推送给客户端；
+            // 若当前会话正在聊天，则通过【后台通知】回流队列由 AI 顺滑衔接。
+            if !self.chat_queue.is_running(&session_id) {
+                let report = format!("✅ **后台任务已完成**（{}）\n\n{}", title, finished_text);
+                if let Ok(db_id) = self.store.append_chat_message(
+                    &session_id,
+                    "assistant",
+                    &report,
+                    &final_reasoning,
+                ) {
+                    self.chat_queue.emit(
+                        &session_id,
+                        json!({
+                            "type": "done",
+                            "db_id": db_id,
+                            "content": report,
+                            "from_bg_task": bg_id,
+                        }),
+                    );
+                    return;
+                }
+            }
+            let preview: String = finished_text.chars().take(1800).collect();
+            self.post_bg_event(
+                &session_id,
+                format!("后台排查任务「{title}」（{bg_id}）已完成，结果如下：\n\n{preview}"),
+            );
+        });
+    }
+
+    async fn summarize_round_limit(
+        &self,
+        llm_cfg: &crate::llm::ActiveLlmConfig,
+        model_msgs: &mut Vec<Value>,
+        executed_tools: &[String],
+        final_reasoning: &mut String,
+        target: Option<(&str, Option<&str>)>,
+    ) -> String {
+        prune_old_tool_results(model_msgs);
+        model_msgs.push(json!({
+            "role": "user",
+            "content": format!(
+                "系统提示：本次任务已达到单轮最大工具调用步数（{} 轮），请立即停止继续执行，直接用简洁中文向用户汇报：\n\
+                 1. 已完成的操作与关键结果（如涉及文件写入、命令变更或外部接口提交，请明确列出状态）；\n\
+                 2. 尚未完成的部分与下一步计划；\n\
+                 3. 询问用户是否需要接着继续执行。",
+                DIRECT_CHAT_MAX_TOOL_ROUNDS
+            )
+        }));
+        let cq = self.chat_queue.clone();
+        let target_owned = target.map(|(s, b)| (s.to_string(), b.map(str::to_string)));
+        match stream_chat_completion(&self.llm_http, llm_cfg, model_msgs, None, |kind, text| {
+            if let Some((ref sid, ref bg)) = target_owned {
+                let ev = json!({ "type": kind, "text": text });
+                if let Some(bid) = bg {
+                    cq.update_bg_investigation_event(bid, None, Some(&ev));
+                } else {
+                    cq.emit(sid, ev);
+                }
+            }
+        })
+        .await
+        {
+            Ok(summary_resp) => {
+                if !summary_resp.reasoning.is_empty() {
+                    final_reasoning.push_str(&summary_resp.reasoning);
+                }
+                let mut text = summary_resp.content.trim().to_string();
+                if text.is_empty() {
+                    text = build_round_limit_fallback(executed_tools);
+                } else if !text.contains("继续") {
+                    text.push_str(&format!(
+                        "\n\n---\n已达到单轮最大执行步数（{} 轮）。是否需要我接着继续执行？请直接回复「继续」。",
+                        DIRECT_CHAT_MAX_TOOL_ROUNDS
+                    ));
+                }
+                text
+            }
+            Err(e) => {
+                tracing::warn!("达到工具轮次上限后生成收尾总结失败：{e:#}");
+                build_round_limit_fallback(executed_tools)
+            }
+        }
     }
 
     pub(crate) async fn feishu_turn(
@@ -786,9 +1571,11 @@ impl AgentRuntime {
             "你是「拾光（ShiGuang）」服务端常驻 AI 助手，运行在用户自部署的个人服务器上。\n\
              你能直接使用用户同步到服务端的模型配置、Skills、服务器清单与外部 CLI 工具（如 aliyun / lark-cli / ve / gh 等）。\n\
              工作原则：\n\
-             1. 回复简洁、结构化、先给结论再给细节；\n\
-             2. 调用外部 CLI 时直接通过 `server_shell` 执行，服务端已自动注入同步后的 PATH 与加密凭据环境变量；\n\
-             3. 沉淀可复用经验时可用 `create_skill`，它会自动同步回用户的本地拾光。\n",
+             1. 回复简洁、结构化、先给结论再给细节；查清核心结论后立即给出结论收尾，不要为了凑步数无休止深挖；\n\
+             2. 调用外部 CLI 或执行脚本时直接通过 `server_shell` 执行，服务端已自动注入同步后的 PATH 与加密凭据环境变量；\n\
+             3. 沉淀可复用经验时可用 `create_skill`，它会自动同步回用户的本地拾光；\n\
+             4. 耗时较长的远程服务器命令（`ssh_exec`）或服务端命令/脚本（`server_shell`）超过 8 秒会自动转为后台异步任务并在结束后自动发【后台通知】唤醒你，如返回 `background: true`，请简短告知用户并直接结束本轮回复，不要循环轮询阻塞聊天；\n\
+             5. 查询、查看日志或停止任何后台任务（远程命令、服务端脚本、后台排查）必须直接调用 `list_background_tasks` / `get_background_task` / `stop_background_task`，严禁用 `server_shell` 去搜进程；当用户说「停了 / 取消 / 算了 / 不用查了」时，立刻调用 `stop_background_task(all=true)` 停止所有运行中后台任务并简短确认已停止，严禁继续执行任何排查。\n",
         );
         if is_delegation {
             prompt.push_str(
@@ -910,8 +1697,250 @@ impl AgentRuntime {
         prompt
     }
 
+    /// 在直连对话中执行 `server_shell`：8 秒内结束直接返回输出；
+    /// 超时或收到用户追问/转后台信号时自动切入后台持续运行（不杀进程），完成后自动发【后台通知】唤醒原会话。
+    async fn run_shell_interruptible(
+        self: &Arc<Self>,
+        cmd: &str,
+        session_id: &str,
+        detach_base: u64,
+    ) -> String {
+        if cmd.is_empty() {
+            return "错误：command 不能为空".into();
+        }
+        let envs = self.cli.materialize_secrets(&self.store).unwrap_or_default();
+        let mut command = self.cli.build_shell_command(cmd, &envs);
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = match command.spawn() {
+            Ok(c) => c,
+            Err(e) => return format!("命令启动失败: {e}"),
+        };
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let out_buf = Arc::new(Mutex::new(String::new()));
+        let err_buf = Arc::new(Mutex::new(String::new()));
+        let bg_id_holder = Arc::new(Mutex::new(None::<String>));
+
+        // 实时读取 stdout / stderr，同时在转后台后同步更新后台任务预览
+        if let Some(mut r) = stdout_pipe {
+            let ob = out_buf.clone();
+            let bgh = bg_id_holder.clone();
+            let cq = self.chat_queue.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = r.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
+                    {
+                        let mut g = ob.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.len() < 64 * 1024 {
+                            g.push_str(&chunk);
+                        }
+                    }
+                    if let Some(tid) = bgh.lock().unwrap().clone() {
+                        cq.update_bg_shell_output(&tid, &chunk);
+                    }
+                }
+            });
+        }
+        if let Some(mut r) = stderr_pipe {
+            let eb = err_buf.clone();
+            let bgh = bg_id_holder.clone();
+            let cq = self.chat_queue.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = r.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
+                    {
+                        let mut g = eb.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.len() < 32 * 1024 {
+                            g.push_str(&chunk);
+                        }
+                    }
+                    if let Some(tid) = bgh.lock().unwrap().clone() {
+                        cq.update_bg_shell_output(&tid, &chunk);
+                    }
+                }
+            });
+        }
+
+        let cq = self.chat_queue.clone();
+        let sid_owned = session_id.to_string();
+        let fast_res = tokio::select! {
+            status = child.wait() => Some(status),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(SHELL_FAST_WAIT_MS)) => None,
+            _ = cq.wait_interrupted(&sid_owned, detach_base) => None,
+        };
+
+        if let Some(status_res) = fast_res {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let ok = status_res.map(|s| s.success()).unwrap_or(false);
+            let stdout = out_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let stderr = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut out = format!("exit_ok: {ok}\n");
+            if !stdout.trim().is_empty() {
+                out.push_str("stdout:\n");
+                out.push_str(&stdout.chars().take(6000).collect::<String>());
+                out.push('\n');
+            }
+            if !stderr.trim().is_empty() {
+                out.push_str("stderr:\n");
+                out.push_str(&stderr.chars().take(2000).collect::<String>());
+            }
+            return out;
+        }
+
+        // 超过快速等待窗口或收到新消息/转后台信号：自动转入后台持续执行
+        let short_cmd: String = cmd.lines().next().unwrap_or(cmd).chars().take(60).collect();
+        let (task_id, bg_cancel) =
+            self.chat_queue
+                .register_bg_shell(session_id, short_cmd.clone(), &self.ssh);
+        *bg_id_holder.lock().unwrap() = Some(task_id.clone());
+        let partial = {
+            let s = out_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let e = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if e.is_empty() { s } else { format!("{s}\n{e}") }
+        };
+        if !partial.is_empty() {
+            self.chat_queue.update_bg_shell_output(&task_id, &partial);
+        }
+
+        let rt = self.clone();
+        let tid = task_id.clone();
+        let sid = session_id.to_string();
+        let cmd_title = short_cmd.clone();
+        let ob = out_buf.clone();
+        let eb = err_buf.clone();
+        tokio::spawn(async move {
+            let outcome = tokio::select! {
+                _ = bg_cancel.cancelled() => {
+                    let _ = child.kill().await;
+                    rt.chat_queue.finish_bg_investigation(&tid, "cancelled", "已手动停止".into(), String::new(), &rt.ssh);
+                    return;
+                }
+                res = tokio::time::timeout(std::time::Duration::from_secs(600), child.wait()) => res,
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let stdout = ob.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let stderr = eb.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let combined = if stderr.trim().is_empty() {
+                stdout.clone()
+            } else {
+                format!("{stdout}\n[stderr]\n{stderr}")
+            };
+            let tail: String = {
+                let chars: Vec<char> = combined.chars().collect();
+                if chars.len() > 3000 {
+                    chars[chars.len() - 3000..].iter().collect()
+                } else {
+                    combined.clone()
+                }
+            };
+            match outcome {
+                Ok(Ok(st)) => {
+                    let ok = st.success();
+                    let status_str = if ok { "succeeded" } else { "failed" };
+                    let summary = format!("结束 (exit={:?})", st.code());
+                    rt.chat_queue.finish_bg_investigation(&tid, status_str, summary, tail.clone(), &rt.ssh);
+                    let notice = format!(
+                        "服务端后台命令/脚本{}（task_id={}，命令：`{}`，exit={:?}）\n输出尾部：\n```\n{}\n```",
+                        if ok { "执行成功" } else { "执行失败" },
+                        tid,
+                        cmd_title,
+                        st.code(),
+                        tail.trim()
+                    );
+                    rt.post_bg_event(&sid, notice);
+                }
+                Ok(Err(e)) => {
+                    rt.chat_queue.finish_bg_investigation(&tid, "failed", format!("执行失败：{e}"), e.to_string(), &rt.ssh);
+                    rt.post_bg_event(&sid, format!("服务端后台命令/脚本失败（task_id={tid}）：{e}"));
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    rt.chat_queue.finish_bg_investigation(&tid, "timeout", "执行超时 (600s)".into(), tail.clone(), &rt.ssh);
+                    rt.post_bg_event(&sid, format!("服务端后台命令/脚本超时（task_id={tid}，600s）\n已有输出：\n```\n{}\n```", tail.trim()));
+                }
+            }
+        });
+
+        serde_json::to_string_pretty(&json!({
+            "task_id": task_id,
+            "status": "running",
+            "background": true,
+            "notify": true,
+            "output": partial.chars().take(2000).collect::<String>(),
+            "note": "服务端命令/脚本耗时较长，已自动转入后台异步执行，完成后系统会自动发【后台通知】唤醒你汇报结果。现在请简短告知用户并结束本轮回复，不要循环等待。"
+        }))
+        .unwrap_or_default()
+    }
+
     async fn execute_server_tool(&self, name: &str, args: &Value) -> String {
+        self.execute_server_tool_ctx(name, args, None).await
+    }
+
+    async fn execute_server_tool_ctx(
+        &self,
+        name: &str,
+        args: &Value,
+        chat_ctx: Option<(&str, u64)>,
+    ) -> String {
         match name {
+            "list_background_tasks" => {
+                let sid_filter = chat_ctx.map(|(s, _)| s);
+                let list = self.chat_queue.list_bg_tasks(&self.ssh, sid_filter);
+                serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
+            }
+            "get_background_task" => {
+                let task_id = args
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if task_id.is_empty() {
+                    return "错误：task_id 不能为空".into();
+                }
+                match self.chat_queue.get_bg_task_detail(task_id, &self.ssh) {
+                    Some(detail) => serde_json::to_string_pretty(&detail).unwrap_or_default(),
+                    None => format!("未找到后台任务（task_id={task_id}）"),
+                }
+            }
+            "stop_background_task" => {
+                let stop_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+                let task_id = args
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if stop_all || task_id.is_empty() {
+                    let sid = chat_ctx.map(|(s, _)| s);
+                    let stopped = self.chat_queue.cancel_all_bg_tasks(&self.ssh, sid);
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "stopped_count": stopped.len(),
+                        "stopped": stopped,
+                        "note": if stopped.is_empty() { "当前已无运行中的后台任务" } else { "已全部停止" }
+                    }))
+                    .unwrap_or_default()
+                } else {
+                    let cancelled = self.chat_queue.cancel_bg_task(task_id, &self.ssh);
+                    serde_json::to_string_pretty(&json!({
+                        "ok": cancelled,
+                        "task_id": task_id,
+                        "cancelled": cancelled,
+                        "note": if cancelled { "已停止该后台任务" } else { "该任务已结束或不存在" }
+                    }))
+                    .unwrap_or_default()
+                }
+            }
             "server_shell" => {
                 let cmd = args.get("command").and_then(Value::as_str).unwrap_or("").trim();
                 if cmd.is_empty() {
@@ -1070,16 +2099,37 @@ impl AgentRuntime {
                     .and_then(Value::as_u64)
                     .unwrap_or(120)
                     .clamp(5, 3600);
+                let wait_ms = if chat_ctx.is_some() {
+                    SSH_FAST_WAIT_MS
+                } else {
+                    25_000
+                };
                 let req = SshExecRequest {
                     command: command.to_string(),
                     workdir,
                     timeout_secs,
-                    wait_ms: 25_000,
+                    wait_ms,
                 };
-                match self.ssh.start_exec(server_id, req).await {
-                    Ok(res) => {
+                let exec_res = if let Some((sid, detach_base)) = chat_ctx {
+                    let cq = self.chat_queue.clone();
+                    let sid_owned = sid.to_string();
+                    self.ssh
+                        .start_exec_interruptible(
+                            server_id,
+                            req,
+                            Some(sid_owned.clone()),
+                            async move {
+                                let _ = cq.wait_interrupted(&sid_owned, detach_base).await;
+                            },
+                        )
+                        .await
+                } else {
+                    self.ssh.start_exec(server_id, req).await.map(|r| (r, false))
+                };
+                match exec_res {
+                    Ok((res, moved_to_bg)) => {
                         let out: String = res.output.chars().take(8000).collect();
-                        serde_json::to_string_pretty(&json!({
+                        let mut payload = json!({
                             "task_id": res.task.id,
                             "status": res.task.status,
                             "exit_code": res.task.exit_code,
@@ -1087,8 +2137,15 @@ impl AgentRuntime {
                             "output": out,
                             "next_offset": res.next_offset,
                             "has_more": res.has_more,
-                        }))
-                        .unwrap_or_default()
+                        });
+                        if moved_to_bg {
+                            payload["background"] = json!(true);
+                            payload["notify"] = json!(true);
+                            payload["note"] = json!(
+                                "远程命令耗时较长或收到新消息，已自动转入后台异步执行，完成后系统会自动发【后台通知】唤醒你并汇报结果。现在请简短告知用户并结束本轮回复，不要循环 ssh_task_output 阻塞聊天。"
+                            );
+                        }
+                        serde_json::to_string_pretty(&payload).unwrap_or_default()
                     }
                     Err(e) => format!("SSH 执行失败: {e}"),
                 }
@@ -1634,6 +2691,42 @@ fn server_tool_definitions(
                     "user_approved": { "type": "boolean", "description": "用户是否已明确审批同意此 SQL" }
                 },
                 "required": ["database_id", "sql", "user_approved"]
+            }
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "list_background_tasks",
+            "description": "查看当前所有运行中及最近的后台任务（包括远程 SSH 命令、服务端脚本、手动转后台的排查任务）及其 task_id、状态与进度",
+            "parameters": { "type": "object", "properties": {} }
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "get_background_task",
+            "description": "查看指定后台任务的详细进度、已执行步骤与日志尾部输出",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "description": "后台任务 ID（如 rt_... / sh_... / bgi_...）" }
+                },
+                "required": ["task_id"]
+            }
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "stop_background_task",
+            "description": "立即停止指定的后台任务，或传 all=true 一键停止当前所有运行中的后台任务（用户说「停了/取消/不用查了」时必须直接调用本工具）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "description": "要停止的后台任务 ID；若传 all=true 可省略" },
+                    "all": { "type": "boolean", "description": "设为 true 时立刻停止所有运行中的后台任务" }
+                }
             }
         }
     }));

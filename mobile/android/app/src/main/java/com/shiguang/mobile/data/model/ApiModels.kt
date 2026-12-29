@@ -421,6 +421,95 @@ data class JobRunRecord(
 
 // ---- Streaming Events ----
 
+@Serializable
+data class LiveBlockDto(
+    val kind: String = "", // "thinking" | "tool" | "markdown"
+    val text: String = "",
+    val name: String = "",
+    val status: String = "",
+    val detail: String = ""
+)
+
+@Serializable
+data class QueuedUserItemDto(
+    val id: String = "",
+    val content: String = "",
+    @SerialName("created_at") val createdAt: String = ""
+)
+
+@Serializable
+data class ActiveBgTaskDto(
+    val id: String = "",
+    val kind: String = "remote", // "remote" | "investigation"
+    @SerialName("session_id") val sessionId: String = "",
+    val title: String = "",
+    val status: String = "running",
+    @SerialName("step_summary") val stepSummary: String = "",
+    @SerialName("started_at") val startedAt: String = "",
+    @SerialName("finished_at") val finishedAt: String? = null,
+    @SerialName("output_preview") val outputPreview: String = ""
+)
+
+@Serializable
+data class BgTaskDetailDto(
+    val task: ActiveBgTaskDto,
+    val blocks: List<LiveBlockDto> = emptyList(),
+    val output: String = ""
+)
+
+@Serializable
+data class ChatSessionStateResponse(
+    @SerialName("session_id") val sessionId: String = "",
+    val running: Boolean = false,
+    @SerialName("last_seq") val lastSeq: Long = 0,
+    @SerialName("active_blocks") val activeBlocks: List<LiveBlockDto> = emptyList(),
+    @SerialName("queued_messages") val queuedMessages: List<QueuedUserItemDto> = emptyList(),
+    @SerialName("bg_tasks") val bgTasks: List<ActiveBgTaskDto> = emptyList()
+)
+
+@Serializable
+data class SubmitChatResponse(
+    val status: String = "started", // "started" | "queued"
+    @SerialName("msg_id") val msgId: Long? = null,
+    @SerialName("queue_id") val queueId: String? = null,
+    val cursor: Long = 0,
+    val queued: List<QueuedUserItemDto> = emptyList()
+)
+
+sealed class SessionStreamEvent {
+    abstract val seq: Long
+
+    data class TurnStarted(override val seq: Long) : SessionStreamEvent()
+    data class Reasoning(override val seq: Long, val text: String) : SessionStreamEvent()
+    data class Tool(override val seq: Long, val name: String, val status: String, val detail: String = "") : SessionStreamEvent()
+    data class Token(override val seq: Long, val text: String) : SessionStreamEvent()
+    data class QueuedUpdated(override val seq: Long, val queued: List<QueuedUserItemDto>) : SessionStreamEvent()
+    data class QueuedAbsorbed(
+        override val seq: Long,
+        val dbId: Long,
+        val content: String,
+        val event: Boolean,
+        val answering: Boolean
+    ) : SessionStreamEvent()
+    data class TurnCheckpoint(override val seq: Long, val dbId: Long, val content: String) : SessionStreamEvent()
+    data class DetachedToBg(
+        override val seq: Long,
+        val taskId: String,
+        val title: String,
+        val dbId: Long,
+        val content: String
+    ) : SessionStreamEvent()
+    data class Done(
+        override val seq: Long,
+        val dbId: Long,
+        val content: String,
+        val fromBgTask: String? = null
+    ) : SessionStreamEvent()
+    data class Cancelled(override val seq: Long, val dbId: Long, val content: String) : SessionStreamEvent()
+    data class Error(override val seq: Long, val message: String) : SessionStreamEvent()
+    data class Disconnected(override val seq: Long = 0, val message: String = "") : SessionStreamEvent()
+}
+
 sealed class ChatStreamEvent {
     data class Token(val text: String) : ChatStreamEvent()
     data class Reasoning(val text: String) : ChatStreamEvent()

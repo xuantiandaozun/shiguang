@@ -39,6 +39,14 @@ pub enum WsServerEvent {
     CliStatusUpdated {
         status: CliRuntimeStatus,
     },
+    ChatSessionUpdated {
+        session_id: String,
+        status: String,
+        last_seq: u64,
+    },
+    BgTasksChanged {
+        active_count: usize,
+    },
     Pong,
 }
 

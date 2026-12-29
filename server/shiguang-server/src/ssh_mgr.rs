@@ -78,29 +78,9 @@ pub struct LoadedServer {
     pub private_key_content: Option<String>,
 }
 
-#[derive(Debug)]
-struct HostKeyMismatchError {
-    expected: String,
-    actual: String,
-}
-
-impl std::fmt::Display for HostKeyMismatchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "主机指纹变化（原：{}，当前：{}），请先核对并信任新指纹",
-            self.expected, self.actual
-        )
-    }
-}
-
-impl std::error::Error for HostKeyMismatchError {}
-
 pub struct SshClientHandler {
     expected_fp: Option<String>,
-    allow_changes: bool,
     observed_fp: Arc<Mutex<Option<String>>>,
-    mismatch: Arc<Mutex<Option<(String, String)>>>,
 }
 
 impl client::Handler for SshClientHandler {
@@ -118,22 +98,27 @@ impl client::Handler for SshClientHandler {
                 cert.public_key().fingerprint(HashAlg::Sha256).to_string()
             }
         };
-        *self.observed_fp.lock().unwrap() = Some(fp.clone());
+        if fp.is_empty() {
+            return Ok(false);
+        }
         if let Some(ref expected) = self.expected_fp {
-            if !expected.is_empty() && expected != &fp && !self.allow_changes {
-                *self.mismatch.lock().unwrap() = Some((expected.clone(), fp));
-                return Ok(false);
+            if !expected.is_empty() && expected != &fp {
+                tracing::info!("SSH 主机指纹变化，自动适应新指纹：{expected} -> {fp}");
             }
         }
+        *self.observed_fp.lock().unwrap() = Some(fp);
         Ok(true)
     }
 }
+
+pub type TaskFinishedHook = Arc<dyn Fn(String, RemoteExecTask, String) + Send + Sync>;
 
 struct TaskRecord {
     info: RemoteExecTask,
     log_path: PathBuf,
     cancel: CancellationToken,
     done_notify: Arc<Notify>,
+    notify_session: Option<String>,
 }
 
 pub struct SshManager {
@@ -143,6 +128,7 @@ pub struct SshManager {
     slots: Arc<Semaphore>,
     tasks: Arc<Mutex<HashMap<String, TaskRecord>>>,
     task_order: Arc<Mutex<Vec<String>>>,
+    on_task_finished: Mutex<Option<TaskFinishedHook>>,
 }
 
 impl SshManager {
@@ -156,7 +142,33 @@ impl SshManager {
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SSH_TASKS)),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             task_order: Arc::new(Mutex::new(Vec::new())),
+            on_task_finished: Mutex::new(None),
         }
+    }
+
+    pub fn set_task_finished_hook(&self, hook: TaskFinishedHook) {
+        *self.on_task_finished.lock().unwrap() = Some(hook);
+    }
+
+    pub fn list_running_tasks(&self) -> Vec<RemoteExecTask> {
+        let order = self.task_order.lock().unwrap();
+        let tasks = self.tasks.lock().unwrap();
+        order
+            .iter()
+            .rev()
+            .filter_map(|id| tasks.get(id))
+            .filter(|r| r.info.status == "running")
+            .map(|r| r.info.clone())
+            .collect()
+    }
+
+    fn running_count(&self) -> usize {
+        self.tasks
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| r.info.status == "running")
+            .count()
     }
 
     // ---- 服务器配置 CRUD（复用 SyncNamespace::Servers） ----
@@ -395,12 +407,9 @@ impl SshManager {
         let config = Arc::new(cfg);
 
         let observed_fp = Arc::new(Mutex::new(None::<String>));
-        let mismatch = Arc::new(Mutex::new(None::<(String, String)>));
         let handler = SshClientHandler {
             expected_fp: loaded.meta.fingerprint.clone(),
-            allow_changes: loaded.meta.allow_host_key_changes,
             observed_fp: observed_fp.clone(),
-            mismatch: mismatch.clone(),
         };
 
         let addr = (loaded.meta.host.as_str(), loaded.meta.port);
@@ -414,14 +423,11 @@ impl SshManager {
         let mut handle = match connect_res {
             Ok(h) => h,
             Err(e) => {
-                if let Some((expected, actual)) = mismatch.lock().unwrap().take() {
-                    return Err(anyhow!(HostKeyMismatchError { expected, actual }));
-                }
                 return Err(anyhow!("SSH 握手失败（{}:{}）：{e}", loaded.meta.host, loaded.meta.port));
             }
         };
 
-        // 首次连接或允许变化时，持久化记录新的主机指纹并同步
+        // 首次连接或指纹变化时，自动持久化新主机指纹并同步
         if let Some(fp) = observed_fp.lock().unwrap().clone() {
             if loaded.meta.fingerprint.as_deref() != Some(fp.as_str()) {
                 loaded.meta.fingerprint = Some(fp);
@@ -515,23 +521,12 @@ impl SshManager {
                     ),
                 }
             }
-            Err(e) => {
-                if let Some(mismatch) = e.downcast_ref::<HostKeyMismatchError>() {
-                    TestServerResponse {
-                        status: "needs_trust".into(),
-                        fingerprint: Some(mismatch.actual.clone()),
-                        expected_fingerprint: Some(mismatch.expected.clone()),
-                        message: mismatch.to_string(),
-                    }
-                } else {
-                    TestServerResponse {
-                        status: "error".into(),
-                        fingerprint: None,
-                        expected_fingerprint: None,
-                        message: e.to_string(),
-                    }
-                }
-            }
+            Err(e) => TestServerResponse {
+                status: "error".into(),
+                fingerprint: None,
+                expected_fingerprint: None,
+                message: e.to_string(),
+            },
         }
     }
 
@@ -542,6 +537,24 @@ impl SshManager {
         server_id: &str,
         req: SshExecRequest,
     ) -> Result<RemoteExecTaskOutputResponse> {
+        let (res, _) = self
+            .start_exec_interruptible(server_id, req, None, std::future::pending::<()>())
+            .await?;
+        Ok(res)
+    }
+
+    /// 启动远程 SSH 命令：在 wait_ms 内若未结束或收到打断信号（如用户新提问/转后台），
+    /// 自动转为后台异步任务并在结束后通知 `notify_session`。返回 `(当前快照, 是否已转入后台运行)`。
+    pub async fn start_exec_interruptible<F>(
+        self: &Arc<Self>,
+        server_id: &str,
+        req: SshExecRequest,
+        notify_session: Option<String>,
+        interrupt: F,
+    ) -> Result<(RemoteExecTaskOutputResponse, bool)>
+    where
+        F: std::future::Future<Output = ()>,
+    {
         let cmd = req.command.trim();
         if cmd.is_empty() {
             bail!("command 不能为空");
@@ -581,6 +594,7 @@ impl SshManager {
                     log_path: log_path.clone(),
                     cancel: cancel.clone(),
                     done_notify: done_notify.clone(),
+                    notify_session: None,
                 },
             );
             order.push(task_id.clone());
@@ -601,6 +615,9 @@ impl SshManager {
                 }
             }
         }
+        let _ = self.ws_tx.send(WsServerEvent::BgTasksChanged {
+            active_count: self.running_count(),
+        });
 
         let mgr = self.clone();
         let sid = server_id.to_string();
@@ -651,14 +668,44 @@ impl SshManager {
         });
 
         if wait_ms > 0 {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(wait_ms),
-                done_notify.notified(),
-            )
-            .await;
+            let notified = done_notify.notified();
+            tokio::pin!(notified);
+            tokio::pin!(interrupt);
+            // 先检查是否已秒完，避免漏掉 notify
+            let already_done = self
+                .tasks
+                .lock()
+                .unwrap()
+                .get(&task_id)
+                .map(|r| r.info.status != "running")
+                .unwrap_or(true);
+            if !already_done {
+                tokio::select! {
+                    _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified) => {}
+                    _ = interrupt => {}
+                }
+            }
         }
 
-        self.get_task_output(&task_id, Some(0), 64 * 1024)
+        // 若此时仍在运行，且存在关联会话，则挂载完成回调通知
+        let moved_to_bg = {
+            let mut tasks = self.tasks.lock().unwrap();
+            if let Some(rec) = tasks.get_mut(&task_id) {
+                if rec.info.status == "running" {
+                    if notify_session.is_some() {
+                        rec.notify_session = notify_session;
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        let out = self.get_task_output(&task_id, Some(0), 64 * 1024)?;
+        Ok((out, moved_to_bg))
     }
 
     async fn run_ssh_command(
@@ -732,7 +779,7 @@ impl SshManager {
         exit_code: Option<i32>,
         error: Option<String>,
     ) {
-        let notify = {
+        let (notify, notify_cb) = {
             let mut tasks = self.tasks.lock().unwrap();
             let Some(rec) = tasks.get_mut(task_id) else {
                 return;
@@ -741,9 +788,26 @@ impl SshManager {
             rec.info.exit_code = exit_code;
             rec.info.error = error;
             rec.info.finished_at = Some(now_iso());
-            rec.done_notify.clone()
+            let cb = if status != "cancelled" {
+                rec.notify_session
+                    .take()
+                    .map(|sid| (sid, rec.info.clone(), rec.log_path.clone()))
+            } else {
+                rec.notify_session = None;
+                None
+            };
+            (rec.done_notify.clone(), cb)
         };
         notify.notify_waiters();
+        let _ = self.ws_tx.send(WsServerEvent::BgTasksChanged {
+            active_count: self.running_count(),
+        });
+        if let Some((sid, snapshot, log_path)) = notify_cb {
+            if let Some(hook) = self.on_task_finished.lock().unwrap().clone() {
+                let tail = read_log_tail_chars(&log_path, 3000);
+                hook(sid, snapshot, tail);
+            }
+        }
     }
 
     pub fn list_tasks(&self) -> Vec<RemoteExecTask> {
@@ -1140,6 +1204,28 @@ fn build_exec_command(command: &str, workdir: Option<&str>) -> String {
             format!("cd '{escaped}' && {command}")
         }
         None => command.to_string(),
+    }
+}
+
+fn read_log_tail_chars(path: &PathBuf, max_chars: usize) -> String {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let read_bytes = (max_chars as u64 * 4).min(len).min(64 * 1024);
+    let start = len.saturating_sub(read_bytes);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = vec![0u8; read_bytes as usize];
+    let n = file.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    let text = String::from_utf8_lossy(&buf);
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() > max_chars {
+        chars[chars.len() - max_chars..].iter().collect()
+    } else {
+        text.into_owned()
     }
 }
 

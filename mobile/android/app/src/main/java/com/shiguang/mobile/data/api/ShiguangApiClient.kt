@@ -10,9 +10,13 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -178,6 +182,137 @@ class ShiguangApiClient(
 
     suspend fun loadChatMessages(sessionId: String): List<ServerChatMessage> =
         get("/chat/sessions/$sessionId/messages")
+
+    suspend fun submitChatMessage(
+        sessionId: String,
+        content: String,
+        modelOverride: String? = null
+    ): SubmitChatResponse =
+        post("/chat/sessions/$sessionId/submit", SendServerChatRequest(content, modelOverride))
+
+    suspend fun getChatSessionState(sessionId: String): ChatSessionStateResponse =
+        get("/chat/sessions/$sessionId/state")
+
+    suspend fun stopChatSession(sessionId: String) {
+        postEmpty<JsonObject>("/chat/sessions/$sessionId/stop")
+    }
+
+    suspend fun detachChatSession(sessionId: String) {
+        postEmpty<JsonObject>("/chat/sessions/$sessionId/detach")
+    }
+
+    suspend fun listChatBgTasks(sessionId: String? = null): List<ActiveBgTaskDto> =
+        get("/chat/bg-tasks", if (sessionId != null) mapOf("session_id" to sessionId) else emptyMap())
+
+    suspend fun getChatBgTaskDetail(taskId: String): BgTaskDetailDto =
+        get("/chat/bg-tasks/$taskId")
+
+    suspend fun cancelChatBgTask(taskId: String) {
+        postEmpty<JsonObject>("/chat/bg-tasks/$taskId/cancel")
+    }
+
+    fun subscribeChatSessionEvents(
+        sessionId: String,
+        afterSeq: Long
+    ): Flow<SessionStreamEvent> = callbackFlow {
+        val req = Request.Builder()
+            .url(apiUrl("/chat/sessions/$sessionId/events", mapOf("after_seq" to afterSeq.toString())))
+            .withAuth()
+            .header("Accept", "text/event-stream")
+            .get()
+            .build()
+
+        val factory = EventSources.createFactory(sseHttp)
+        val listener = object : EventSourceListener() {
+            override fun onEvent(
+                eventSource: EventSource,
+                id: String?,
+                type: String?,
+                data: String
+            ) {
+                val env = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: return
+                val seq = env["seq"]?.jsonPrimitive?.longOrNull ?: id?.toLongOrNull() ?: 0L
+                val payload = env["event"]?.jsonObject ?: return
+                when (payload["type"]?.jsonPrimitive?.contentOrNull) {
+                    "turn_started" -> trySend(SessionStreamEvent.TurnStarted(seq))
+                    "reasoning" -> {
+                        val t = payload["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        if (t.isNotEmpty()) trySend(SessionStreamEvent.Reasoning(seq, t))
+                    }
+                    "tool" -> {
+                        val name = payload["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val status = payload["status"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val detail = payload["preview"]?.jsonPrimitive?.contentOrNull
+                            ?: payload["summary"]?.jsonPrimitive?.contentOrNull
+                            ?: payload["output"]?.jsonPrimitive?.contentOrNull
+                            ?: ""
+                        trySend(SessionStreamEvent.Tool(seq, name, status, detail))
+                    }
+                    "token" -> {
+                        val t = payload["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        if (t.isNotEmpty()) trySend(SessionStreamEvent.Token(seq, t))
+                    }
+                    "queued_updated" -> {
+                        val list = payload["queued"]?.jsonArray?.mapNotNull { el ->
+                            runCatching { json.decodeFromJsonElement<QueuedUserItemDto>(el) }.getOrNull()
+                        } ?: emptyList()
+                        trySend(SessionStreamEvent.QueuedUpdated(seq, list))
+                    }
+                    "queued_absorbed" -> {
+                        val dbId = payload["db_id"]?.jsonPrimitive?.longOrNull ?: 0L
+                        val content = payload["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val isEvent = payload["event"]?.jsonPrimitive?.booleanOrNull ?: false
+                        val answering = payload["answering"]?.jsonPrimitive?.booleanOrNull ?: false
+                        trySend(SessionStreamEvent.QueuedAbsorbed(seq, dbId, content, isEvent, answering))
+                    }
+                    "turn_checkpoint" -> {
+                        val dbId = payload["db_id"]?.jsonPrimitive?.longOrNull ?: 0L
+                        val content = payload["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        trySend(SessionStreamEvent.TurnCheckpoint(seq, dbId, content))
+                    }
+                    "detached_to_bg" -> {
+                        val taskId = payload["task_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val title = payload["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val dbId = payload["db_id"]?.jsonPrimitive?.longOrNull ?: 0L
+                        val content = payload["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        trySend(SessionStreamEvent.DetachedToBg(seq, taskId, title, dbId, content))
+                    }
+                    "done" -> {
+                        val dbId = payload["db_id"]?.jsonPrimitive?.longOrNull ?: 0L
+                        val content = payload["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val fromBg = payload["from_bg_task"]?.jsonPrimitive?.contentOrNull
+                        trySend(SessionStreamEvent.Done(seq, dbId, content, fromBg))
+                    }
+                    "cancelled" -> {
+                        val dbId = payload["db_id"]?.jsonPrimitive?.longOrNull ?: 0L
+                        val content = payload["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        trySend(SessionStreamEvent.Cancelled(seq, dbId, content))
+                    }
+                    "error" -> {
+                        val msg = payload["message"]?.jsonPrimitive?.contentOrNull ?: "服务端返回错误"
+                        trySend(SessionStreamEvent.Error(seq, msg))
+                    }
+                }
+            }
+
+            override fun onClosed(eventSource: EventSource) {
+                trySend(SessionStreamEvent.Disconnected(0L, "closed"))
+                close()
+            }
+
+            override fun onFailure(
+                eventSource: EventSource,
+                t: Throwable?,
+                response: Response?
+            ) {
+                val msg = response?.let { parseError(it).message } ?: t?.message ?: "连接中断"
+                trySend(SessionStreamEvent.Disconnected(0L, msg))
+                close()
+            }
+        }
+        val source = factory.newEventSource(req, listener)
+        awaitClose { source.cancel() }
+    }
 
     fun sendChatMessageStream(
         sessionId: String,

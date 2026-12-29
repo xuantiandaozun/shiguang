@@ -90,11 +90,19 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/tasks/:id", get(get_task))
         .route("/tasks/:id/reply", post(reply_task))
         .route("/tasks/:id/cancel", post(cancel_task))
-        // Server direct chat (for Web console)
+        // Server direct chat (for Web console & Android)
         .route("/chat/sessions", get(list_chat_sessions).post(create_chat_session))
         .route("/chat/sessions/:id", delete(delete_chat_session))
         .route("/chat/sessions/:id/messages", get(load_chat_messages))
         .route("/chat/sessions/:id/send", post(send_chat_message))
+        .route("/chat/sessions/:id/submit", post(submit_chat_message))
+        .route("/chat/sessions/:id/state", get(get_chat_session_state))
+        .route("/chat/sessions/:id/events", get(stream_chat_session_events))
+        .route("/chat/sessions/:id/stop", post(stop_chat_session))
+        .route("/chat/sessions/:id/detach", post(detach_chat_session))
+        .route("/chat/bg-tasks", get(list_chat_bg_tasks))
+        .route("/chat/bg-tasks/:id", get(get_chat_bg_task_detail))
+        .route("/chat/bg-tasks/:id/cancel", post(cancel_chat_bg_task))
         // CLI tools
         .route("/cli/tools", get(list_cli_tools))
         .route("/cli/tools/:id/install", post(install_cli_tool))
@@ -667,6 +675,7 @@ async fn send_chat_message(
             .run_direct_chat(&id, &content, model_override.as_deref(), tx.clone())
             .await
         {
+            tracing::error!("send_chat_message 失败({id}): {e:#}");
             let _ = tx
                 .send(json!({ "type": "error", "message": e.to_string() }))
                 .await;
@@ -681,6 +690,172 @@ async fn send_chat_message(
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+async fn submit_chat_message(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<SendServerChatRequest>,
+) -> Response {
+    if let Err(r) = state.authenticate(&headers, None) {
+        return r;
+    }
+    let content = req.content.trim();
+    if content.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "消息内容不能为空" })),
+        )
+            .into_response();
+    }
+    match state
+        .agent
+        .submit_direct_chat(&id, content, req.model_override.as_deref())
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => {
+            tracing::error!("submit_chat_message 失败({id}): {e:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn get_chat_session_state(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = state.authenticate(&headers, None) {
+        return r;
+    }
+    let snap = state.agent.chat_queue.snapshot(&id, &state.ssh);
+    Json(snap).into_response()
+}
+
+#[derive(Deserialize)]
+struct ChatEventsQuery {
+    after_seq: Option<u64>,
+    token: Option<String>,
+}
+
+async fn stream_chat_session_events(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<ChatEventsQuery>,
+) -> Response {
+    if let Err(r) = state.authenticate(&headers, q.token.as_deref()) {
+        return r;
+    }
+    let after_seq = q.after_seq.unwrap_or(0);
+    let (backlog, mut rx) = state.agent.chat_queue.subscribe(&id, after_seq);
+    let stream = async_stream::stream! {
+        let mut last_sent = after_seq;
+        for env in backlog {
+            if env.seq > last_sent {
+                last_sent = env.seq;
+                if let Ok(s) = serde_json::to_string(&env) {
+                    yield Ok::<Event, Infallible>(Event::default().id(env.seq.to_string()).data(s));
+                }
+            }
+        }
+        loop {
+            match rx.recv().await {
+                Ok(env) => {
+                    if env.seq > last_sent {
+                        last_sent = env.seq;
+                        if let Ok(s) = serde_json::to_string(&env) {
+                            yield Ok::<Event, Infallible>(Event::default().id(env.seq.to_string()).data(s));
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn stop_chat_session(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = state.authenticate(&headers, None) {
+        return r;
+    }
+    let stopped = state.agent.chat_queue.stop_session(&id);
+    Json(json!({ "stopped": stopped })).into_response()
+}
+
+async fn detach_chat_session(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = state.authenticate(&headers, None) {
+        return r;
+    }
+    let detached = state.agent.chat_queue.request_detach(&id);
+    Json(json!({ "detached": detached })).into_response()
+}
+
+#[derive(Deserialize)]
+struct BgTasksQuery {
+    session_id: Option<String>,
+}
+
+async fn list_chat_bg_tasks(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<BgTasksQuery>,
+) -> Response {
+    if let Err(r) = state.authenticate(&headers, None) {
+        return r;
+    }
+    let list = state
+        .agent
+        .chat_queue
+        .list_bg_tasks(&state.ssh, q.session_id.as_deref());
+    Json(list).into_response()
+}
+
+async fn get_chat_bg_task_detail(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = state.authenticate(&headers, None) {
+        return r;
+    }
+    match state.agent.chat_queue.get_bg_task_detail(&id, &state.ssh) {
+        Some(detail) => Json(detail).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "后台任务不存在或已过期" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn cancel_chat_bg_task(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = state.authenticate(&headers, None) {
+        return r;
+    }
+    let cancelled = state.agent.chat_queue.cancel_bg_task(&id, &state.ssh);
+    Json(json!({ "cancelled": cancelled })).into_response()
 }
 
 // ---- CLI Tools ----

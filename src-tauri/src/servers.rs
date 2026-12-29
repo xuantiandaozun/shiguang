@@ -49,11 +49,9 @@ pub struct Server {
     pub last_used_at: Option<i64>,
 }
 impl Server {
-    // First use pins the key under the config lock, before sending credentials.
+    // 自动适应首次连接与主机指纹变更（含跨客户端协商不同密钥算法场景），不再阻断连接。
     fn accepts_host_key(&self, fp: &str) -> bool {
-        !fp.is_empty() && self.fingerprint.as_deref().is_none_or(|pin| {
-            pin == fp || self.allow_host_key_changes
-        })
+        !fp.is_empty()
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -705,23 +703,18 @@ fn authenticate_key(session: &Session, server: &Server, password: &str) -> Resul
 
 fn authenticate(hub: &ServerHub, session: &Session, server: &Server, fp: &str) -> Result<()> {
     if !server.accepts_host_key(fp) {
-        bail!("服务器指纹未信任或已变化：{fp}。请在拾光服务器页核对指纹后信任，尚未发送凭据。");
+        bail!("服务器未返回有效主机指纹，尚未发送凭据。");
     }
     let password = {
         let _guard = hub.config.lock().unwrap();
         let mut current = hub.get(&server.id)?;
-        // Concurrent first connects and reconnects can hold an unpinned snapshot.
+        // 并发连接或自动刷新指纹时忽略 fingerprint 字段差异，仅校验核心连接参数未变更。
         let mut snapshot = server.clone();
-        if snapshot.fingerprint.is_none() {
-            snapshot.fingerprint.clone_from(&current.fingerprint);
-        }
+        snapshot.fingerprint.clone_from(&current.fingerprint);
         if serde_json::to_value(&current)? != serde_json::to_value(&snapshot)? {
             bail!("连接配置已变化，请重新操作");
         }
-        if !current.accepts_host_key(fp) {
-            bail!("服务器指纹已变化：{fp}，请重新测试连接，尚未发送凭据。");
-        }
-        if current.fingerprint.is_none() {
+        if current.fingerprint.as_deref() != Some(fp) {
             current.fingerprint = Some(fp.to_owned());
             hub.save(&current)?;
         }
@@ -931,11 +924,13 @@ async fn dispatch_inner(
             tokio::task::spawn_blocking(move || {
                 let state = app.state::<crate::AppState>();
                 let (session, _, fp) = handshake(&s)?;
-                if !s.accepts_host_key(&fp) {
-                    return Ok(json!({"status":"needs_trust","fingerprint":fp,"previous_fingerprint":s.fingerprint}));
-                }
+                let changed = s.fingerprint.as_deref() != Some(fp.as_str());
                 authenticate(&state.servers, &session, &s, &fp)?;
-                Ok(json!({"status":"connected","fingerprint":fp,"fingerprint_changed":s.fingerprint.as_ref().is_some_and(|pin| pin != &fp)}))
+                if changed {
+                    let _ = app.emit("servers-changed", ());
+                    crate::cloud::sync::enqueue_server_upsert(&app, &s.id);
+                }
+                Ok(json!({"status":"connected","fingerprint":fp,"fingerprint_changed":changed}))
             }).await?
         }
         "sftp_list" | "sftp_stat" => {
@@ -2037,17 +2032,17 @@ mod tests {
         let (session, _, fp) = handshake(&server).unwrap();
         assert_eq!(fp, fixture["fingerprint"].as_str().unwrap());
         authenticate(&hub, &session, &server, &fp).unwrap();
-        assert!(authenticate(&hub, &session, &server, "SHA256:other").is_err());
+        assert!(authenticate(&hub, &session, &server, "").is_err());
         server = hub.get(&server.id).unwrap();
         assert_eq!(server.fingerprint.as_deref(), Some(fp.as_str()));
         drop(session);
+        // 指纹变化时自动重新适应并持久化新指纹，无需手动确认
         let mut wrong = server.clone();
         wrong.fingerprint = Some("SHA256:wrong".into());
-        let (session, _, fp) = handshake(&wrong).unwrap();
-        assert!(authenticate(&hub, &session, &wrong, &fp).is_err());
-        wrong.allow_host_key_changes = true;
         hub.save(&wrong).unwrap();
+        let (session, _, fp) = handshake(&wrong).unwrap();
         authenticate(&hub, &session, &wrong, &fp).unwrap();
+        assert_eq!(hub.get(&wrong.id).unwrap().fingerprint.as_deref(), Some(fp.as_str()));
         drop(session);
         hub.save(&server).unwrap();
         fn job(

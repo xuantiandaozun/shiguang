@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod android_release;
 pub mod api;
+pub mod chat_queue;
 pub mod cli_mgr;
 pub mod config;
 pub mod crypto;
@@ -50,6 +51,34 @@ pub fn build_app(config: ServerConfig, start_scheduler: bool) -> Result<(Router,
         ws_tx.clone(),
         config.max_concurrent_tasks,
     ));
+    // 服务端后台 SSH 任务结束后，自动通过会话队列回流【后台通知】唤醒原会话 AI
+    {
+        let agent_weak = Arc::downgrade(&agent);
+        ssh.set_task_finished_hook(Arc::new(move |session_id, task, tail| {
+            if let Some(rt) = agent_weak.upgrade() {
+                let short_cmd: String = task.command.chars().take(80).collect();
+                let status_cn = match task.status.as_str() {
+                    "succeeded" => "执行成功",
+                    "timeout" => "执行超时",
+                    "failed" => "执行失败",
+                    other => other,
+                };
+                let mut notice = format!(
+                    "远程服务器「{}」后台命令{}（task_id={}，命令：`{}`，exit={:?}）",
+                    task.server_name, status_cn, task.id, short_cmd, task.exit_code
+                );
+                if let Some(err) = task.error.as_deref() {
+                    if !err.is_empty() {
+                        notice.push_str(&format!("\n错误：{err}"));
+                    }
+                }
+                if !tail.trim().is_empty() {
+                    notice.push_str(&format!("\n输出尾部：\n```\n{}\n```", tail.trim()));
+                }
+                rt.post_bg_event(&session_id, notice);
+            }
+        }));
+    }
     if start_scheduler {
         feishu::spawn_listener(agent.clone());
         spawn_server_scheduler(agent.clone());
