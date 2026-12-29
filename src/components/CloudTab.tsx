@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import QRCode from "qrcode";
 import {
   CliOverview,
   CloudStatusSnapshot,
@@ -37,6 +38,7 @@ export default function CloudTab() {
     url: string;
     expires_at: string;
     synced_items: number;
+    qrDataUrl?: string;
   } | null>(null);
 
   // Self-Deploy
@@ -358,10 +360,19 @@ export default function CloudTab() {
     setNotice(null);
     try {
       const inv = await ipc.cloudCreateDeviceInviteLink(60);
+      let qrDataUrl: string | undefined;
+      try {
+        qrDataUrl = await QRCode.toDataURL(inv.url, {
+          width: 220,
+          margin: 2,
+          color: { dark: "#0f172a", light: "#ffffff" },
+        });
+      } catch { /* ignore qr error */ }
       setGeneratedInvite({
         url: inv.url,
         expires_at: inv.expires_at,
         synced_items: inv.synced_items,
+        qrDataUrl,
       });
       try {
         await navigator.clipboard.writeText(inv.url);
@@ -462,7 +473,7 @@ export default function CloudTab() {
                 disabled={busy}
                 onClick={handleCreateDeviceInviteLink}
               >
-                生成设备导入链接（一次性）
+                扫码配对 / 导入链接（一次性）
               </button>
             </>
           )}
@@ -491,10 +502,10 @@ export default function CloudTab() {
       )}
 
       {generatedInvite && (
-        <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 space-y-2 text-xs">
+        <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3.5 space-y-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-semibold text-emerald-300">
-              一次性设备导入链接已就绪（用完即废 · 截止 {new Date(generatedInvite.expires_at).toLocaleString()}）
+              一次性设备导入码已就绪（用完即废 · 截止 {new Date(generatedInvite.expires_at).toLocaleString()}）
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -516,11 +527,27 @@ export default function CloudTab() {
               </button>
             </div>
           </div>
-          <div className="rounded-lg bg-slate-900/90 border border-slate-700 px-3 py-2 font-mono text-[11px] text-emerald-200 break-all select-all">
-            {generatedInvite.url}
-          </div>
-          <div className="text-slate-400">
-            在家中或重装后的拾光中打开「云端模式」→ 粘贴上方链接点击导入，即可自动拉取全部模型配置、服务器（含 SSH 私钥）、Skills 与云盘等用户插件。
+          <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4">
+            {generatedInvite.qrDataUrl && (
+              <div className="shrink-0 rounded-xl bg-white p-2 shadow-sm">
+                <img
+                  src={generatedInvite.qrDataUrl}
+                  alt="设备导入二维码"
+                  className="h-44 w-44 block"
+                />
+              </div>
+            )}
+            <div className="flex-1 min-w-0 space-y-2">
+              <div className="rounded-lg bg-slate-900/90 border border-slate-700 px-3 py-2 font-mono text-[11px] text-emerald-200 break-all select-all">
+                {generatedInvite.url}
+              </div>
+              <div className="text-slate-300 leading-relaxed">
+                • <b>手机端（拾光运维 App）</b>：打开 App → 点击「扫描桌面端一次性导入二维码」直接扫左侧二维码即可免密配对。
+              </div>
+              <div className="text-slate-400 leading-relaxed">
+                • <b>新电脑（桌面端）</b>：打开「云端模式」→ 粘贴上方链接点击导入，即可自动拉取全部模型配置、服务器（含 SSH 私钥）、数据库、工作区与用户插件。
+              </div>
+            </div>
           </div>
         </div>
       )}

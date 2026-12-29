@@ -1,10 +1,11 @@
 //! Windows device settings and persistent relay worker.
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#[path = "device_exec/mod.rs"]
+mod device_exec;
+mod device_management;
 #[cfg(windows)]
 #[path = "device_window/mod.rs"]
 mod device_window;
-#[path = "device_exec/mod.rs"]
-mod device_exec;
 #[path = "../../../device_transfer.rs"]
 mod transfer;
 use anyhow::{bail, Context, Result};
@@ -36,6 +37,9 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum FileOperation {
+    Manage {
+        action: Value,
+    },
     ReadText {
         #[serde(default)]
         offset: Option<usize>,
@@ -132,7 +136,14 @@ async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let first = args.next();
     let autostart = first.as_deref() == Some("--autostart");
-    if first.is_none() || autostart {
+    let updated = first.as_deref() == Some("--after-update");
+    if first.is_none() || autostart || updated {
+        if !device_management::startup(autostart || updated)? {
+            return Ok(());
+        }
+        if updated {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
         #[cfg(windows)]
         return device_window::show(tokio::runtime::Handle::current(), autostart);
         #[cfg(not(windows))]
@@ -150,13 +161,9 @@ async fn main() -> Result<()> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| bundled_bootstrap_token().map(str::to_string));
-    worker(
-        base,
-        name,
-        rename_only,
-        bootstrap,
-        |text| eprintln!("{text}"),
-    )
+    worker(base, name, rename_only, bootstrap, |text| {
+        eprintln!("{text}")
+    })
     .await
 }
 
@@ -226,7 +233,7 @@ async fn worker(
         }
         Err(error) => return Err(error).context("无法读取本机设备凭证"),
     };
-    if existing {
+    if existing && rename_only {
         if let Some(name) = name {
             client
                 .put(format!("{api}/name"))
@@ -289,6 +296,16 @@ async fn run(
             ))
         })?,
     );
+    if let Ok(v) = shiguang_server::device_release::VERSION.parse() {
+        request.headers_mut().insert("x-device-version", v);
+    }
+    let mut last_auto = device_management::enabled();
+    if let Some(enabled) = last_auto {
+        request.headers_mut().insert(
+            "x-device-autostart",
+            if enabled { "true" } else { "false" }.parse().unwrap(),
+        );
+    }
     let (mut socket, _) = connect_async(request).await?;
     *retry = 1;
     status("在线 · 已允许主端访问");
@@ -300,6 +317,19 @@ async fn run(
                     break;
                 };
                 let payload = match req.operation {
+                    Some(FileOperation::Manage { action }) => {
+                        while transfers.try_join_next().is_some() {}
+                        if matches!(action["kind"].as_str(), Some("update" | "stop"))
+                            && (!active_commands.lock().unwrap().is_empty()
+                                || !transfers.is_empty())
+                        {
+                            json!({"error":"有任务正在执行，请稍后重试"})
+                        } else {
+                            device_management::apply(api, &action, status)
+                                .await
+                                .unwrap_or_else(|err| json!({"error":err.to_string()}))
+                        }
+                    }
                     Some(FileOperation::RunCommand {
                         job_id,
                         secret,
@@ -426,9 +456,30 @@ async fn run(
                             .unwrap_or_else(|_| json!({ "error": "设备文件操作失败" }))
                     }
                 };
+                if payload["stopped"] == true || payload["restarting"] == true {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        socket.send(Message::Text(payload.to_string())),
+                    )
+                    .await;
+                    std::process::exit(0);
+                }
                 socket.send(Message::Text(payload.to_string())).await?;
             }
-            Message::Ping(_) => socket.flush().await?,
+            Message::Ping(_) => {
+                socket.flush().await?;
+                let current = device_management::enabled();
+                if current != last_auto {
+                    last_auto = current;
+                    if let Some(enabled) = current {
+                        socket
+                            .send(Message::Pong(
+                                if enabled { b"auto:1" } else { b"auto:0" }.to_vec(),
+                            ))
+                            .await?;
+                    }
+                }
+            }
             Message::Close(_) => break,
             _ => (),
         }
@@ -439,7 +490,11 @@ async fn run(
 fn execute(req: Request) -> Value {
     let path = Path::new(&req.path);
     match req.operation {
-        Some(FileOperation::Transfer { .. } | FileOperation::RunCommand { .. }) => {
+        Some(
+            FileOperation::Manage { .. }
+            | FileOperation::Transfer { .. }
+            | FileOperation::RunCommand { .. },
+        ) => {
             json!({"accepted":false})
         }
         Some(FileOperation::CancelCommand { .. }) => json!({"cancelled":false}),
@@ -451,11 +506,8 @@ fn execute(req: Request) -> Value {
         ),
         Some(FileOperation::ReadText { offset, max_chars }) => read_text(path, offset, max_chars)
             .unwrap_or_else(|err| json!({ "operation": "read_text", "error": err.to_string() })),
-        Some(FileOperation::CreateText { text, overwrite }) => {
-            create_text(path, text, overwrite).unwrap_or_else(
-                |err| json!({ "operation": "create_text", "error": err.to_string() }),
-            )
-        }
+        Some(FileOperation::CreateText { text, overwrite }) => create_text(path, text, overwrite)
+            .unwrap_or_else(|err| json!({ "operation": "create_text", "error": err.to_string() })),
         Some(FileOperation::EditText {
             mode,
             old_text,
@@ -472,8 +524,62 @@ fn recycle(path: &Path) -> Result<Value> {
     if !path.symlink_metadata()?.is_file() {
         bail!("仅支持将普通文件移入回收站");
     }
-    trash::delete(path).map_err(|e| anyhow::anyhow!("无法移入回收站：{e}"))?;
+    move_to_recycle_bin(path)?;
     Ok(json!({"recycled":true}))
+}
+
+#[cfg(windows)]
+fn move_to_recycle_bin(path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[cfg_attr(target_arch = "x86", repr(C, packed(1)))]
+    #[cfg_attr(not(target_arch = "x86"), repr(C))]
+    struct ShFileOpStructW {
+        hwnd: *mut core::ffi::c_void,
+        w_func: u32,
+        p_from: *const u16,
+        p_to: *const u16,
+        f_flags: u16,
+        f_any_operations_aborted: i32,
+        h_name_mappings: *mut core::ffi::c_void,
+        lpsz_progress_title: *const u16,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHFileOperationW(lp_file_op: *mut ShFileOpStructW) -> i32;
+    }
+    const FO_DELETE: u32 = 0x0003;
+    const FOF_SILENT: u16 = 0x0004;
+    const FOF_NOCONFIRMATION: u16 = 0x0010;
+    const FOF_ALLOWUNDO: u16 = 0x0040;
+    const FOF_NOERRORUI: u16 = 0x0400;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        bail!("路径包含非法空字符");
+    }
+    wide.push(0);
+    wide.push(0);
+
+    let mut op = ShFileOpStructW {
+        hwnd: core::ptr::null_mut(),
+        w_func: FO_DELETE,
+        p_from: wide.as_ptr(),
+        p_to: core::ptr::null(),
+        f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT,
+        f_any_operations_aborted: 0,
+        h_name_mappings: core::ptr::null_mut(),
+        lpsz_progress_title: core::ptr::null(),
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 || op.f_any_operations_aborted != 0 {
+        bail!("无法移入回收站（系统错误码 {rc}）");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn move_to_recycle_bin(_path: &Path) -> Result<()> {
+    bail!("当前平台暂不支持移入回收站");
 }
 
 const TEXT_LIMIT: usize = 48 * 1024;
@@ -549,7 +655,8 @@ fn create_text(path: &Path, text: String, overwrite: bool) -> Result<Value> {
     file.write_all(text.as_bytes())?;
     file.as_file().sync_all()?;
     if overwrite {
-        file.persist(path).map_err(|error| anyhow::Error::new(error.error))?;
+        file.persist(path)
+            .map_err(|error| anyhow::Error::new(error.error))?;
     } else {
         file.persist_noclobber(path).map_err(|error| {
             if error.error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -618,7 +725,8 @@ fn edit_text(
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(updated.as_bytes())?;
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| anyhow::Error::new(error.error))?;
+    file.persist(path)
+        .map_err(|error| anyhow::Error::new(error.error))?;
     Ok(json!({
         "operation": "edit_text",
         "mode": mode,
@@ -684,7 +792,8 @@ mod tests {
         .unwrap();
         assert_eq!(edited["operation"], "edit_text");
 
-        let appended = edit_text(&file, "append", None, None, Some("\ndelta".into()), false).unwrap();
+        let appended =
+            edit_text(&file, "append", None, None, Some("\ndelta".into()), false).unwrap();
         assert_eq!(appended["operation"], "edit_text");
 
         let read = read_text(&file, Some(0), Some(1000)).unwrap();

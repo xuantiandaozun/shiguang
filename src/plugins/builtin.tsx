@@ -13,6 +13,7 @@ import CaptureOverlay from "../windows/CaptureOverlay";
 import TodosTab from "../components/TodosTab";
 import TasksTab from "../components/TasksTab";
 import ServersTab from "../components/ServersTab";
+import DatabasesTab from "../components/DatabasesTab";
 import DelegationsTab from "../components/DelegationsTab";
 import WorkspacesTab from "../components/WorkspacesTab";
 import RecorderTab from "../components/RecorderTab";
@@ -45,6 +46,7 @@ const table = (): Record<string, React.ComponentType> => ({
   TodosTab,
   TasksTab,
   ServersTab,
+  DatabasesTab,
   DelegationsTab,
   WorkspacesTab,
   RecorderTab,

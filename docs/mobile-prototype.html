@@ -1,0 +1,871 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>拾光手机端 · 极简对话运维原型（分层渲染 + Markdown + 历史回显）</title>
+  <style>
+    :root {
+      --phone-bg: #ffffff;
+      --surface: #f4f6f9;
+      --border: #e5e7eb;
+      --text: #111827;
+      --text-2: #4b5563;
+      --text-3: #9ca3af;
+      --primary: #2563eb;
+      --primary-soft: #eff6ff;
+      --primary-border: #bfdbfe;
+      --green: #059669;
+      --green-soft: #ecfdf5;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --amber-border: #fde68a;
+      --red: #dc2626;
+      --red-soft: #fef2f2;
+      --red-border: #fecaca;
+      --shadow: 0 20px 60px rgba(15, 23, 42, 0.14);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+      background: linear-gradient(135deg, #e2e8f0 0%, #f1f5f9 50%, #e0e7ff 100%);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      gap: 32px;
+    }
+
+    /* 右侧说明面板 */
+    .side-notes {
+      max-width: 390px;
+      background: rgba(255, 255, 255, 0.88);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(255,255,255,0.95);
+      border-radius: 20px;
+      padding: 24px;
+      box-shadow: 0 12px 32px rgba(15,23,42,0.06);
+    }
+    .side-notes h2 { font-size: 18px; margin-bottom: 10px; color: #0f172a; }
+    .side-notes p { font-size: 13px; color: var(--text-2); line-height: 1.65; margin-bottom: 12px; }
+    .side-notes ul { padding-left: 18px; font-size: 13px; color: var(--text-2); line-height: 1.75; }
+    .side-notes li { margin-bottom: 6px; }
+    .side-notes .badge {
+      display: inline-block; font-size: 11px; font-weight: 600;
+      padding: 2px 8px; border-radius: 999px; background: var(--primary-soft); color: var(--primary);
+      margin-bottom: 10px;
+    }
+    .demo-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+    .demo-btn {
+      width: 100%; padding: 10px 14px; border-radius: 12px; border: none;
+      background: var(--primary); color: #fff; font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    .demo-btn.secondary {
+      background: #fff; color: var(--text); border: 1px solid var(--border);
+    }
+    .demo-btn:hover { opacity: 0.92; }
+
+    /* 手机外壳 */
+    .phone {
+      width: 390px;
+      height: 824px;
+      max-height: calc(100vh - 40px);
+      background: var(--phone-bg);
+      border-radius: 40px;
+      box-shadow: var(--shadow), 0 0 0 10px #0f172a;
+      overflow: hidden;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .status-bar {
+      height: 36px; padding: 10px 24px 0;
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 12px; font-weight: 600; color: var(--text); flex-shrink: 0;
+    }
+    .status-dot {
+      display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+      background: var(--green); margin-right: 5px;
+    }
+
+    .top-bar {
+      height: 52px; padding: 0 14px;
+      display: flex; align-items: center; justify-content: space-between;
+      border-bottom: 1px solid #f1f5f9; flex-shrink: 0;
+    }
+    .icon-btn {
+      width: 36px; height: 36px; border-radius: 12px; border: none; background: transparent;
+      display: flex; align-items: center; justify-content: center; cursor: pointer;
+      color: var(--text); font-size: 18px; position: relative;
+    }
+    .icon-btn:hover { background: var(--surface); }
+    .unread-dot {
+      position: absolute; top: 6px; right: 6px; width: 8px; height: 8px;
+      border-radius: 50%; background: var(--red); border: 1.5px solid #fff;
+    }
+    .top-center { display: flex; flex-direction: column; align-items: center; min-width: 0; }
+    .top-title { font-size: 15px; font-weight: 600; color: var(--text); max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .top-sub { font-size: 11px; color: var(--primary); margin-top: 1px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* 对话主区域 */
+    .chat-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px 15px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      scroll-behavior: smooth;
+    }
+    .chat-body::-webkit-scrollbar { width: 0; }
+
+    /* 空状态 */
+    .empty-state {
+      flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; padding: 20px 10px; gap: 14px;
+    }
+    .brand-orb {
+      width: 64px; height: 64px; border-radius: 20px; overflow: hidden;
+      display: flex; align-items: center; justify-content: center;
+      box-shadow: 0 10px 24px rgba(37, 99, 235, 0.18); background: #fff;
+    }
+    .brand-orb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .empty-state h1 { font-size: 20px; font-weight: 700; }
+    .empty-state p { font-size: 13px; color: var(--text-2); line-height: 1.55; max-width: 280px; }
+
+    .quick-prompts { width: 100%; display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+    .quick-prompt {
+      text-align: left; padding: 11px 14px; border-radius: 14px;
+      border: 1px solid var(--border); background: #fff; cursor: pointer;
+      font-size: 13px; color: var(--text); display: flex; justify-content: space-between; align-items: center;
+    }
+    .quick-prompt:hover { border-color: var(--primary-border); background: var(--primary-soft); }
+
+    /* 用户消息 */
+    .msg-user-wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
+    .ws-tag-inline {
+      font-size: 11px; color: var(--primary); background: var(--primary-soft);
+      border: 1px solid var(--primary-border); padding: 2px 8px; border-radius: 999px;
+    }
+    .user-bubble {
+      max-width: 85%;
+      background: var(--primary);
+      color: #fff;
+      padding: 10px 14px;
+      border-radius: 18px 18px 5px 18px;
+      font-size: 14px;
+      line-height: 1.55;
+      word-break: break-word;
+    }
+
+    /* AI 回复整体容器：三段彻底分离，干净无气泡套娃 */
+    .msg-ai-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      width: 100%;
+    }
+    .ai-header {
+      display: flex; align-items: center; gap: 7px;
+      font-size: 12px; font-weight: 600; color: var(--text-2);
+    }
+    .ai-header img { width: 20px; height: 20px; border-radius: 6px; }
+
+    /* ① 独立思考折叠块（默认收起） */
+    .think-card {
+      border-radius: 12px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      overflow: hidden;
+    }
+    .think-head {
+      padding: 8px 11px;
+      display: flex; align-items: center; justify-content: space-between;
+      cursor: pointer; font-size: 12px; color: #64748b; user-select: none;
+    }
+    .think-body {
+      display: none;
+      padding: 0 11px 10px 13px;
+      margin-left: 11px;
+      border-left: 2px solid #cbd5e1;
+      font-size: 12px;
+      line-height: 1.65;
+      color: #64748b;
+    }
+    .think-card.open .think-body { display: block; }
+
+    /* ② 独立工具调用时间线（默认收起） */
+    .tool-card {
+      border-radius: 12px;
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      overflow: hidden;
+    }
+    .tool-head {
+      padding: 8px 11px;
+      display: flex; align-items: center; justify-content: space-between;
+      cursor: pointer; font-size: 12px; color: #334155; font-weight: 500; user-select: none;
+      background: #fafafa;
+    }
+    .tool-pill-count {
+      font-size: 11px; padding: 1px 7px; border-radius: 999px;
+      background: var(--green-soft); color: var(--green); font-weight: 600; margin-left: 6px;
+    }
+    .tool-list {
+      display: none;
+      padding: 8px 11px 10px;
+      border-top: 1px solid #f1f5f9;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .tool-card.open .tool-list { display: flex; }
+    .tool-step {
+      display: flex; gap: 8px; align-items: flex-start;
+      font-size: 11.5px; line-height: 1.5;
+    }
+    .tool-dot {
+      width: 16px; height: 16px; border-radius: 50%; flex-shrink: 0; margin-top: 1px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 10px; font-weight: 700;
+      background: var(--green-soft); color: var(--green);
+    }
+    .tool-step-main { flex: 1; min-width: 0; }
+    .tool-step-title { font-weight: 600; color: #1e293b; display: flex; justify-content: space-between; }
+    .tool-step-sub {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11px; color: #64748b; margin-top: 2px;
+      background: #f8fafc; padding: 4px 7px; border-radius: 6px; word-break: break-all;
+    }
+
+    /* ③ 独立 Markdown 正文区（豆包风白底全宽清晰排版） */
+    .md-content {
+      font-size: 14.5px;
+      line-height: 1.72;
+      color: var(--text);
+      padding: 2px 2px;
+    }
+    .md-content h3 { font-size: 15px; font-weight: 700; margin: 10px 0 6px; color: #0f172a; }
+    .md-content p { margin-bottom: 8px; }
+    .md-content p:last-child { margin-bottom: 0; }
+    .md-content ul, .md-content ol { padding-left: 18px; margin: 6px 0 8px; }
+    .md-content li { margin-bottom: 4px; }
+    .md-content code {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 12.5px; background: #f1f5f9; color: #0f172a;
+      padding: 1px 5px; border-radius: 5px;
+    }
+    .md-content blockquote {
+      border-left: 3px solid var(--primary);
+      background: #f8fafc;
+      padding: 7px 10px;
+      border-radius: 0 8px 8px 0;
+      margin: 8px 0;
+      font-size: 13px;
+      color: var(--text-2);
+    }
+    .code-block {
+      margin: 8px 0; border-radius: 12px; overflow: hidden;
+      background: #0f172a; color: #e2e8f0;
+    }
+    .code-block-head {
+      padding: 6px 11px; background: #1e293b;
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 11px; color: #94a3b8;
+    }
+    .code-copy {
+      border: none; background: transparent; color: #38bdf8; font-size: 11px; cursor: pointer;
+    }
+    .code-block pre {
+      padding: 10px 12px; overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11.5px; line-height: 1.55;
+    }
+    .md-table-wrap {
+      margin: 8px 0; overflow-x: auto; border: 1px solid var(--border); border-radius: 10px;
+    }
+    .md-table {
+      width: 100%; border-collapse: collapse; font-size: 12px; text-align: left;
+    }
+    .md-table th { background: #f8fafc; padding: 7px 10px; font-weight: 600; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    .md-table td { padding: 7px 10px; border-bottom: 1px solid #f1f5f9; white-space: nowrap; }
+    .md-table tr:last-child td { border-bottom: none; }
+
+    /* 内联审批卡片 */
+    .approval-card {
+      background: var(--amber-soft); border: 1px solid var(--amber-border);
+      border-radius: 14px; padding: 12px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .approval-card.approved { background: var(--green-soft); border-color: #a7f3d0; }
+    .approval-card.rejected { background: var(--red-soft); border-color: var(--red-border); }
+    .approval-head { display: flex; justify-content: space-between; font-size: 13px; font-weight: 700; color: #92400e; }
+    .approval-card.approved .approval-head { color: var(--green); }
+    .approval-card.rejected .approval-head { color: var(--red); }
+    .approval-actions { display: flex; gap: 8px; }
+    .approval-actions button { flex: 1; padding: 8px; border-radius: 10px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .btn-reject { background: #fff; border: 1px solid #d1d5db; color: var(--text-2); }
+    .btn-approve { background: var(--primary); border: none; color: #fff; }
+
+    /* HTTP 失败重试卡片 */
+    .error-card {
+      background: var(--red-soft); border: 1px solid var(--red-border);
+      border-radius: 14px; padding: 12px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .error-card-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .error-title { font-size: 13px; font-weight: 600; color: var(--red); }
+    .error-detail { font-size: 12px; color: #7f1d1d; line-height: 1.5; }
+    .retry-btn {
+      align-self: flex-start; padding: 6px 14px; border-radius: 999px; border: none;
+      background: var(--red); color: #fff; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+
+    /* 底部极简输入区 */
+    .composer-wrap {
+      padding: 8px 12px 14px; border-top: 1px solid #f1f5f9; background: #fff;
+      display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
+    }
+    .context-pill {
+      display: none; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 10px; border-radius: 12px;
+      background: var(--primary-soft); border: 1px solid var(--primary-border);
+      font-size: 11.5px; color: #1e40af;
+    }
+    .context-pill.visible { display: flex; }
+    .context-pill-main { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+    .context-pill-close { border: none; background: transparent; color: #60a5fa; font-size: 15px; cursor: pointer; }
+
+    .input-box {
+      display: flex; align-items: center; gap: 7px;
+      background: var(--surface); border-radius: 26px; padding: 5px 7px;
+      border: 1px solid transparent;
+    }
+    .input-box:focus-within { background: #fff; border-color: var(--primary-border); box-shadow: 0 0 0 3px rgba(37,99,235,0.08); }
+    .add-ws-btn {
+      width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--border);
+      background: #fff; color: var(--text); cursor: pointer; font-size: 20px; line-height: 1;
+      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .add-ws-btn.has-ws { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); }
+    .input-box input { flex: 1; border: none; background: transparent; outline: none; font-size: 14px; color: var(--text); padding: 6px 2px; }
+    .voice-btn {
+      width: 32px; height: 32px; border-radius: 50%; border: none; background: #fff;
+      color: var(--text-2); cursor: pointer; font-size: 15px; display: flex; align-items: center; justify-content: center;
+    }
+    .send-btn {
+      width: 34px; height: 34px; border-radius: 50%; border: none; background: var(--primary);
+      color: #fff; cursor: pointer; font-size: 15px; display: flex; align-items: center; justify-content: center;
+    }
+
+    /* 半屏弹窗与侧边抽屉 */
+    .sheet-mask, .drawer-mask {
+      position: absolute; inset: 0; background: rgba(15, 23, 42, 0.42); display: none; z-index: 30;
+    }
+    .sheet-mask { align-items: flex-end; }
+    .sheet-mask.open, .drawer-mask.open { display: flex; }
+    .sheet {
+      width: 100%; max-height: 76%; background: #fff; border-radius: 24px 24px 0 0;
+      padding: 14px 16px 20px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .sheet-handle { width: 36px; height: 4px; border-radius: 99px; background: #cbd5e1; margin: 0 auto 2px; }
+    .sheet-head { display: flex; justify-content: space-between; align-items: center; }
+    .sheet-search { width: 100%; padding: 9px 12px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); font-size: 13px; outline: none; }
+    .ws-list { overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+    .ws-item { padding: 11px 12px; border-radius: 14px; border: 1px solid var(--border); cursor: pointer; display: flex; flex-direction: column; gap: 5px; }
+    .ws-item.active { border-color: var(--primary); background: var(--primary-soft); }
+    .meta-pill { background: #f1f5f9; padding: 2px 7px; border-radius: 6px; font-size: 11px; color: #334155; }
+
+    .drawer {
+      width: 80%; height: 100%; background: #fff; padding: 48px 16px 20px;
+      display: flex; flex-direction: column; gap: 12px; box-shadow: 8px 0 30px rgba(0,0,0,0.12);
+    }
+    .drawer-title { font-size: 16px; font-weight: 700; display: flex; justify-content: space-between; align-items: center; }
+    .drawer-section { font-size: 11px; color: var(--text-3); font-weight: 600; margin-top: 4px; }
+    .history-item {
+      padding: 10px 12px; border-radius: 12px; background: var(--surface);
+      font-size: 13px; cursor: pointer; display: flex; flex-direction: column; gap: 3px;
+      border: 1px solid transparent;
+    }
+    .history-item.active { background: var(--primary-soft); border-color: var(--primary-border); }
+    .history-item small { font-size: 11px; color: var(--text-3); }
+    .drawer-footer {
+      margin-top: auto; padding-top: 12px; border-top: 1px solid var(--border);
+      font-size: 12px; color: var(--text-2); display: flex; justify-content: space-between; align-items: center;
+    }
+
+    @media (max-width: 860px) {
+      body { padding: 0; background: #fff; }
+      .side-notes { display: none; }
+      .phone { width: 100vw; height: 100vh; max-height: none; border-radius: 0; box-shadow: none; }
+    }
+  </style>
+</head>
+<body>
+
+  <div class="phone">
+    <div class="status-bar">
+      <span>12:40</span>
+      <span><span class="status-dot"></span>云端在线</span>
+    </div>
+
+    <div class="top-bar">
+      <button class="icon-btn" onclick="toggleDrawer(true)" title="历史对话">
+        ☰<span class="unread-dot" id="drawerBadge"></span>
+      </button>
+      <div class="top-center">
+        <div class="top-title" id="topTitle">新对话</div>
+        <div class="top-sub" id="topSub">点左下 ＋ 选择工作区</div>
+      </div>
+      <button class="icon-btn" onclick="startNewChat()" title="新对话">＋</button>
+    </div>
+
+    <div class="chat-body" id="chatBody"></div>
+
+    <div class="composer-wrap">
+      <div class="context-pill" id="contextPill">
+        <div class="context-pill-main" id="contextPillText" onclick="openContextPreview()"></div>
+        <button class="context-pill-close" onclick="selectWorkspace(null)">✕</button>
+      </div>
+      <div class="input-box">
+        <button class="add-ws-btn" id="addWsBtn" onclick="openSheet('wsSheet')" title="选择工作区">＋</button>
+        <input id="msgInput" type="text" placeholder="点左侧 ＋ 选择工作区，直接说出问题..." onkeydown="if(event.key==='Enter') sendMessage()" />
+        <button class="voice-btn" onclick="simulateVoice()" title="语音输入">🎙️</button>
+        <button class="send-btn" onclick="sendMessage()" title="发送">↑</button>
+      </div>
+    </div>
+
+    <!-- 工作区选择弹窗 -->
+    <div class="sheet-mask" id="wsSheet" onclick="if(event.target===this) closeSheet('wsSheet')">
+      <div class="sheet">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h3>选择工作区 (37)</h3>
+          <button class="icon-btn" onclick="closeSheet('wsSheet')">✕</button>
+        </div>
+        <input class="sheet-search" id="wsSearch" placeholder="搜索项目或服务器名..." oninput="renderWsList()" />
+        <div class="ws-list" id="wsList"></div>
+      </div>
+    </div>
+
+    <!-- 上下文详情弹窗 -->
+    <div class="sheet-mask" id="ctxSheet" onclick="if(event.target===this) closeSheet('ctxSheet')">
+      <div class="sheet">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h3 id="ctxTitle">已注入上下文</h3>
+          <button class="icon-btn" onclick="closeSheet('ctxSheet')">✕</button>
+        </div>
+        <div id="ctxContent" style="font-size:12.5px;color:#334155;line-height:1.7;overflow-y:auto;"></div>
+      </div>
+    </div>
+
+    <!-- 左侧历史抽屉（点击完整回显每条会话） -->
+    <div class="drawer-mask" id="drawerMask" onclick="if(event.target===this) toggleDrawer(false)">
+      <div class="drawer">
+        <div class="drawer-title">
+          <span style="display:inline-flex;align-items:center;gap:8px;">
+            <img src="../src-tauri/icons/128x128@2x.png" alt="拾光" style="width:24px;height:24px;border-radius:7px;" />
+            拾光 AI
+          </span>
+          <button class="icon-btn" onclick="toggleDrawer(false)">✕</button>
+        </div>
+        <button style="padding:10px;border-radius:12px;border:1px solid var(--primary-border);background:var(--primary-soft);color:var(--primary);font-weight:600;cursor:pointer;" onclick="startNewChat();toggleDrawer(false)">
+          ＋ 开启新对话
+        </button>
+
+        <div class="drawer-section">最近对话（点击即可完整回显）</div>
+        <div id="historyList" style="display:flex;flex-direction:column;gap:8px;overflow-y:auto;flex:1;"></div>
+
+        <div class="drawer-footer">
+          <span><span class="status-dot"></span>v0.1.0 · 云端在线</span>
+          <span style="display:flex;gap:12px;">
+            <span style="color:var(--primary);cursor:pointer;" onclick="alert('检查更新：当前已是最新')">更新</span>
+            <span style="color:var(--red);cursor:pointer;" onclick="alert('退出当前绑定')">重绑</span>
+          </span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 右侧改版重点说明 -->
+  <div class="side-notes">
+    <span class="badge">针对实测反馈 · 4 项重点改版</span>
+    <h2>聊天体验升级预览</h2>
+    <p>彻底解决「思考、工具、正文糊在一起 + 无 Markdown 渲染 + HTTP 报错无重试 + 历史点击不回显」的问题：</p>
+    <ul>
+      <li><b>① 思考过程独立折叠</b>：浅灰胶囊默认收起（<code>💭 已深度思考 3.8s ▾</code>），点击才展开，绝不抢正文视线。</li>
+      <li><b>② 工具调用独立时间线</b>：单独卡片默认收起（<code>⚙ 已完成 3 项云端排查 ▾</code>），展开按步骤显示工具名、命令摘要和耗时。</li>
+      <li><b>③ AI 回复真 Markdown 排版</b>：去掉灰底气泡套娃，白底全宽展示标题、列表、加粗、行内代码、<b>可横向滚动表格</b>、<b>深色代码块（带复制）</b>。</li>
+      <li><b>④ HTTP 失败内联重试 + 历史完整回显</b>：网络超时/报错直接展示红色重试卡片；点击左侧抽屉任意历史会话，立刻完整回显多轮记录和对应工作区。</li>
+    </ul>
+    <div class="demo-actions">
+      <button class="demo-btn" onclick="openSession('s1')">▶ 预览：分层折叠 + Markdown 表格/代码块</button>
+      <button class="demo-btn secondary" onclick="openSession('s2')">▶ 预览：历史会话切换回显（长虹服务端）</button>
+      <button class="demo-btn secondary" onclick="simulateHttpError()">▶ 预览：HTTP 失败卡片 + 一键重试</button>
+    </div>
+  </div>
+
+<script>
+const WORKSPACES = [
+  { name: "新超阳", servers: ["新超阳阿里云服务器 (8.137.168.238)"], databases: ["xinchaoyang_prod (MySQL)"], git: "", summary: "分组：公司 | 客户核心业务系统" },
+  { name: "长虹服务端", servers: ["长虹新服务器 (8.137.188.173)", "长虹旧系统 (120.25.217.55)"], databases: ["changhong_prod (MySQL)"], git: "http://47.108.138.33:82/xuantian/ch_vue.git", summary: "分组：公司 | Go QMPlusServer 服务端" },
+  { name: "公司农药系统", servers: ["java独立农药系统服务器 (47.112.180.65)"], databases: ["nongyao_db (MySQL)"], git: "", summary: "分组：公司 | Java 独立农药系统" },
+  { name: "宾之郎1.0", servers: ["宾之郎1.0服务器 (47.112.116.160)"], databases: ["bzl_main (MySQL)"], git: "", summary: "分组：公司 | 宾之郎 1.0 业务" },
+  { name: "翠红APP", servers: ["翠红营销APP服务器 (47.108.152.164)"], databases: [], git: "http://47.108.138.33:82/2205584662/zhyx-app-ch-api.git", summary: "分组：公司 | 翠红营销 APP API" }
+];
+
+const SESSIONS = {
+  s1: {
+    id: "s1",
+    title: "新超阳磁盘与数据库排查",
+    wsName: "新超阳",
+    time: "刚刚",
+    messages: [
+      {
+        role: "user",
+        ws: "新超阳",
+        text: "新超阳客户说提交订单报错，去服务器看看是不是磁盘或数据库满了。"
+      },
+      {
+        role: "ai",
+        thinking: {
+          duration: "3.8s",
+          text: "用户反馈新超阳订单提交报错，怀疑磁盘或数据库满。已注入工作区「新超阳」，目标服务器为 8.137.168.238，数据库为 xinchaoyang_prod。先只读执行 df -h 与日志目录大小检查，再查近 1 小时异常订单与表空间占用，定位后再决定是否发起清理审批。"
+        },
+        tools: [
+          { name: "ssh_exec", target: "新超阳阿里云服务器", duration: "1.1s", detail: "df -h && du -sh /data/logs/*  →  / 分区使用率 97%，/data/logs 占 38.4G" },
+          { name: "sftp_read", target: "/data/logs/app.log (Tail)", duration: "0.6s", detail: "ERROR: java.sql.SQLException: No space left on device" },
+          { name: "db_query (只读)", target: "xinchaoyang_prod", duration: "0.4s", detail: "SELECT status, COUNT(*) FROM orders WHERE created_at > NOW()-INTERVAL 1 HOUR" }
+        ],
+        mdHtml: `
+          <h3>排查结论</h3>
+          <p>已定位根因：服务器根分区 <b>磁盘已满（97%）</b>，导致 MySQL 写入时报 <code>No space left on device</code>。</p>
+          <div class="md-table-wrap">
+            <table class="md-table">
+              <thead><tr><th>检查项</th><th>当前值</th><th>状态</th></tr></thead>
+              <tbody>
+                <tr><td>根分区 /</td><td>97% (剩 1.2 GB)</td><td style="color:#dc2626;font-weight:600">严重告警</td></tr>
+                <tr><td>/data/logs 归档</td><td>38.4 GB (42个旧包)</td><td style="color:#d97706;font-weight:600">可清理</td></tr>
+                <tr><td>近1h异常订单</td><td>3 笔写入中断</td><td style="color:#2563eb;font-weight:600">待重试</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <blockquote>清理 14 天前的 <code>.gz</code> 归档日志即可立刻释放约 <b>32 GB</b>，不影响当前业务进程。</blockquote>
+        `,
+        approval: {
+          state: "pending",
+          target: "新超阳阿里云服务器",
+          desc: "清理 /data/logs 下超过 14 天的 .gz 历史归档日志并复查磁盘空间：",
+          cmd: "find /data/logs -name '*.log.*.gz' -mtime +14 -delete && df -h /"
+        }
+      }
+    ]
+  },
+  s2: {
+    id: "s2",
+    title: "长虹服务端接口超时定位",
+    wsName: "长虹服务端",
+    time: "昨天 18:20",
+    messages: [
+      { role: "user", ws: "长虹服务端", text: "帮我查一下长虹新服务器最近 50 行报错日志，看看是不是慢 SQL 引起的。" },
+      {
+        role: "ai",
+        thinking: { duration: "2.4s", text: "工作区为「长虹服务端」，优先排查长虹新服务器 8.137.188.173 上的 Go 服务日志与数据库连接池超时记录。" },
+        tools: [
+          { name: "ssh_exec", target: "长虹新服务器", duration: "0.9s", detail: "journalctl -u qmplus -n 50 --no-pager | grep -iE 'error|timeout|slow'" }
+        ],
+        mdHtml: `
+          <h3>日志分析结果</h3>
+          <p>近 50 行日志中捕获到 <b>6 次</b> 数据库查询超时，均指向同一张扫码流水表：</p>
+          <div class="code-block">
+            <div class="code-block-head"><span>sql</span><button class="code-copy" onclick="alert('已复制 SQL')">复制</button></div>
+            <pre>SELECT * FROM scan_records
+WHERE batch_no = 'CH20261228'
+ORDER BY created_at DESC LIMIT 200;</pre>
+          </div>
+          <ul>
+            <li><b>原因</b>：<code>batch_no</code> 字段缺少联合索引，触发了全表扫描（耗时 14.2s）。</li>
+            <li><b>建议</b>：在业务低峰期补充 <code>(batch_no, created_at)</code> 联合索引。</li>
+          </ul>
+        `
+      }
+    ]
+  },
+  s3: {
+    id: "s3",
+    title: "公司农药系统进程巡检",
+    wsName: "公司农药系统",
+    time: "12-27",
+    messages: [
+      { role: "user", ws: "公司农药系统", text: "巡检一下农药系统的 Java 进程内存和端口监听。" },
+      {
+        role: "ai",
+        thinking: { duration: "1.9s", text: "检查 47.112.180.65 的 JVM 内存与 8080 端口状态。" },
+        tools: [
+          { name: "ssh_exec", target: "java独立农药系统服务器", duration: "0.7s", detail: "ps aux | grep java && ss -tlnp | grep 8080" }
+        ],
+        mdHtml: `<p>巡检通过，一切正常：</p><ul><li><b>Java 进程</b>：运行稳定，RSS 占用 <code>1.42 GB</code>（上限 4 GB）</li><li><b>监听端口</b>：<code>8080</code> 与 <code>3306</code> 正常响应</li></ul>`
+      }
+    ]
+  }
+};
+
+let activeSessionId = "s1";
+let selectedWs = WORKSPACES[0];
+let customMessages = [];
+
+function renderHistoryDrawer() {
+  const list = document.getElementById("historyList");
+  list.innerHTML = Object.values(SESSIONS).map(s => `
+    <div class="history-item ${activeSessionId === s.id ? 'active' : ''}" onclick="openSession('${s.id}');toggleDrawer(false)">
+      <div style="font-weight:600;">${s.title}</div>
+      <small>工作区：${s.wsName} · ${s.time}</small>
+    </div>
+  `).join("");
+}
+
+function openSession(id) {
+  const s = SESSIONS[id];
+  if (!s) return;
+  activeSessionId = id;
+  customMessages = s.messages;
+  const ws = WORKSPACES.find(w => w.name === s.wsName) || null;
+  selectWorkspace(ws);
+  document.getElementById("topTitle").textContent = s.title;
+  renderHistoryDrawer();
+  renderChat();
+}
+
+function startNewChat() {
+  activeSessionId = null;
+  customMessages = [];
+  document.getElementById("topTitle").textContent = "新对话";
+  renderHistoryDrawer();
+  renderChat();
+}
+
+function selectWorkspace(ws) {
+  selectedWs = ws;
+  const pill = document.getElementById("contextPill");
+  const pillText = document.getElementById("contextPillText");
+  const topSub = document.getElementById("topSub");
+  const addBtn = document.getElementById("addWsBtn");
+  const input = document.getElementById("msgInput");
+
+  if (ws) {
+    const srvTag = ws.servers.length ? `🖥️ ${ws.servers[0].split(" ")[0]}` : "无服务器";
+    const dbTag = ws.databases.length ? ` · 🗄️ ${ws.databases.length}库` : "";
+    const gitTag = ws.git ? " · 🌿 Git" : "";
+    pillText.innerHTML = `<b>已注入「${ws.name}」</b> · ${srvTag}${dbTag}${gitTag} <span style="opacity:.65">查看›</span>`;
+    pill.classList.add("visible");
+    addBtn.classList.add("has-ws");
+    topSub.textContent = `工作区：${ws.name}（上下文已注入）`;
+    input.placeholder = `向「${ws.name}」提问...`;
+  } else {
+    pill.classList.remove("visible");
+    addBtn.classList.remove("has-ws");
+    topSub.textContent = "点左下 ＋ 选择工作区";
+    input.placeholder = "点左侧 ＋ 选择工作区，直接说出问题...";
+  }
+}
+
+function renderChat() {
+  const body = document.getElementById("chatBody");
+  if (!customMessages.length) {
+    body.innerHTML = `
+      <div class="empty-state">
+        <div class="brand-orb"><img src="../src-tauri/icons/128x128@2x.png" alt="拾光" /></div>
+        <h1>有什么需要排查的？</h1>
+        <p>点左下角 <b>＋</b> 选择公司工作区，直接说出问题，思考、工具调用与 Markdown 结论清晰分层展示。</p>
+        <div class="quick-prompts">
+          <button class="quick-prompt" onclick="openSession('s1')">新超阳提交报错，排查磁盘与数据库 <span>→</span></button>
+          <button class="quick-prompt" onclick="openSession('s2')">长虹服务端接口超时，分析慢 SQL <span>→</span></button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  body.innerHTML = customMessages.map((m, i) => {
+    if (m.role === "user") {
+      return `
+        <div class="msg-user-wrap">
+          ${m.ws ? `<span class="ws-tag-inline">📁 ${m.ws}</span>` : ""}
+          <div class="user-bubble">${m.text}</div>
+        </div>
+      `;
+    }
+    if (m.role === "error") {
+      return `
+        <div class="msg-ai-wrap">
+          <div class="error-card">
+            <div class="error-card-top">
+              <span class="error-title">⚠ 请求中断 (${m.code})</span>
+            </div>
+            <div class="error-detail">${m.detail}</div>
+            <button class="retry-btn" onclick="retryFailed(${i})">↻ 一键重试</button>
+          </div>
+        </div>
+      `;
+    }
+    let html = `<div class="msg-ai-wrap">
+      <div class="ai-header"><img src="../src-tauri/icons/128x128@2x.png" alt="" /><span>拾光 AI</span></div>`;
+
+    if (m.thinking) {
+      html += `
+        <div class="think-card" onclick="this.classList.toggle('open')">
+          <div class="think-head">
+            <span>💭 已深度思考 (${m.thinking.duration})</span>
+            <span>展开 ▾</span>
+          </div>
+          <div class="think-body">${m.thinking.text}</div>
+        </div>
+      `;
+    }
+
+    if (m.tools && m.tools.length) {
+      html += `
+        <div class="tool-card" onclick="this.classList.toggle('open')">
+          <div class="tool-head">
+            <span>⚙ 云端排查步骤 <span class="tool-pill-count">✓ ${m.tools.length} 项完成</span></span>
+            <span style="color:#9ca3af;font-weight:400;">详情 ▾</span>
+          </div>
+          <div class="tool-list">
+            ${m.tools.map(t => `
+              <div class="tool-step">
+                <div class="tool-dot">✓</div>
+                <div class="tool-step-main">
+                  <div class="tool-step-title"><span>${t.name} · ${t.target}</span><span style="color:#9ca3af;font-weight:400;">${t.duration}</span></div>
+                  <div class="tool-step-sub">${t.detail}</div>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `;
+    }
+
+    html += `<div class="md-content">${m.mdHtml}</div>`;
+
+    if (m.approval) {
+      const st = m.approval.state;
+      const cls = st === "approved" ? "approved" : st === "rejected" ? "rejected" : "";
+      const head = st === "approved" ? "✓ 已批准并执行完成" : st === "rejected" ? "✕ 已拒绝" : "⚠ 需要人工审批";
+      html += `
+        <div class="approval-card ${cls}">
+          <div class="approval-head"><span>${head}</span><span style="font-size:11px;font-weight:500;">${m.approval.target}</span></div>
+          <div style="font-size:12.5px;color:#374151;">${m.approval.desc}</div>
+          <div class="code-block" style="margin:0;"><pre>${m.approval.cmd}</pre></div>
+          ${st === "pending" ? `
+            <div class="approval-actions">
+              <button class="btn-reject" onclick="handleApproval(${i}, false)">拒绝</button>
+              <button class="btn-approve" onclick="handleApproval(${i}, true)">同意并执行</button>
+            </div>
+          ` : ""}
+        </div>
+      `;
+    }
+
+    html += `</div>`;
+    return html;
+  }).join("");
+  body.scrollTop = body.scrollHeight;
+}
+
+function handleApproval(idx, ok) {
+  const m = customMessages[idx];
+  if (!m || !m.approval) return;
+  m.approval.state = ok ? "approved" : "rejected";
+  document.getElementById("drawerBadge").style.display = "none";
+  if (ok) {
+    customMessages.push({
+      role: "ai",
+      tools: [
+        { name: "ssh_exec", target: "新超阳阿里云服务器", duration: "1.4s", detail: "删除 34 个归档日志，当前 / 使用率 34%" }
+      ],
+      mdHtml: `<p>清理已完成并复查通过：根分区使用率已从 <b>97% 降至 34%</b>（释放 <code>32.6 GB</code>），订单接口写入恢复正常。</p>`
+    });
+  }
+  renderChat();
+}
+
+function simulateHttpError() {
+  customMessages.push({ role: "user", ws: selectedWs ? selectedWs.name : "新超阳", text: "再帮我查一下最近 10 分钟的慢查询日志。" });
+  customMessages.push({
+    role: "error",
+    code: "HTTP 504 / 网络超时",
+    detail: "与云端服务端 SSE 流连接中断（手机切后台或网络波动），原提问已保留，点击下方按钮可直接重发。"
+  });
+  renderChat();
+}
+
+function retryFailed(idx) {
+  customMessages.splice(idx, 1, {
+    role: "ai",
+    thinking: { duration: "1.6s", text: "重新发起慢查询检查，只读查询 MySQL slow_log 状态。" },
+    tools: [{ name: "db_query (只读)", target: "xinchaoyang_prod", duration: "0.5s", detail: "SHOW GLOBAL STATUS LIKE 'Slow_queries'" }],
+    mdHtml: `<p>重试成功！近 10 分钟无新增慢查询，当前连接池使用率 <code>18%</code>。</p>`
+  });
+  renderChat();
+}
+
+function sendMessage() {
+  const input = document.getElementById("msgInput");
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  customMessages.push({ role: "user", ws: selectedWs ? selectedWs.name : null, text });
+  customMessages.push({
+    role: "ai",
+    thinking: { duration: "2.1s", text: `根据${selectedWs ? '工作区「' + selectedWs.name + '」' : '当前对话'}执行只读检查。` },
+    tools: [{ name: "ssh_exec", target: selectedWs ? selectedWs.servers[0].split(" ")[0] : "云端", duration: "0.8s", detail: "uptime && df -h" }],
+    mdHtml: `<p>已完成只读检查，服务运行正常，详细指标如下：</p><ul><li><b>CPU 负载</b>：<code>0.42</code></li><li><b>内存占用</b>：<code>58%</code></li></ul>`
+  });
+  renderChat();
+}
+
+function simulateVoice() {
+  document.getElementById("msgInput").value = "查一下服务器磁盘和数据库状态";
+}
+function renderWsList() {
+  const q = document.getElementById("wsSearch").value.trim().toLowerCase();
+  const list = document.getElementById("wsList");
+  list.innerHTML = WORKSPACES.filter(w => !q || w.name.toLowerCase().includes(q)).map(w => `
+    <div class="ws-item ${selectedWs && selectedWs.name === w.name ? 'active' : ''}" onclick='selectWorkspace(WORKSPACES.find(x=>x.name==="${w.name}"));closeSheet("wsSheet")'>
+      <div style="display:flex;justify-content:space-between;font-weight:600;font-size:14px;">
+        <span>${w.name}</span>
+        <span style="font-size:11px;color:#2563eb;">${selectedWs && selectedWs.name === w.name ? '✓ 已选' : '选择'}</span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;">
+        ${w.servers.map(s => `<span class="meta-pill">🖥️ ${s.split(' ')[0]}</span>`).join("")}
+        ${w.databases.length ? `<span class="meta-pill">🗄️ ${w.databases.length}库</span>` : ""}
+        ${w.git ? `<span class="meta-pill">🌿 Git</span>` : ""}
+      </div>
+    </div>
+  `).join("");
+}
+function openContextPreview() {
+  if (!selectedWs) return;
+  document.getElementById("ctxTitle").textContent = `已注入上下文 · ${selectedWs.name}`;
+  document.getElementById("ctxContent").innerHTML = `
+    <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px;">
+      <div><b>简介：</b>${selectedWs.summary}</div>
+      <div><b>服务器：</b>${selectedWs.servers.join("、") || "无"}</div>
+      <div><b>数据库：</b>${selectedWs.databases.join("、") || "无"}</div>
+      <div><b>Git：</b>${selectedWs.git || "无"}</div>
+    </div>
+  `;
+  openSheet("ctxSheet");
+}
+function openSheet(id) { if (id === "wsSheet") renderWsList(); document.getElementById(id).classList.add("open"); }
+function closeSheet(id) { document.getElementById(id).classList.remove("open"); }
+function toggleDrawer(show) { document.getElementById("drawerMask").classList.toggle("open", show); }
+
+// 默认直接打开 s1 演示分层渲染 + Markdown 效果
+openSession("s1");
+</script>
+</body>
+</html>

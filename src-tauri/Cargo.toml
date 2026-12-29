@@ -50,6 +50,8 @@ chromiumoxide = "0.9"
 tokio-tungstenite = "0.26"
 tokio-util = "0.7"
 base64 = "0.22"
+semver = "1"
+minisign-verify = "0.3"
 pdf-extract = "0.12.0"
 # PDF 合并/拆分/旋转（与 pdf-extract 用同一版本）
 lopdf = { version = "0.42", default-features = false }
@@ -71,6 +73,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 flate2 = "1"
 tar = "0.4"
 hex = "0.4"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "mysql", "postgres", "chrono", "json", "rust_decimal", "uuid"] }
+rust_decimal = "1"
 shiguang-protocol = { path = "../server/shiguang-protocol" }
 
 [target.'cfg(windows)'.dependencies]

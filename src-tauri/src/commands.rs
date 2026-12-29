@@ -1151,18 +1151,34 @@ pub fn save_workspace(
     root: String,
     data: serde_json::Value,
 ) -> Result<crate::db::WorkspaceRow, String> {
-    if !std::path::Path::new(root.trim()).is_dir() {
+    let trimmed_root = root.trim();
+    if !trimmed_root.is_empty() && !std::path::Path::new(trimmed_root).is_dir() {
         return Err(format!("根目录不存在：{root}"));
     }
+    let old_name = if id > 0 {
+        state.db.workspace_get(id).ok().flatten().map(|w| w.name)
+    } else {
+        None
+    };
     let data = crate::workspaces::normalize_data(&data).map_err(|e| e.to_string())?;
-    let saved = state.db.workspace_save(id, &name, &root, &data).map_err(|e| e.to_string())?;
+    let saved = state.db.workspace_save(id, &name, trimmed_root, &data).map_err(|e| e.to_string())?;
+    if let Some(old) = old_name {
+        if old != saved.name {
+            crate::cloud::sync::enqueue_workspace_delete(&app, &old);
+        }
+    }
+    crate::cloud::sync::enqueue_workspace_upsert(&app, &saved);
     let _ = app.emit("workspaces-changed", saved.id);
     Ok(saved)
 }
 
 #[tauri::command]
 pub fn delete_workspace(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let old_name = state.db.workspace_get(id).ok().flatten().map(|w| w.name);
     state.db.workspace_delete(id).map_err(|e| e.to_string())?;
+    if let Some(name) = old_name {
+        crate::cloud::sync::enqueue_workspace_delete(&app, &name);
+    }
     let _ = app.emit("workspaces-changed", id);
     Ok(())
 }

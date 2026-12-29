@@ -435,9 +435,16 @@ impl ServerHub {
             ssh2::OpenType::File,
         )?;
         for chunk in bytes.chunks(64 * 1024) {
-            file.write_all(chunk)?;
+            if let Err(err) = file.write_all(chunk) {
+                let err: anyhow::Error = err.into();
+                if !is_sftp_protocol_error(&err) {
+                    abort_broken_sftp_file(session, &mut file, true);
+                }
+                return Err(err);
+            }
         }
         file.flush()?;
+        file.close()?;
         Ok(())
     }
 
@@ -492,19 +499,33 @@ fn is_ssh_transport_error(err: &ssh2::Error) -> bool {
     )
 }
 
-fn is_transient_ssh_error(err: &anyhow::Error) -> bool {
+fn find_ssh2_error(err: &anyhow::Error) -> Option<&ssh2::Error> {
     for cause in err.chain() {
         if let Some(ssh_err) = cause.downcast_ref::<ssh2::Error>() {
-            if is_ssh_transport_error(ssh_err)
-                || is_ssh_eagain(ssh_err)
-                || matches!(
-                    ssh_err.code(),
-                    ssh2::ErrorCode::Session(-8 | -9 | -12 | -14 | -31 | -40 | -42)
-                )
-            {
-                return true;
+            return Some(ssh_err);
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if let Some(ssh_err) = io_err.get_ref().and_then(|e| e.downcast_ref::<ssh2::Error>()) {
+                return Some(ssh_err);
             }
         }
+    }
+    None
+}
+
+fn is_transient_ssh_error(err: &anyhow::Error) -> bool {
+    if let Some(ssh_err) = find_ssh2_error(err) {
+        if is_ssh_transport_error(ssh_err)
+            || is_ssh_eagain(ssh_err)
+            || matches!(
+                ssh_err.code(),
+                ssh2::ErrorCode::Session(-8 | -9 | -12 | -14 | -31 | -40 | -42)
+            )
+        {
+            return true;
+        }
+    }
+    for cause in err.chain() {
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
             if matches!(
                 io_err.kind(),
@@ -524,11 +545,13 @@ fn is_transient_ssh_error(err: &anyhow::Error) -> bool {
     [
         "session(-7)",
         "session(-8)",
+        "session(-9)",
         "session(-13)",
         "session(-37)",
         "session(-43)",
         "exchange encryption keys",
         "timed out",
+        "api timeout",
         "wouldblock",
         "transport read",
         "connection reset",
@@ -537,6 +560,51 @@ fn is_transient_ssh_error(err: &anyhow::Error) -> bool {
     ]
     .iter()
     .any(|needle| msg.contains(needle))
+}
+
+fn is_sftp_protocol_error(err: &anyhow::Error) -> bool {
+    find_ssh2_error(err).is_some_and(|e| matches!(e.code(), ssh2::ErrorCode::SFTP(_)))
+}
+
+fn shutdown_session_socket(session: &Session) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawSocket, BorrowedSocket};
+        let raw = session.as_raw_socket();
+        // SAFETY: `session` owns the live TCP socket for the duration of this call.
+        let borrowed = unsafe { BorrowedSocket::borrow_raw(raw) };
+        let _ = socket2::SockRef::from(&borrowed).shutdown(Shutdown::Both);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::{AsRawFd, BorrowedFd};
+        let raw = session.as_raw_fd();
+        // SAFETY: `session` owns the live TCP socket for the duration of this call.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(raw) };
+        let _ = socket2::SockRef::from(&borrowed).shutdown(Shutdown::Both);
+    }
+}
+
+/// Work around a libssh2 1.11.1 heap over-read crash in `_libssh2_channel_write`:
+/// if `libssh2_sftp_write`/`libssh2_sftp_read` fails (e.g. timeout or cancel) while
+/// `channel->write_state == libssh2_NB_state_created`, `channel->write_bufwrite` still
+/// holds the previous payload length (up to ~30 KiB). When `ssh2::File::drop` then calls
+/// `libssh2_sftp_close_handle`, `_libssh2_channel_write` skips state init and passes the
+/// ~17-byte `close_packet` with the stale 30 KiB length to `memcpy`, triggering `0xc0000005`.
+///
+/// Shutting down the socket and performing one non-blocking write/read on the same handle
+/// makes `_libssh2_channel_write` reuse its valid in-flight `chunk->packet`, fail fast with
+/// `LIBSSH2_ERROR_SOCKET_SEND`, and reset `channel->write_state = libssh2_NB_state_idle`.
+fn abort_broken_sftp_file(session: &Session, file: &mut ssh2::File, is_write: bool) {
+    shutdown_session_socket(session);
+    session.set_keepalive(false, 0);
+    session.set_timeout(1000);
+    session.set_blocking(false);
+    if is_write {
+        let _ = file.write(&[]);
+    } else {
+        let _ = file.read(&mut []);
+    }
 }
 
 fn sleep_with_cancel(duration: Duration, cancel: &CancellationToken) -> Result<()> {
@@ -596,9 +664,12 @@ fn handshake(s: &Server) -> Result<(Session, TcpStream, String)> {
     session.set_timeout((HANDSHAKE_TIMEOUT_SECS * 1000) as u32);
     session.set_tcp_stream(socket);
     session.handshake()?;
-    // Periodic SSH global keepalive (want_reply=false avoids libssh2 queuing
-    // unhandled SSH_MSG_REQUEST_FAILURE packets while still refreshing NAT/sshd timers).
-    session.set_keepalive(false, SSH_KEEPALIVE_INTERVAL_SECS);
+    // Keep libssh2 SSH-level keepalive disabled by default: in blocking mode (SFTP),
+    // libssh2's `_libssh2_wait_socket()` uses `seconds_to_next` as the `select()` timeout
+    // and returns LIBSSH2_ERROR_TIMEOUT when it expires, truncating our 120s api_timeout
+    // to 1..15s; and `libssh2_keepalive_send()` on a full send buffer leaks a stack pointer
+    // into `session->packet.odata` on EAGAIN. TCP keepalive is already enabled on the socket;
+    // non-blocking `ssh_exec` and interactive terminal enable SSH keepalive locally.
     let (key, _) = session
         .host_key()
         .ok_or_else(|| anyhow!("服务器未返回主机密钥"))?;
@@ -677,6 +748,14 @@ fn connect_with_socket(hub: &ServerHub, server: &Server) -> Result<(Session, Tcp
 fn connect(hub: &ServerHub, server: &Server) -> Result<Session> {
     let (session, _) = connect_with_socket(hub, server)?;
     Ok(session)
+}
+
+impl ServerHub {
+    /// 供数据库管理等模块按 server_id 建立已认证的 SSH 会话（用于端口转发隧道）。
+    pub fn connect_ssh_session(&self, server_id: &str) -> Result<Session> {
+        let server = self.get_server_info(server_id)?;
+        connect(self, &server)
+    }
 }
 fn connect_for_task(
     hub: &ServerHub,
@@ -1255,6 +1334,8 @@ fn run(
         channel.exec(&command)?;
         channel.send_eof()?;
         session.set_blocking(false);
+        // Safe in non-blocking read-only mode after send_eof(): no concurrent channel writes.
+        session.set_keepalive(false, SSH_KEEPALIVE_INTERVAL_SECS);
         let timeout = args
             .get("timeout_seconds")
             .and_then(Value::as_u64)
@@ -1267,9 +1348,15 @@ fn run(
         let mut total = 0u64;
         loop {
             if cancel.is_cancelled() {
+                shutdown_session_socket(&session);
+                session.set_keepalive(false, 0);
+                session.set_timeout(1000);
                 bail!("已取消；远程进程可能继续运行");
             }
             if start.elapsed() >= Duration::from_secs(timeout) {
+                shutdown_session_socket(&session);
+                session.set_keepalive(false, 0);
+                session.set_timeout(1000);
                 bail!("命令超时；远程进程可能继续运行");
             }
             match channel.read(&mut bytes) {
@@ -1281,6 +1368,9 @@ fn run(
                 Ok(n) => {
                     total += n as u64;
                     if total > 64 * 1024 * 1024 {
+                        shutdown_session_socket(&session);
+                        session.set_keepalive(false, 0);
+                        session.set_timeout(1000);
                         bail!("命令输出超过 64 MiB，已断开；请在远端重定向日志");
                     }
                     output.write_all(&bytes[..n])?;
@@ -1295,11 +1385,19 @@ fn run(
                     maybe_send_keepalive(&session, &mut next_keepalive)?;
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    shutdown_session_socket(&session);
+                    session.set_keepalive(false, 0);
+                    session.set_timeout(1000);
+                    return Err(e.into());
+                }
             }
         }
+        session.set_keepalive(false, 0);
         session.set_blocking(true);
         if cancel.is_cancelled() {
+            shutdown_session_socket(&session);
+            session.set_timeout(1000);
             bail!("已取消；远程进程可能继续运行");
         }
         let close_res = channel.wait_close();
@@ -1339,8 +1437,8 @@ fn run(
         server: s,
         id,
         log,
-        session,
         sftp,
+        session,
         cancel,
         overwrite: args
             .get("overwrite")
@@ -1348,7 +1446,7 @@ fn run(
             .unwrap_or(false),
         bytes: 0,
         files: 0,
-        next_keepalive: Instant::now() + Duration::from_secs(SSH_KEEPALIVE_INTERVAL_SECS as u64),
+        session_broken: false,
     };
     transfer.tree(local, remote, upload, 0)?;
     Ok(())
@@ -1358,13 +1456,13 @@ struct Transfer<'a> {
     server: &'a Server,
     id: &'a str,
     log: &'a Path,
-    session: Session,
     sftp: Sftp,
+    session: Session,
     cancel: &'a CancellationToken,
     overwrite: bool,
     bytes: u64,
     files: u64,
-    next_keepalive: Instant,
+    session_broken: bool,
 }
 impl Transfer<'_> {
     fn check(&self) -> Result<()> {
@@ -1378,22 +1476,26 @@ impl Transfer<'_> {
             let _ = writeln!(file, "{line}");
         }
     }
-    fn keepalive(&mut self) -> Result<()> {
-        maybe_send_keepalive(&self.session, &mut self.next_keepalive)
+    fn mark_session_broken(&mut self) {
+        if !self.session_broken {
+            shutdown_session_socket(&self.session);
+            self.session.set_keepalive(false, 0);
+            self.session.set_timeout(1000);
+            self.session_broken = true;
+        }
     }
     fn reconnect(&mut self) -> Result<()> {
         self.check()?;
+        self.mark_session_broken();
         let (session, _socket) = connect_for_task(self.hub, self.id, self.server, self.cancel)?;
         let sftp = session.sftp()?;
-        self.session = session;
         self.sftp = sftp;
-        self.next_keepalive =
-            Instant::now() + Duration::from_secs(SSH_KEEPALIVE_INTERVAL_SECS as u64);
+        self.session = session;
+        self.session_broken = false;
         Ok(())
     }
     fn tree(&mut self, local: &Path, remote: &Path, upload: bool, depth: usize) -> Result<()> {
         self.check()?;
-        let _ = self.keepalive();
         if depth > 64 || self.files > 100000 {
             bail!("目录超过传输深度或文件数量上限");
         }
@@ -1521,8 +1623,20 @@ impl Transfer<'_> {
                         (out, remote_offset)
                     };
                     let _ = offset;
-                    self.copy_stream(&mut input, &mut output)?;
-                    output.close()?;
+                    if let Err(err) = self.copy_stream(&mut input, &mut output) {
+                        if !is_sftp_protocol_error(&err) {
+                            abort_broken_sftp_file(&self.session, &mut output, true);
+                            self.session_broken = true;
+                        }
+                        return Err(err);
+                    }
+                    if let Err(err) = output.close() {
+                        let err: anyhow::Error = err.into();
+                        if !is_sftp_protocol_error(&err) {
+                            self.mark_session_broken();
+                        }
+                        return Err(err);
+                    }
                     Ok(())
                 })();
                 match step {
@@ -1532,6 +1646,7 @@ impl Transfer<'_> {
                             && attempt < SFTP_RESUME_MAX_ATTEMPTS
                             && is_transient_ssh_error(&err) =>
                     {
+                        self.mark_session_broken();
                         self.append_log(&format!(
                             "[sftp_upload] 传输中断（第 {}/{} 次重试）：{err:#}",
                             attempt + 1,
@@ -1543,7 +1658,12 @@ impl Transfer<'_> {
                         )?;
                         self.reconnect()?;
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        if self.cancel.is_cancelled() || !is_sftp_protocol_error(&err) {
+                            self.mark_session_broken();
+                        }
+                        return Err(err);
+                    }
                 }
             }
             self.check()?;
@@ -1560,7 +1680,11 @@ impl Transfer<'_> {
                 // SFTP v3 servers often reject overwrite flags. Preserve the old
                 // file under a unique name until the replacement is committed.
                 if !self.overwrite || !matches!(error.code(), ssh2::ErrorCode::SFTP(4 | 8 | 11)) {
-                    return Err(error.into());
+                    let err: anyhow::Error = error.into();
+                    if !is_sftp_protocol_error(&err) {
+                        self.mark_session_broken();
+                    }
+                    return Err(err);
                 }
                 if !self.sftp.lstat(remote)?.is_file() {
                     bail!("覆盖目标已变化，停止上传");
@@ -1590,7 +1714,7 @@ impl Transfer<'_> {
             }
             Ok(())
         })();
-        if result.is_err() {
+        if result.is_err() && !self.session_broken && !self.cancel.is_cancelled() {
             let _ = self.sftp.unlink(&temp);
         }
         result
@@ -1630,8 +1754,21 @@ impl Transfer<'_> {
                         ));
                         out
                     };
-                    self.copy_stream(&mut input, &mut output)?;
+                    if let Err(err) = self.copy_stream(&mut input, &mut output) {
+                        if !is_sftp_protocol_error(&err) {
+                            abort_broken_sftp_file(&self.session, &mut input, false);
+                            self.session_broken = true;
+                        }
+                        return Err(err);
+                    }
                     output.sync_all()?;
+                    if let Err(err) = input.close() {
+                        let err: anyhow::Error = err.into();
+                        if !is_sftp_protocol_error(&err) {
+                            self.mark_session_broken();
+                        }
+                        return Err(err);
+                    }
                     Ok(())
                 })();
                 match step {
@@ -1641,6 +1778,7 @@ impl Transfer<'_> {
                             && attempt < SFTP_RESUME_MAX_ATTEMPTS
                             && is_transient_ssh_error(&err) =>
                     {
+                        self.mark_session_broken();
                         self.append_log(&format!(
                             "[sftp_download] 传输中断（第 {}/{} 次重试）：{err:#}",
                             attempt + 1,
@@ -1652,7 +1790,12 @@ impl Transfer<'_> {
                         )?;
                         self.reconnect()?;
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        if self.cancel.is_cancelled() || !is_sftp_protocol_error(&err) {
+                            self.mark_session_broken();
+                        }
+                        return Err(err);
+                    }
                 }
             }
             self.check()?;
@@ -1670,11 +1813,10 @@ impl Transfer<'_> {
         result
     }
     fn copy_stream(&mut self, input: &mut impl Read, output: &mut impl Write) -> Result<()> {
-        let mut buf = [0; 65536];
+        let mut buf = vec![0u8; 128 * 1024];
         let mut last = Instant::now();
         loop {
             self.check()?;
-            let _ = self.keepalive();
             let n = match input.read(&mut buf) {
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -2174,7 +2316,33 @@ mod tests {
         assert!(is_transient_ssh_error(&anyhow!(ssh2::Error::from_errno(
             ssh2::ErrorCode::Session(-8)
         ))));
+        assert!(is_transient_ssh_error(&anyhow!(ssh2::Error::from_errno(
+            ssh2::ErrorCode::Session(-9)
+        ))));
+        assert!(is_transient_ssh_error(&anyhow!("API timeout expired")));
         assert!(!is_transient_ssh_error(&anyhow!("远程目标已存在，覆盖需 overwrite=true")));
+        assert!(is_sftp_protocol_error(&anyhow!(ssh2::Error::from_errno(
+            ssh2::ErrorCode::SFTP(4)
+        ))));
+        assert!(is_sftp_protocol_error(&anyhow!(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            ssh2::Error::from_errno(ssh2::ErrorCode::SFTP(3))
+        ))));
+        assert!(!is_sftp_protocol_error(&anyhow!(ssh2::Error::from_errno(
+            ssh2::ErrorCode::Session(-9)
+        ))));
+
+        let mut sess = Session::new().unwrap();
+        let client2 = TcpStream::connect(addr).unwrap();
+        let (server_side, _) = listener.accept().unwrap();
+        let (mut server_side2, _) = listener.accept().unwrap();
+        sess.set_tcp_stream(client2);
+        shutdown_session_socket(&sess);
+        // After shutting down the session socket, peer read immediately observes EOF.
+        let mut byte = [0u8; 1];
+        let _ = server_side.set_read_timeout(Some(Duration::from_millis(200)));
+        let _ = server_side2.set_read_timeout(Some(Duration::from_millis(200)));
+        assert_eq!(server_side2.read(&mut byte).unwrap(), 0);
     }
     #[test]
     fn local_tree_bytes_counts_nested_files() {

@@ -13,7 +13,7 @@
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app)
 [![Rust](https://img.shields.io/badge/Rust-backend-CE422B?logo=rust&logoColor=white)](src-tauri)
 [![React](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)](src)
-[![Version](https://img.shields.io/badge/version-0.1.9-8B5CF6)](https://github.com/xuantiandaozun/shiguang/releases)
+[![Version](https://img.shields.io/badge/version-0.1.10-8B5CF6)](https://github.com/xuantiandaozun/shiguang/releases)
 [![License](https://img.shields.io/badge/license-MIT-22C55E)](LICENSE)
 
 [English](README.md) · **简体中文** · [下载](https://github.com/xuantiandaozun/shiguang/releases) · [插件开发](docs/PLUGINS.md) · [LINUX DO](https://linux.do)
@@ -29,11 +29,27 @@
 - 🌐 **用你自己的浏览器**：通过配套扩展在你登录过的浏览器里读网页、点击、填表。浏览器真实输入引擎会等页面安静后再汇报结果。
 - 📸 **截图**：框选区域，或单击某个软件窗口截完整窗口（被遮挡也行）；全局快捷键，自动复制到剪贴板。
 - 🎬 **操作录屏**：录网页或桌面软件的操作，导出时自动放大点击处、画平滑光标；网页上的敏感信息在源头就被模糊；支持剪辑、解说、配音、背景音乐和字幕。
-- 🧑‍💻 **工作区与外派**：记住你的项目怎么验证、怎么上线；代码修改可以交给 Claude Code / Codex，拾光负责交代任务、核对结果、征得同意后提交。
-- 🖥️ **服务器运维（独立小程序 + XFTP 双栏）**：独立的「服务器管理」小程序（分组/标签/最近操作/卡片列表视图），SSH 命令终端与 XFTP 风格左右双栏 SFTP 文件管理拆分为两个独立窗口，按风险确认操作。
+- 🧑‍💻 **工作区与外派**：记住你的项目怎么验证、怎么上线，并可关联服务器、数据库与 Git 仓库跨端同步；代码修改可外派给 Claude Code / Codex，拾光负责核对结果、征得同意后提交。
+- 🖥️ **服务器管理插件（桌面 + 服务端双端）**：独立「服务器管理」小程序（分组/标签/最近操作/卡片列表视图），SSH 交互终端与 XFTP 双栏 SFTP 独立窗口；`shiguang-server` 同样具备独立 SSH/SFTP/PTY 执行层，AI 可直接排障。
+- 🗄️ **数据库管理插件**：支持 MySQL / PostgreSQL，原生支持经 **SSH 隧道**安全连接内网数据库；提供类 Navicat 表结构浏览、只读保护、写操作/高危 SQL 审批闸门，以及从 `application.yml` / `.env` 一键识别导入。
+- ☁️ **云盘插件**：独立「云盘」小程序，支持文件集中管理、Windows 右键菜单一键上传与跨设备加密同步。
+- 📱 **服务端模式 + Android 原生客户端**：极低内存自部署 `shiguang-server`（AES-256-GCM 静态加密同步 + 飞书私信 + 多设备远程管理）；配套 `mobile/android/` 原生 App 采用豆包风格极简对话，支持扫码免登录配对、左下角 `+` 选工作区自动注入上下文、有序思考/工具/Markdown 渲染、熄屏无缝续接与阿里云 OSS 在线自更新。
 - 🧩 **插件化与独立小程序**：工具、提示词、Skills、界面都由插件提供，改文件即生效；拾光可以自己编写或组合功能做成独立小程序，并一键生成带专属图标的 Windows 桌面快捷方式，支持同时多开。
 
-## 🆕 最近更新（v0.1.9）
+## 🆕 最近更新（v0.1.10）
+
+- **📱 移动端运维闭环 & Android 原生客户端（`mobile/android/`）**
+  - **豆包风格极简对话**：打开即新聊天，输入框左侧 **`+`** 按钮弹窗选择公司工作区，自动注入关联服务器、数据库与 Git 上下文；按真实时间顺序交错渲染思考过程、工具调用与 Markdown（表格/代码块/列表），支持内联高风险审批与熄屏/切后台无缝续接。
+  - **扫码免登录 & 阿里云 OSS 在线自更新**：桌面端「云端模式」一键生成一次性设备导入链接与离线高清二维码，手机扫码即绑（Android Keystore 加密存储）；服务端新增 Android 版本管理并直连阿里云 OSS 预签名高速分发。
+- **🗄️ 全新「数据库管理」内置插件（桌面端 + 服务端）**
+  - 支持 MySQL / PostgreSQL 与 **SSH 隧道连内网库**，内置类 Navicat 表结构/索引速查、快捷 SQL 窗口、只读保护与写操作/高危 SQL 二次强确认闸门，同步至云端供 AI 安全排障。
+- **🖥️ 服务端 SSH / SFTP 执行层 & 工作区跨端关联**
+  - `shiguang-server` 新增纯 Rust 异步 `russh` / `russh-sftp` 执行层与 AI 运维工具；工作区支持关联服务器、数据库与 Git 仓库并加密同步（本机代码路径仅存本地）。
+- **☁️ 云盘插件增强 & 多设备远程管理（Device Relay）**
+  - 新增 Windows 右键一键上传云盘菜单与用户插件全量加密同步；支持远程管理多台 Windows 受控电脑（目录浏览、文本读写、远程命令与独立工作台）及服务端飞书私信。
+
+<details>
+<summary>v0.1.9</summary>
 
 - **🚀 独立小程序机制 & Windows 桌面快捷启动**
   - **独立窗口 + 同时多开**：内置工具和拾光自研/组合插件（`ui.applets`）均可作为完全独立的窗口运行（不占用主窗口标签栏），支持同时打开多个不同工具或同一工具多开。
@@ -43,6 +59,8 @@
   - **独立化与高效率查找**：「服务器管理」从主窗口标签栏独立为专属小程序；重构为左侧分组导航 + **最近操作**（按操作时间倒序前 10 台）+ 自定义 **标签（`#tag`）** 筛选搜索 + 卡片/列表视图切换 + 一键复制 SSH 命令。
   - **终端与文件管理彻底拆分**：SSH 终端回归纯净全宽命令行 + AI 运维模式；文件管理拆为独立窗口，采用 **XFTP 风格左右双栏**（左侧本机 Windows 盘符与快捷目录 + 中间双向传输按钮与拖拽分割 + 右侧远程服务器目录/权限/预览 + 底部实时传输队列，支持多选与整个文件夹递归上传/下载）。
 - **🎙️ DeepSeek 原生能力增强**：支持聊天语音输入（ASR）、回复语音播报（TTS）、长回复续写、云端文档解析，以及本地网页搜索/抓取失败时的 DeepSeek 联网兜底。
+
+</details>
 
 <details>
 <summary>v0.1.7 – v0.1.8</summary>
@@ -89,8 +107,12 @@
 
 | 功能 | 说明 |
 | --- | --- |
-| 🧑‍💻 工作区与外派 | 记住项目的路径、验证命令、部署方式和规则；代码修改外派给 Claude Code / Codex，拾光核对结果、征得同意后提交。见[说明](docs/WORKSPACES_AGENTS.md) |
-| 🖥️ 服务器 | 独立「服务器管理」小程序（分组/标签/最近操作）；SSH 交互终端（Tab 补全 + AI 运维）与 XFTP 风格左右双栏 SFTP 文件管理独立窗口。见[说明](docs/SERVERS_MCP.md) |
+| 🧑‍💻 工作区与外派 | 记住项目的路径、验证命令、部署方式、规则，并关联**服务器、数据库与 Git 仓库**跨端同步；代码修改外派给 Claude Code / Codex，拾光核对结果、征得同意后提交。见[说明](docs/WORKSPACES_AGENTS.md) |
+| 🖥️ 服务器管理插件 | 独立「服务器管理」小程序（分组/标签/最近操作）；SSH 交互终端（Tab 补全 + AI 运维）与 XFTP 风格左右双栏 SFTP 文件管理独立窗口；服务端 `shiguang-server` 同样支持独立 SSH/SFTP 执行与 AI 排障。见[说明](docs/SERVERS_MCP.md) |
+| 🗄️ 数据库管理插件 | 独立「数据库管理」插件，支持 MySQL / PostgreSQL 与 **SSH 隧道连内网库**；类 Navicat 表结构浏览、快捷 SQL 查询、只读保护与写操作/高危 SQL 审批闸门；支持从 `application.yml` / `.env` 一键识别导入 |
+| ☁️ 云盘插件 | 独立「云盘」小程序，支持文件存储管理、Windows 资源管理器右键一键上传云盘，以及跨设备全量加密同步 |
+| 💻 多设备远程管理 | 通过 `device-relay` 远程管理多台在线 Windows 电脑（文件浏览/传输、文本读写、远程命令执行与独立工作台）。见[说明](docs/DEVICE_RELAY.md) |
+| 📱 服务端模式 & Android 端 | 极低内存自部署 `shiguang-server`（AES-256-GCM 加密同步、飞书私信、双端定时任务）；配套 Android 原生客户端支持扫码绑定、选工作区自动注入上下文、有序思考/工具/Markdown 渲染与阿里云 OSS 自更新。见[演进规划](docs/MOBILE_OPS_ROADMAP.md) |
 | ⚙️ 后台命令 | 运行 PowerShell / cmd / AI 写的脚本；长任务在后台跑，结束后再继续对话；自动解析 JSON 输出 |
 | 🤝 委托 MCP | Codex / Cursor 可以把任务交给拾光执行，支持审核、追问和中断。见[说明](docs/DELEGATION_MCP.md) |
 

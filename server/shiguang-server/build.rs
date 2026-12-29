@@ -5,10 +5,47 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SHIGUANG_DEVICE_MODE");
     println!("cargo:rerun-if-env-changed=SHIGUANG_DEVICE_DEFAULT_URL");
     println!("cargo:rerun-if-env-changed=SHIGUANG_DEVICE_BOOTSTRAP_TOKEN");
+    println!("cargo:rerun-if-env-changed=SHIGUANG_YY_THUNKS_OBJ");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_os == "windows" && target_env == "msvc" {
+        // Target Windows Vista / Server 2008 / Server 2008 R2 / Win7+ subsystem compatibility.
+        println!("cargo:rustc-link-arg-bin=shiguang-device=/SUBSYSTEM:WINDOWS,6.00");
+
+        // Link YY-Thunks (when present) to thunk Win8+/Win10+ APIs (GetSystemTimePreciseAsFileTime,
+        // WaitOnAddress, ProcessPrng, combase CoTaskMemFree, etc.) for Windows Server 2008/2008 R2/Win7.
+        let yy_thunk_obj = std::env::var_os("SHIGUANG_YY_THUNKS_OBJ")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let arch_dir = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+                    Ok("x86") => "x86",
+                    _ => "x64",
+                };
+                std::env::var_os("LOCALAPPDATA").map(|la| {
+                    PathBuf::from(la)
+                        .join("sg-build")
+                        .join("yy-thunks")
+                        .join("build")
+                        .join("native")
+                        .join("objs")
+                        .join(arch_dir)
+                        .join("YY_Thunks_for_Vista.obj")
+                })
+            });
+        if let Some(obj) = yy_thunk_obj {
+            if obj.is_file() {
+                println!("cargo:rerun-if-changed={}", obj.display());
+                println!("cargo:rustc-link-arg-bin=shiguang-device={}", obj.display());
+                // Windows 10 SDK's ole32.lib resolves YY-Thunks' CUIViewSettings::GetIids
+                // CoTaskMemAlloc reference to combase.dll (Win8+ only). Delay-load it so
+                // Windows Server 2008/2008 R2 and Windows 7 never try to load combase.dll.
+                println!("cargo:rustc-link-arg-bin=shiguang-device=/DELAYLOAD:combase.dll");
+                println!("cargo:rustc-link-arg-bin=shiguang-device=delayimp.lib");
+            }
+        }
+
         // Embed ComCtl32 v6 manifest so GetWindowSubclass/SetWindowSubclass resolve on Windows.
         println!("cargo:rustc-link-arg-bin=shiguang-device=/MANIFEST:EMBED");
         println!(

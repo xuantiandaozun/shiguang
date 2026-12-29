@@ -181,6 +181,48 @@ async fn dispatch(app: &AppHandle, r: &Value) -> anyhow::Result<Value> {
         return crate::servers::dispatch(app, name, &r.get("arguments").cloned().unwrap_or_else(|| json!({}))).await;
     }
     match r.get("action").and_then(Value::as_str).unwrap_or("") {
+        "device_tool_definitions" => {
+            return Ok(json!({ "tools": crate::device_tools::definitions() }));
+        }
+        "device_tool" => {
+            let name = r.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = r.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            return crate::cloud::device_mcp::dispatch(app, name, &args).await;
+        }
+        "device_command_start" => {
+            let name = r.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = r.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            return crate::cloud::device_mcp::command_start(app, name, &args).await;
+        }
+        "device_command_poll" => {
+            let job_id = r.get("job_id").and_then(Value::as_str).unwrap_or("");
+            let wait_ms = r.get("wait_ms").and_then(Value::as_u64).unwrap_or(3000);
+            return crate::cloud::device_mcp::command_poll(app, job_id, wait_ms).await;
+        }
+        "device_command_cancel" => {
+            let job_id = r.get("job_id").and_then(Value::as_str).unwrap_or("");
+            return crate::cloud::device_mcp::command_cancel(app, job_id).await;
+        }
+        "device_command_finish" => {
+            let job_id = r.get("job_id").and_then(Value::as_str).unwrap_or("");
+            return crate::cloud::device_mcp::command_finish(app, job_id).await;
+        }
+        "device_transfer_start" => {
+            let name = r.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = r.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            return crate::cloud::device_mcp::transfer_start(app, name, &args).await;
+        }
+        "device_transfer_poll" => {
+            let transfer_id = r.get("transfer_id").and_then(Value::as_str).unwrap_or("");
+            return crate::cloud::device_mcp::transfer_poll(transfer_id);
+        }
+        "device_transfer_cancel" => {
+            let transfer_id = r.get("transfer_id").and_then(Value::as_str).unwrap_or("");
+            return crate::cloud::device_mcp::transfer_cancel(transfer_id);
+        }
+        _ => {}
+    }
+    match r.get("action").and_then(Value::as_str).unwrap_or("") {
         "list_skills" => {
             let query = r.get("query").and_then(Value::as_str);
             let include_disabled = r.get("include_disabled").and_then(Value::as_bool).unwrap_or(false);

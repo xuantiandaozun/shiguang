@@ -175,7 +175,14 @@ async fn terminal_action(
             let sftp = session.sftp()?;
             if !sftp.lstat(Path::new(&path))?.is_file() { bail!("只支持普通文本文件预览"); }
             let mut bytes = Vec::new();
-            sftp.open(Path::new(&path))?.take(131073).read_to_end(&mut bytes)?;
+            let mut file = sftp.open(Path::new(&path))?;
+            if let Err(err) = Read::by_ref(&mut file).take(131073).read_to_end(&mut bytes) {
+                let err: anyhow::Error = err.into();
+                if !is_sftp_protocol_error(&err) {
+                    abort_broken_sftp_file(&session, &mut file, false);
+                }
+                return Err(err);
+            }
             terminal_preview_text(bytes)
         }).await?;
     }
@@ -320,6 +327,7 @@ async fn terminal_action(
                     channel.write_all(terminal_completion_bootstrap(&completion_marker).as_bytes())?;
                 }
                 session.set_blocking(false);
+                session.set_keepalive(false, SSH_KEEPALIVE_INTERVAL_SECS);
                 let (startup_output, completion_status) = if enhance_completion {
                     terminal_read_completion_startup(&mut channel, &completion_marker)?
                 } else { (Vec::new(), completion_status.to_string()) };
@@ -343,6 +351,7 @@ async fn terminal_action(
                     for input in rx.try_iter() {
                         match input {
                             TerminalInput::Close => {
+                                session.set_keepalive(false, 0);
                                 let _ = channel.close();
                                 return Ok(());
                             }

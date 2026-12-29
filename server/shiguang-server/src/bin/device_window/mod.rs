@@ -216,7 +216,12 @@ fn show_tray_context_menu(hwnd: *mut c_void, autostart_checked: bool) -> usize {
         AppendMenuW(menu, MF_STRING, CMD_TRAY_SHOW, label_show.as_ptr());
         AppendMenuW(
             menu,
-            MF_STRING | if autostart_checked { MF_CHECKED } else { MF_UNCHECKED },
+            MF_STRING
+                | if autostart_checked {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
             CMD_TRAY_AUTOSTART,
             label_auto.as_ptr(),
         );
@@ -284,7 +289,7 @@ fn startup_command_line() -> Option<String> {
     Some(format!("\"{}\" --autostart", exe.display()))
 }
 
-fn set_windows_autostart(enabled: bool) -> Result<()> {
+pub(super) fn set_windows_autostart(enabled: bool) -> Result<()> {
     const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
     const KEY_SET_VALUE: u32 = 0x0002;
     const REG_SZ: u32 = 1;
@@ -342,7 +347,7 @@ fn set_windows_autostart(enabled: bool) -> Result<()> {
     Ok(())
 }
 
-fn load_autostart_pref(pref_path: Option<&Path>) -> bool {
+pub(super) fn load_autostart_pref(pref_path: Option<&Path>) -> bool {
     match pref_path.and_then(|p| std::fs::read_to_string(p).ok()) {
         Some(text) => text.trim() != "0",
         // Default to enabled on first run so the device reconnects automatically after reboot.
@@ -389,7 +394,12 @@ extern "system" {
     fn PostMessageW(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> i32;
     fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
     fn CreatePopupMenu() -> *mut c_void;
-    fn AppendMenuW(h_menu: *mut c_void, u_flags: u32, u_id_new_item: usize, lp_new_item: *const u16) -> i32;
+    fn AppendMenuW(
+        h_menu: *mut c_void,
+        u_flags: u32,
+        u_id_new_item: usize,
+        lp_new_item: *const u16,
+    ) -> i32;
     fn SetMenuDefaultItem(h_menu: *mut c_void, u_item: u32, f_by_pos: u32) -> i32;
     fn TrackPopupMenu(
         h_menu: *mut c_void,
@@ -765,6 +775,20 @@ pub fn show(runtime: Handle, autostart: bool) -> Result<()> {
                     if id != generation.get() {
                         continue;
                     }
+                    if let Some(value) = text.strip_prefix("管理名称:") {
+                        name.set_text(value);
+                        tray.borrow()
+                            .set_tooltip(&format!("拾光设备端 · {value}（在线）"));
+                        continue;
+                    }
+                    if let Some(value) = text.strip_prefix("管理自启:") {
+                        autostart_box.set_check_state(if value == "true" {
+                            nwg::CheckBoxState::Checked
+                        } else {
+                            nwg::CheckBoxState::Unchecked
+                        });
+                        continue;
+                    }
                     message.set_text(&text);
                     let tip = if text.starts_with("在线") {
                         format!("拾光设备端 · {}（在线）", name.text().trim())
@@ -844,10 +868,7 @@ pub fn show(runtime: Handle, autostart: bool) -> Result<()> {
                     });
                     return;
                 }
-                let mut secret = key_input
-                    .as_ref()
-                    .map(|k| k.text())
-                    .unwrap_or_default();
+                let mut secret = key_input.as_ref().map(|k| k.text()).unwrap_or_default();
                 if secret.trim().is_empty() {
                     secret = std::env::var("SHIGUANG_BOOTSTRAP_TOKEN")
                         .ok()

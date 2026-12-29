@@ -54,6 +54,10 @@ pub(super) fn routes() -> Router<Arc<ServerState>> {
 }
 
 async fn signed(method: &str, id: &str) -> Api<String> {
+    sign_object(method, "transfers", id).await
+}
+
+pub(super) async fn sign_object(method: &str, prefix: &str, id: &str) -> Api<String> {
     let env = |key| {
         std::env::var(key)
             .ok()
@@ -71,7 +75,7 @@ async fn signed(method: &str, id: &str) -> Api<String> {
     let mut parts = axum::http::Request::builder()
         .method(method)
         .uri(format!(
-            "https://{BUCKET}.oss-cn-chengdu.aliyuncs.com/transfers/{id}"
+            "https://{BUCKET}.oss-cn-chengdu.aliyuncs.com/{prefix}/{id}"
         ))
         .body(())
         .map_err(|_| OSS)?

@@ -6,14 +6,20 @@ pub fn relay_object(id: &str, part: u64) -> String {
 
 pub mod auth;
 pub mod cli;
+pub mod databases;
 pub mod delegation;
 pub mod schedule;
+pub mod servers;
 pub mod sync;
+pub mod workspaces;
 pub mod ws;
 
 pub use auth::*;
 pub use cli::*;
+pub use databases::*;
 pub use delegation::*;
 pub use schedule::*;
+pub use servers::*;
 pub use sync::*;
+pub use workspaces::*;
 pub use ws::*;

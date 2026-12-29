@@ -1,12 +1,18 @@
 pub mod agent;
+pub mod android_release;
 pub mod api;
 pub mod cli_mgr;
 pub mod config;
 pub mod crypto;
+pub mod device_release;
+pub mod db_api;
+pub mod db_mgr;
 mod device_relay;
 mod feishu;
 pub mod llm;
 pub mod scheduler;
+pub mod ssh_api;
+pub mod ssh_mgr;
 pub mod store;
 pub mod web_assets;
 
@@ -15,7 +21,9 @@ use crate::api::{build_router, ServerState};
 use crate::cli_mgr::CliManager;
 use crate::config::ServerConfig;
 use crate::crypto::Vault;
+use crate::db_mgr::DbManager;
 use crate::scheduler::spawn_server_scheduler;
+use crate::ssh_mgr::SshManager;
 use crate::store::Store;
 use anyhow::Result;
 use axum::Router;
@@ -32,9 +40,13 @@ pub fn build_app(config: ServerConfig, start_scheduler: bool) -> Result<(Router,
     let cli = Arc::new(CliManager::new(&config.data_dir));
     let _ = cli.materialize_secrets(&store);
     let (ws_tx, _) = broadcast::channel::<WsServerEvent>(256);
+    let ssh = Arc::new(SshManager::new(store.clone(), ws_tx.clone()));
+    let db = Arc::new(DbManager::new(store.clone(), ssh.clone(), ws_tx.clone()));
     let agent = Arc::new(AgentRuntime::new(
         store.clone(),
         cli.clone(),
+        ssh.clone(),
+        db.clone(),
         ws_tx.clone(),
         config.max_concurrent_tasks,
     ));
@@ -48,6 +60,8 @@ pub fn build_app(config: ServerConfig, start_scheduler: bool) -> Result<(Router,
         config,
         store,
         cli,
+        ssh,
+        db,
         agent,
         ws_tx,
         online_devices: Mutex::new(HashSet::new()),
@@ -337,5 +351,492 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_replay.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn device_client_download_requires_auth_and_streams_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ServerConfig::for_test(dir.path().to_path_buf(), "boot_dl_123".into());
+        cfg.public_url = Some("https://ai.zhoudw.vip/shiguang".into());
+        let (app, _state) = build_app(cfg, false).unwrap();
+
+        // Register a desktop controller device
+        let reg_body = serde_json::to_vec(&RegisterDeviceRequest {
+            bootstrap_token: "boot_dl_123".into(),
+            invite_token: None,
+            device_id: "win-ctrl-01".into(),
+            device_name: "主控电脑".into(),
+            platform: "windows".into(),
+            arch: "x86_64".into(),
+        })
+        .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/register")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(reg_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let reg: RegisterDeviceResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+
+        // Anonymous download must be rejected
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/device-relay/client-download")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Before file upload: client-info reports unavailable, create link returns 404
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/device-relay/client-info")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", reg.device_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let info: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(info["available"], Value::Bool(false));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/device-relay/client-download-link")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", reg.device_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"ttl_hours":24}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Place fake shiguang-device.exe into downloads dir
+        let dl_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let payload = b"MZ-fake-shiguang-device-binary-payload-1234567890";
+        std::fs::write(dl_dir.join("shiguang-device.exe"), payload).unwrap();
+
+        // Issue short-lived download link
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/device-relay/client-download-link")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", reg.device_token))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"ttl_hours":24}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let link: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let path = link["path"].as_str().unwrap();
+        let url = link["url"].as_str().unwrap();
+        assert!(path.starts_with("/api/v1/device-relay/client-download?token=sgdl_"));
+        assert_eq!(url, format!("https://ai.zhoudw.vip/shiguang{path}"));
+        assert_eq!(link["size_bytes"].as_u64(), Some(payload.len() as u64));
+
+        // Download with signed token succeeds with attachment header and exact bytes
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some("attachment; filename=\"shiguang-device.exe\"")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), payload);
+
+        // Bad token is rejected
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/device-relay/client-download?token=sgdl_invalid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn servers_crud_masking_and_sync_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ServerConfig::for_test(dir.path().to_path_buf(), "boot_ssh_test".into());
+        let (app, state) = build_app(cfg, false).unwrap();
+
+        // 1. 新增服务器（含明文密码）
+        let create_req = serde_json::to_vec(&UpsertServerRequest {
+            name: "prod-api-01".into(),
+            host: "10.0.0.10".into(),
+            port: 2222,
+            username: "ops".into(),
+            group: "prod".into(),
+            tags: vec!["api".into()],
+            note: "核心接口机".into(),
+            auth: "password".into(),
+            private_key: "".into(),
+            allow_host_key_changes: false,
+            secret: Some("super-ssh-pass-987".into()),
+            private_key_content: None,
+        })
+        .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/servers")
+                    .header(header::AUTHORIZATION, "Bearer boot_ssh_test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(create_req))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        // 绝不回传明文密码
+        assert!(!body_str.contains("super-ssh-pass-987"));
+        let created: RemoteServerSummary = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(created.name, "prod-api-01");
+        assert_eq!(created.port, 2222);
+        assert!(created.has_secret);
+        assert!(!created.has_private_key);
+
+        // 2. 数据库磁盘必须静态加密（不出现明文密码）
+        let raw_db = std::fs::read(state.store.data_dir().join("shiguang-server.db")).unwrap();
+        assert!(!String::from_utf8_lossy(&raw_db).contains("super-ssh-pass-987"));
+
+        // 3. 更新服务器但不传 secret → 原密码必须保留
+        let upd_req = serde_json::to_vec(&UpsertServerRequest {
+            name: "prod-api-01-renamed".into(),
+            host: "10.0.0.10".into(),
+            port: 2222,
+            username: "ops".into(),
+            group: "prod".into(),
+            tags: vec!["api".into()],
+            note: "已更新备注".into(),
+            auth: "password".into(),
+            private_key: "".into(),
+            allow_host_key_changes: false,
+            secret: None,
+            private_key_content: None,
+        })
+        .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/servers/{}", created.id))
+                    .header(header::AUTHORIZATION, "Bearer boot_ssh_test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(upd_req))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let updated: RemoteServerSummary =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(updated.name, "prod-api-01-renamed");
+        assert!(updated.has_secret);
+        let loaded = state.ssh.load_server(&created.id).unwrap();
+        assert_eq!(loaded.secret.as_deref(), Some("super-ssh-pass-987"));
+
+        // 4. 信任主机指纹 & 验证 sync/pull 可同步回桌面端
+        let trust_body = serde_json::to_vec(&TrustHostKeyRequest {
+            fingerprint: "SHA256:testfingerprint123".into(),
+        })
+        .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/servers/{}/trust-host-key", created.id))
+                    .header(header::AUTHORIZATION, "Bearer boot_ssh_test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(trust_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let trusted: RemoteServerSummary =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(trusted.fingerprint.as_deref(), Some("SHA256:testfingerprint123"));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/sync/pull?since_rev=0")
+                    .header(header::AUTHORIZATION, "Bearer boot_ssh_test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pulled: SyncPullResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(pulled
+            .items
+            .iter()
+            .any(|i| i.namespace == SyncNamespace::Servers && i.entity_id == created.id));
+
+        // 5. 删除服务器
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/servers/{}", created.id))
+                    .header(header::AUTHORIZATION, "Bearer boot_ssh_test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(state.ssh.list_servers().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn databases_crud_masking_and_write_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ServerConfig::for_test(dir.path().to_path_buf(), "boot_db_test".into());
+        let (app, state) = build_app(cfg, false).unwrap();
+
+        // 1. 新增数据库连接（含明文密码与只读保护）
+        let create_req = serde_json::to_vec(&UpsertDatabaseRequest {
+            name: "prod-order-mysql".into(),
+            db_type: "mysql".into(),
+            env: "prod".into(),
+            group: "order".into(),
+            host: "127.0.0.1".into(),
+            port: 3306,
+            database: "orders".into(),
+            username: "readonly_user".into(),
+            ssl_mode: "preferred".into(),
+            ssh_server_id: Some("srv-prod-01".into()),
+            read_only: true,
+            note: "线上订单库".into(),
+            password: Some("db-super-secret-555".into()),
+        })
+        .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/databases")
+                    .header(header::AUTHORIZATION, "Bearer boot_db_test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(create_req))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(!String::from_utf8_lossy(&bytes).contains("db-super-secret-555"));
+        let created: DatabaseProfileSummary = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(created.name, "prod-order-mysql");
+        assert!(created.has_password);
+        assert!(created.read_only);
+        assert_eq!(created.ssh_server_id.as_deref(), Some("srv-prod-01"));
+
+        // 2. 确认磁盘静态加密
+        let raw_db = std::fs::read(state.store.data_dir().join("shiguang-server.db")).unwrap();
+        assert!(!String::from_utf8_lossy(&raw_db).contains("db-super-secret-555"));
+
+        // 3. 只读库必须拦截写操作 SQL（在连库之前即被闸门拒绝）
+        let write_req = serde_json::to_vec(&DbQueryRequest {
+            sql: "UPDATE orders SET status='paid' WHERE id=1".into(),
+            database: None,
+            max_rows: 100,
+            timeout_secs: 10,
+            allow_write: true,
+            allow_dangerous: false,
+        })
+        .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/databases/{}/query", created.id))
+                    .header(header::AUTHORIZATION, "Bearer boot_db_test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(write_req))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let err_body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&err_body).contains("只读保护"));
+
+        // 4. 删除数据库连接
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/databases/{}", created.id))
+                    .header(header::AUTHORIZATION, "Bearer boot_db_test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(state.db.list_databases().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn workspaces_overview_enriches_servers_and_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ServerConfig::for_test(dir.path().to_path_buf(), "boot_ws_test".into());
+        let (app, state) = build_app(cfg, false).unwrap();
+
+        // 创建 1 台服务器 + 1 个数据库
+        let srv = state
+            .ssh
+            .create_server(UpsertServerRequest {
+                name: "order-api-01".into(),
+                host: "10.1.0.5".into(),
+                port: 22,
+                username: "ops".into(),
+                group: "prod".into(),
+                auth: "password".into(),
+                secret: Some("pass".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let db = state
+            .db
+            .create_database(UpsertDatabaseRequest {
+                name: "order-mysql-prod".into(),
+                db_type: "mysql".into(),
+                env: "prod".into(),
+                host: "127.0.0.1".into(),
+                port: 3306,
+                database: "orders".into(),
+                username: "ro".into(),
+                read_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 推送关联了这两者的工作区
+        let ws = SyncedWorkspace {
+            name: "订单中心".into(),
+            aliases: vec!["order".into(), "订单".into()],
+            summary: "核心订单交易服务".into(),
+            deploy: "systemd".into(),
+            rules: vec!["改库前必须审批".into()],
+            notes: vec![],
+            servers: vec![WorkspaceServerLink {
+                server_id: srv.id.clone(),
+                role: "prod-api".into(),
+                service_name: "order-service".into(),
+                log_path: "/var/log/order/app.log".into(),
+                restart_cmd: "systemctl restart order-service".into(),
+            }],
+            databases: vec![WorkspaceDatabaseLink {
+                database_id: db.id.clone(),
+                role: "prod-main".into(),
+                note: "主订单库".into(),
+            }],
+        };
+        let push_body = serde_json::to_vec(&SyncPushRequest {
+            device_id: "win-pc".into(),
+            force_overwrite: true,
+            mutations: vec![SyncMutation {
+                namespace: SyncNamespace::Workspaces,
+                entity_id: ws.name.clone(),
+                op: SyncOp::Upsert,
+                payload: Some(serde_json::to_value(&ws).unwrap()),
+                updated_at: "2026-12-28T10:00:00Z".into(),
+            }],
+        })
+        .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync/push")
+                    .header(header::AUTHORIZATION, "Bearer boot_ws_test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(push_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 查询 GET /api/v1/workspaces，验证富化字段
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/workspaces")
+                    .header(header::AUTHORIZATION, "Bearer boot_ws_test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list: Vec<WorkspaceOverview> =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "订单中心");
+        assert_eq!(list[0].servers[0].server_name, "order-api-01");
+        assert_eq!(list[0].servers[0].link.restart_cmd, "systemctl restart order-service");
+        assert_eq!(list[0].databases[0].database_name, "order-mysql-prod");
+        assert!(list[0].databases[0].read_only);
     }
 }

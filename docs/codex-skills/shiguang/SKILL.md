@@ -46,6 +46,15 @@ description: 通过拾光 MCP 操作 SSH/SFTP 服务器或精准委托任务。�
 - 需要主动中止或断开连接时，直接调用 `cancel_remote_task`（会立即关闭底层 SSH/SFTP 连接并标记 `cancelled`）。取消、超时、断线或 `unknown` 不保证远程进程停止，先核实实际状态，再决定是否重试。目录传输可能已有部分文件完成，不视为全部回滚。覆盖、删除、重启、部署等操作仍须符合用户已有授权范围。
 - 当前版本未提供服务器工具或连接不可用时，主动说明缺失及影响；未经用户同意不切换到其他连接方式。
 
+## 远程设备管理通道（Windows 设备端）
+
+已安装拾光设备端并接入同一拾光服务端的远程 Windows 设备，可直接调用设备 MCP 工具操控，无需创建委托任务：
+
+- 先用 `list_devices` 查询设备编号 `device_id`、名称与在线状态 `online`；有多个候选且无法确定时先询问用户。
+- 目录与文本：`device_list_directory`（`path` 为空列出盘符）、`device_read_text`（支持 `offset` 分段）、`device_write_text`（上限 256 KiB，默认不覆盖）、`device_edit_text`（`replace`/`append`/`prepend`）。
+- 命令与脚本：`device_run_command`（调用外部程序优先用 `argv`，PowerShell 脚本用 `shell="powershell"` + `script_args`）与 `device_run_python`；单次最长 600 秒，等待期间自动上报进度并支持取消终止进程树。
+- 文件传输与回收站：`device_upload_file` / `device_download_file`（走拾光中转/OSS，最大 5 GiB，SHA-256 校验，不覆盖已有文件）；`device_recycle_file` 仅将单个普通文件移入目标设备回收站，删除前须确认授权范围。
+
 ## 调用拾光 Skills（按需触发）
 
 - **触发条件**：仅当用户明确要求调用、查询或使用拾光 skill/技能（如“调用拾光 skill 刷新长虹白名单”“用拾光的技能处理 XX”）时，再去查询和执行；普通任务不要主动扫描拾光技能列表。

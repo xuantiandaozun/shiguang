@@ -1,6 +1,8 @@
 //! Stdio MCP entry point for Codex and Cursor. The desktop app owns all task execution.
 #[path = "../mcp_control.rs"]
 mod control;
+#[path = "../device_tools.rs"]
+mod device_tools;
 #[path = "../server_tools.rs"]
 mod server_tools;
 use anyhow::{anyhow, Result};
@@ -221,7 +223,7 @@ async fn handle(req: &Value, ctx: RequestContext) -> Result<Value> {
             "protocolVersion":"2025-11-25",
             "capabilities":{"tools":{}},
             "serverInfo":{"name":"shiguang-delegation","version":env!("CARGO_PKG_VERSION")},
-            "instructions":"网页和桌面软件默认直接操控：由 MCP 客户端调用 browser_* 或 desktop_*，观察结果并决定下一步，无需创建委托。用户明确指定直接操作或委托时遵从用户，不擅自切换。委托时用 delegate_to_shiguang 让拾光自主执行。两种方式可并行处理独立目标，勿争用同一页面、窗口或输入焦点；操作前核实授权和目标，结果不明先核实，勿重复提交。服务器操作直接使用 list_servers/ssh_exec/sftp_* 等工具，不需要委托模型；ssh_exec/sftp_upload/sftp_download 在拾光后台保持长连接与自动保活（SFTP 断线可自动续传）并返回 task_id，用 wait_remote_task 等待（返回 running 表示仍在后台运行，复用原 task_id 继续等待即可，勿重复执行或重传）；需要主动中止或断开连接时调用 cancel_remote_task。已有密码不会自动返回；首次连接自动记住主机指纹，无需人工确认；指纹变化且未允许自动连接时才需在服务器页核对；取消或断线后远程命令可能继续，先核实状态再操作。拾光技能（Skills）仅在用户明确要求调用、查询或使用拾光 skill/技能时按需触发（普通任务不要主动扫描）：先用 list_shiguang_skills（可带 query 关键词）查询，再用 get_shiguang_skill 读取完整说明和脚本清单；包含脚本的技能可直接用 run_shiguang_skill_program 执行；技能涉及网页或桌面时同样优先直接操控。新目标才使用 delegate_to_shiguang，goal 必须明确对象、环境、验收标准、输出绝对路径和范围；复杂任务约定少量关键节点并用 wait_shiguang_delegation/reply/resume 跟进原 id。"
+            "instructions":"网页和桌面软件默认直接操控：由 MCP 客户端调用 browser_* 或 desktop_*，观察结果并决定下一步，无需创建委托。用户明确指定直接操作或委托时遵从用户，不擅自切换。委托时用 delegate_to_shiguang 让拾光自主执行。两种方式可并行处理独立目标，勿争用同一页面、窗口或输入焦点；操作前核实授权和目标，结果不明先核实，勿重复提交。远程 Windows 设备管理通道直接调用 list_devices 及 device_* 工具（列目录、读写/编辑文本、执行命令或 Python 脚本、上传下载文件、移入回收站），无需委托模型；先用 list_devices 核对设备编号与在线状态，长命令和大文件传输会自动汇报进度并支持取消。服务器操作直接使用 list_servers/ssh_exec/sftp_* 等工具，不需要委托模型；ssh_exec/sftp_upload/sftp_download 在拾光后台保持长连接与自动保活（SFTP 断线可自动续传）并返回 task_id，用 wait_remote_task 等待（返回 running 表示仍在后台运行，复用原 task_id 继续等待即可，勿重复执行或重传）；需要主动中止或断开连接时调用 cancel_remote_task。已有密码不会自动返回；首次连接自动记住主机指纹，无需人工确认；指纹变化且未允许自动连接时才需在服务器页核对；取消或断线后远程命令可能继续，先核实状态再操作。拾光技能（Skills）仅在用户明确要求调用、查询或使用拾光 skill/技能时按需触发（普通任务不要主动扫描）：先用 list_shiguang_skills（可带 query 关键词）查询，再用 get_shiguang_skill 读取完整说明和脚本清单；包含脚本的技能可直接用 run_shiguang_skill_program 执行；技能涉及网页或桌面时同样优先直接操控。新目标才使用 delegate_to_shiguang，goal 必须明确对象、环境、验收标准、输出绝对路径和范围；复杂任务约定少量关键节点并用 wait_shiguang_delegation/reply/resume 跟进原 id。"
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools":tool_list().await})),
@@ -232,6 +234,9 @@ async fn handle(req: &Value, ctx: RequestContext) -> Result<Value> {
             let output = call(name, args, ctx).await;
             match output {
                 Ok(data) if control::plugin(name).is_some() => control_result(data),
+                Ok(data) if device_tools::is_device_tool(name) => {
+                    Ok(json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":{"data":data}}))
+                }
                 Ok(data) => {
                     let data = with_continuation(data);
                     Ok(json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":{"data":data}}))
@@ -280,11 +285,22 @@ async fn control_tool_definitions() -> Vec<Value> {
         .collect()
 }
 
+async fn device_tool_definitions() -> Vec<Value> {
+    match bridge(json!({"action":"device_tool_definitions"})).await {
+        Ok(value) => match value.get("tools").and_then(Value::as_array) {
+            Some(tools) if !tools.is_empty() => tools.clone(),
+            _ => device_tools::definitions(),
+        },
+        Err(_) => device_tools::definitions(),
+    }
+}
+
 async fn tool_list() -> Vec<Value> {
     let mut tools = control_tool_definitions().await;
     tools.extend(delegation_tools());
     tools.extend(skill_tools());
     tools.extend(server_tool_definitions().await);
+    tools.extend(device_tool_definitions().await);
     tools
 }
 
@@ -506,10 +522,210 @@ async fn wait_remote_task(args: Value, mut ctx: RequestContext) -> Result<Value>
     }
 }
 
+async fn run_device_command(name: &str, args: Value, mut ctx: RequestContext) -> Result<Value> {
+    if ctx.is_cancelled() {
+        return Err(anyhow!("已取消目标设备命令"));
+    }
+    let started = bridge(json!({
+        "action": "device_command_start",
+        "name": name,
+        "arguments": args
+    }))
+    .await?;
+    let job_id = started
+        .get("job_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("拾光未返回有效的设备命令编号"))?
+        .to_string();
+    let timeout_secs = started
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(60)
+        .clamp(1, 600);
+    let start = tokio::time::Instant::now();
+    let hard_deadline = start + Duration::from_secs(timeout_secs + 30);
+    let mut last_progress = tokio::time::Instant::now() - Duration::from_secs(10);
+    let mut disconnected: Option<tokio::time::Instant> = None;
+
+    let outcome = loop {
+        if ctx.is_cancelled() {
+            let _ = bridge(json!({"action":"device_command_cancel","job_id":job_id})).await;
+            break Err(anyhow!("已取消目标设备命令"));
+        }
+        if tokio::time::Instant::now() >= hard_deadline {
+            let _ = bridge(json!({"action":"device_command_cancel","job_id":job_id})).await;
+            break Err(anyhow!("等待目标设备命令超时，已尝试终止进程"));
+        }
+        let poll_fut = bridge(json!({
+            "action": "device_command_poll",
+            "job_id": job_id,
+            "wait_ms": 3000
+        }));
+        let reply = tokio::select! {
+            biased;
+            _ = ctx.cancel_rx.changed() => {
+                if ctx.is_cancelled() {
+                    let _ = bridge(json!({"action":"device_command_cancel","job_id":job_id})).await;
+                    break Err(anyhow!("已取消目标设备命令"));
+                }
+                continue;
+            }
+            res = poll_fut => res,
+        };
+        match reply {
+            Ok(mut data) => {
+                disconnected = None;
+                if data.get("finished").and_then(Value::as_bool) == Some(true) {
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.remove("finished");
+                    }
+                    break Ok(data);
+                }
+                let elapsed = start.elapsed().as_secs();
+                if last_progress.elapsed() >= Duration::from_secs(3) {
+                    let tail_bytes = data
+                        .get("output_tail_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    ctx.notify_progress(
+                        elapsed,
+                        Some(timeout_secs),
+                        &format!("{name} running: {elapsed}s (live output {tail_bytes} B)"),
+                    )
+                    .await;
+                    last_progress = tokio::time::Instant::now();
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("设备已离线") || msg.contains("无法连接拾光服务端") {
+                    let since = disconnected.get_or_insert_with(tokio::time::Instant::now);
+                    if since.elapsed() > Duration::from_secs(20) {
+                        break Err(anyhow!("{msg}，命令结果未知"));
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = ctx.cancel_rx.changed() => {
+                            if ctx.is_cancelled() {
+                                let _ = bridge(json!({"action":"device_command_cancel","job_id":job_id})).await;
+                                break Err(anyhow!("已取消目标设备命令"));
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                } else {
+                    break Err(err);
+                }
+            }
+        }
+    };
+    let _ = bridge(json!({"action":"device_command_finish","job_id":job_id})).await;
+    outcome
+}
+
+async fn run_device_transfer(name: &str, args: Value, mut ctx: RequestContext) -> Result<Value> {
+    if ctx.is_cancelled() {
+        return Err(anyhow!("已取消设备文件传输"));
+    }
+    let started = bridge(json!({
+        "action": "device_transfer_start",
+        "name": name,
+        "arguments": args
+    }))
+    .await?;
+    let transfer_id = started
+        .get("transfer_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("拾光未返回有效的设备传输编号"))?
+        .to_string();
+    let start = tokio::time::Instant::now();
+    let mut last_progress = tokio::time::Instant::now() - Duration::from_secs(10);
+    let mut consecutive_errors = 0u32;
+
+    loop {
+        if ctx.is_cancelled() {
+            let _ = bridge(json!({"action":"device_transfer_cancel","transfer_id":transfer_id})).await;
+            return Err(anyhow!("已取消设备文件传输"));
+        }
+        let view = match bridge(json!({
+            "action": "device_transfer_poll",
+            "transfer_id": transfer_id
+        }))
+        .await
+        {
+            Ok(v) => {
+                consecutive_errors = 0;
+                v
+            }
+            Err(e) => {
+                consecutive_errors += 1;
+                if consecutive_errors >= 3 {
+                    return Err(e);
+                }
+                tokio::select! {
+                    biased;
+                    _ = ctx.cancel_rx.changed() => {
+                        if ctx.is_cancelled() {
+                            let _ = bridge(json!({"action":"device_transfer_cancel","transfer_id":transfer_id})).await;
+                            return Err(anyhow!("已取消设备文件传输"));
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                continue;
+            }
+        };
+        match view.get("status").and_then(Value::as_str).unwrap_or("") {
+            "done" => return Ok(view.get("result").cloned().unwrap_or(view)),
+            "failed" | "cancelled" => {
+                let err = view
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("设备文件传输失败");
+                return Err(anyhow!(err.to_string()));
+            }
+            _ => {
+                if last_progress.elapsed() >= Duration::from_secs(3) {
+                    let done = view.get("done").and_then(Value::as_u64).unwrap_or(0);
+                    let total = view.get("total").and_then(Value::as_u64);
+                    let text = view
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("transferring");
+                    let elapsed = start.elapsed().as_secs();
+                    ctx.notify_progress(done, total, &format!("{name}: {text} ({elapsed}s)"))
+                        .await;
+                    last_progress = tokio::time::Instant::now();
+                }
+                tokio::select! {
+                    biased;
+                    _ = ctx.cancel_rx.changed() => {
+                        if ctx.is_cancelled() {
+                            let _ = bridge(json!({"action":"device_transfer_cancel","transfer_id":transfer_id})).await;
+                            return Err(anyhow!("已取消设备文件传输"));
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
+        }
+    }
+}
+
 async fn call(name: &str, args: Value, mut ctx: RequestContext) -> Result<Value> {
     if control::plugin(name).is_some() {
         if ctx.is_cancelled() { return Err(anyhow!("直接操控已取消")); }
         return bridge(json!({"action":"control_tool", "name":name, "arguments":args})).await;
+    }
+    if matches!(name, "device_run_command" | "device_run_python") {
+        return run_device_command(name, args, ctx).await;
+    }
+    if matches!(name, "device_upload_file" | "device_download_file") {
+        return run_device_transfer(name, args, ctx).await;
+    }
+    if device_tools::is_device_tool(name) {
+        if ctx.is_cancelled() { return Err(anyhow!("设备操作已取消")); }
+        return bridge(json!({"action":"device_tool", "name":name, "arguments":args})).await;
     }
     if name == "wait_remote_task" {
         return wait_remote_task(args, ctx).await;
@@ -750,6 +966,32 @@ mod tests {
     fn request_id_key_distinguishes_string_and_number() {
         assert_ne!(request_id_key(&json!(1)), request_id_key(&json!("1")));
         assert_eq!(request_id_key(&json!(42)), request_id_key(&json!(42)));
+    }
+
+    #[test]
+    fn device_tools_definitions_match_predicate() {
+        let defs = device_tools::definitions();
+        let names: Vec<&str> = defs.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "list_devices",
+                "device_list_directory",
+                "device_read_text",
+                "device_write_text",
+                "device_edit_text",
+                "device_run_command",
+                "device_run_python",
+                "device_upload_file",
+                "device_download_file",
+                "device_recycle_file",
+            ]
+        );
+        for name in &names {
+            assert!(device_tools::is_device_tool(name), "missing predicate for {name}");
+        }
+        assert!(!device_tools::is_device_tool("cloud_relay_revoke"));
+        assert!(!device_tools::is_device_tool("list_servers"));
     }
 }
 

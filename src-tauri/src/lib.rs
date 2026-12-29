@@ -15,9 +15,11 @@ pub mod cloud;
 pub mod commands;
 pub mod compact;
 pub mod context_menu;
+pub mod databases;
 pub mod db;
 pub mod delegation;
 pub mod desktop;
+pub mod device_tools;
 pub mod file_index;
 pub mod llm;
 pub mod lookup_cache;
@@ -55,6 +57,7 @@ use tauri::Manager;
 pub struct AppState {
     pub db: db::Db,
     pub servers: servers::ServerHub,
+    pub databases: databases::DatabaseHub,
     /// 托盘「暂停自动整理」开关；true 时 watcher 不做任何自动移动
     pub auto_paused: AtomicBool,
     /// 是否有任意聊天会话正在运行（兼容调度器与旧接口）
@@ -201,6 +204,7 @@ pub fn run() {
                 .unwrap_or(false);
             app.manage(AppState {
                 servers: servers::ServerHub::new(&app_dir)?,
+                databases: databases::DatabaseHub::new(&app_dir)?,
                 db,
                 auto_paused: AtomicBool::new(paused),
                 chat_busy: AtomicBool::new(false),
@@ -332,6 +336,16 @@ pub fn run() {
             servers::server_sftp,
             servers::reveal_server_secret,
             servers::trust_server_host,
+            databases::list_databases,
+            databases::get_database_password,
+            databases::create_database,
+            databases::update_database,
+            databases::delete_database,
+            databases::test_database_connection,
+            databases::list_database_tables,
+            databases::get_database_table_schema,
+            databases::browse_database_table,
+            databases::execute_database_sql,
             commands::send_chat_message,
             commands::import_clipboard_attachments,
             commands::save_pasted_file,
@@ -434,6 +448,10 @@ pub fn run() {
             commands::open_browser_extension_dir,
             cloud::cloud_get_status,
             cloud::cloud_relay_devices,
+            cloud::cloud_relay_manage,
+            cloud::cloud_relay_upload_update,
+            cloud::cloud_relay_client_info,
+            cloud::cloud_relay_create_client_download_link,
             cloud::cloud_relay_directory,
             cloud::cloud_relay_read_text,
             cloud::cloud_relay_write_text,

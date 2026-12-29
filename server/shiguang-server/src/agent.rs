@@ -1,7 +1,9 @@
 use crate::cli_mgr::CliManager;
 use crate::crypto::sha256_hex;
+use crate::db_mgr::DbManager;
 use crate::feishu::context::FeishuTurnPlan;
 use crate::llm::{resolve_llm_config, stream_chat_completion};
+use crate::ssh_mgr::SshManager;
 use crate::store::{now_iso, Store};
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -22,6 +24,8 @@ pub(crate) struct FeishuTurnOutput {
 pub struct AgentRuntime {
     pub store: Arc<Store>,
     pub cli: Arc<CliManager>,
+    pub ssh: Arc<SshManager>,
+    pub db: Arc<DbManager>,
     pub http: reqwest::Client,
     llm_http: reqwest::Client,
     pub ws_tx: broadcast::Sender<WsServerEvent>,
@@ -35,6 +39,8 @@ impl AgentRuntime {
     pub fn new(
         store: Arc<Store>,
         cli: Arc<CliManager>,
+        ssh: Arc<SshManager>,
+        db: Arc<DbManager>,
         ws_tx: broadcast::Sender<WsServerEvent>,
         max_concurrent_tasks: usize,
     ) -> Self {
@@ -52,6 +58,8 @@ impl AgentRuntime {
         Self {
             store,
             cli,
+            ssh,
+            db,
             http,
             llm_http,
             ws_tx,
@@ -826,6 +834,70 @@ impl AgentRuntime {
             }
         }
 
+        // 注入已同步服务器摘要
+        let srv_summary = self.ssh.prompt_summary();
+        if !srv_summary.is_empty() {
+            prompt.push_str(&srv_summary);
+        }
+
+        // 注入已同步数据库摘要
+        let db_summary = self.db.prompt_summary();
+        if !db_summary.is_empty() {
+            prompt.push_str(&db_summary);
+        }
+
+        // 注入已同步的项目工作区运维地图（项目 -> 关联服务器 & 数据库）
+        let ws_list = crate::api::build_workspace_overviews(&self.store, &self.ssh, &self.db);
+        if !ws_list.is_empty() {
+            prompt.push_str(
+                "\n已关联的项目工作区（用户提到项目名或别名排查问题时，优先按对应关联的服务器与数据库进行只读排查；若需重启服务或修改数据库数据，先给出原因与精确命令/SQL，待用户确认后再执行）：\n",
+            );
+            for ws in ws_list.iter().take(20) {
+                let alias_str = if ws.aliases.is_empty() {
+                    String::new()
+                } else {
+                    format!("（别名：{}）", ws.aliases.join("、"))
+                };
+                prompt.push_str(&format!("- {}{}", ws.name, alias_str));
+                if !ws.summary.is_empty() {
+                    prompt.push_str(&format!("：{}", ws.summary));
+                }
+                prompt.push('\n');
+                for s in &ws.servers {
+                    let mut parts = vec![format!("{} (server_id={})", s.server_name, s.link.server_id)];
+                    if !s.link.role.is_empty() {
+                        parts.push(format!("角色={}", s.link.role));
+                    }
+                    if !s.link.service_name.is_empty() {
+                        parts.push(format!("服务={}", s.link.service_name));
+                    }
+                    if !s.link.log_path.is_empty() {
+                        parts.push(format!("日志={}", s.link.log_path));
+                    }
+                    if !s.link.restart_cmd.is_empty() {
+                        parts.push(format!("重启={}", s.link.restart_cmd));
+                    }
+                    prompt.push_str(&format!("    · 服务器：{}\n", parts.join("，")));
+                }
+                for d in &ws.databases {
+                    let mut parts = vec![format!(
+                        "{} (database_id={}, {}, {})",
+                        d.database_name, d.link.database_id, d.db_type, d.env
+                    )];
+                    if !d.link.role.is_empty() {
+                        parts.push(format!("角色={}", d.link.role));
+                    }
+                    if d.read_only {
+                        parts.push("只读".into());
+                    }
+                    if !d.link.note.is_empty() {
+                        parts.push(d.link.note.clone());
+                    }
+                    prompt.push_str(&format!("    · 数据库：{}\n", parts.join("，")));
+                }
+            }
+        }
+
         if let Some(snap) = snapshot {
             if !snap.active_skills.is_empty() {
                 prompt.push_str(&format!(
@@ -970,26 +1042,257 @@ impl AgentRuntime {
                     Err(e) => format!("安装 CLI 失败: {e}"),
                 }
             }
-            "list_synced_servers" => {
-                match self.store.list_namespace_active(SyncNamespace::Servers) {
-                    Ok(rows) => {
-                        let masked: Vec<Value> = rows
-                            .into_iter()
-                            .filter_map(|(id, val, _)| {
-                                let srv = val.get("server")?;
-                                Some(json!({
-                                    "id": id,
-                                    "name": srv.get("name"),
-                                    "host": srv.get("host"),
-                                    "port": srv.get("port"),
-                                    "username": srv.get("username"),
-                                    "group": srv.get("group"),
-                                }))
-                            })
-                            .collect();
-                        serde_json::to_string_pretty(&masked).unwrap_or_else(|_| "[]".into())
+            "list_synced_servers" => match self.ssh.list_servers() {
+                Ok(list) => serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()),
+                Err(e) => format!("读取服务器列表失败: {e}"),
+            },
+            "ssh_exec" => {
+                let server_id = args
+                    .get("server_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let command = args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if server_id.is_empty() || command.is_empty() {
+                    return "错误：server_id 和 command 不能为空".into();
+                }
+                let workdir = args
+                    .get("workdir")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let timeout_secs = args
+                    .get("timeout_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(120)
+                    .clamp(5, 3600);
+                let req = SshExecRequest {
+                    command: command.to_string(),
+                    workdir,
+                    timeout_secs,
+                    wait_ms: 25_000,
+                };
+                match self.ssh.start_exec(server_id, req).await {
+                    Ok(res) => {
+                        let out: String = res.output.chars().take(8000).collect();
+                        serde_json::to_string_pretty(&json!({
+                            "task_id": res.task.id,
+                            "status": res.task.status,
+                            "exit_code": res.task.exit_code,
+                            "error": res.task.error,
+                            "output": out,
+                            "next_offset": res.next_offset,
+                            "has_more": res.has_more,
+                        }))
+                        .unwrap_or_default()
                     }
-                    Err(e) => format!("读取服务器列表失败: {e}"),
+                    Err(e) => format!("SSH 执行失败: {e}"),
+                }
+            }
+            "ssh_task_output" => {
+                let task_id = args
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if task_id.is_empty() {
+                    return "错误：task_id 不能为空".into();
+                }
+                let offset = args.get("offset").and_then(Value::as_u64);
+                match self.ssh.get_task_output(task_id, offset, 16 * 1024) {
+                    Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    Err(e) => format!("读取任务输出失败: {e}"),
+                }
+            }
+            "sftp_list" => {
+                let server_id = args
+                    .get("server_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+                if server_id.is_empty() {
+                    return "错误：server_id 不能为空".into();
+                }
+                match self.ssh.sftp_list(server_id, path).await {
+                    Ok(mut res) => {
+                        if res.entries.len() > 200 {
+                            res.entries.truncate(200);
+                            res.truncated = true;
+                        }
+                        serde_json::to_string_pretty(&res).unwrap_or_default()
+                    }
+                    Err(e) => format!("SFTP 列出目录失败: {e}"),
+                }
+            }
+            "sftp_read_text" => {
+                let server_id = args
+                    .get("server_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if server_id.is_empty() || path.is_empty() {
+                    return "错误：server_id 和 path 不能为空".into();
+                }
+                let max_bytes = args
+                    .get("max_bytes")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .or(Some(32 * 1024));
+                let from_tail = args
+                    .get("from_tail")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match self
+                    .ssh
+                    .sftp_read_text(server_id, path, max_bytes, from_tail)
+                    .await
+                {
+                    Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    Err(e) => format!("SFTP 读取文件失败: {e}"),
+                }
+            }
+            "db_list" => match self.db.list_databases() {
+                Ok(list) => serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()),
+                Err(e) => format!("读取数据库列表失败: {e}"),
+            },
+            "workspace_list" => {
+                let list = crate::api::build_workspace_overviews(&self.store, &self.ssh, &self.db);
+                serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
+            }
+            "db_tables" => {
+                let db_id = args
+                    .get("database_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if db_id.is_empty() {
+                    return "错误：database_id 不能为空".into();
+                }
+                let database = args
+                    .get("database")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match self.db.list_tables(db_id, database).await {
+                    Ok(mut res) => {
+                        if res.tables.len() > 200 {
+                            res.tables.truncate(200);
+                        }
+                        serde_json::to_string_pretty(&res).unwrap_or_default()
+                    }
+                    Err(e) => format!("查询表列表失败: {e}"),
+                }
+            }
+            "db_schema" => {
+                let db_id = args
+                    .get("database_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let table = args
+                    .get("table")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if db_id.is_empty() || table.is_empty() {
+                    return "错误：database_id 和 table 不能为空".into();
+                }
+                let schema = args
+                    .get("schema")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match self.db.get_table_schema(db_id, table, schema).await {
+                    Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    Err(e) => format!("查询表结构失败: {e}"),
+                }
+            }
+            "db_query" => {
+                let db_id = args
+                    .get("database_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let sql = args
+                    .get("sql")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if db_id.is_empty() || sql.is_empty() {
+                    return "错误：database_id 和 sql 不能为空".into();
+                }
+                let req = DbQueryRequest {
+                    sql: sql.to_string(),
+                    database: args
+                        .get("database")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    max_rows: args
+                        .get("max_rows")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize)
+                        .unwrap_or(100)
+                        .clamp(1, 500),
+                    timeout_secs: args
+                        .get("timeout_secs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(15)
+                        .clamp(1, 60),
+                    allow_write: false,
+                    allow_dangerous: false,
+                };
+                match self.db.execute_sql(db_id, req).await {
+                    Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    Err(e) => format!("SQL 只读查询失败: {e}"),
+                }
+            }
+            "db_execute" => {
+                let db_id = args
+                    .get("database_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let sql = args
+                    .get("sql")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let user_approved = args
+                    .get("user_approved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if db_id.is_empty() || sql.is_empty() {
+                    return "错误：database_id 和 sql 不能为空".into();
+                }
+                if !user_approved {
+                    return "拒绝执行：写操作 SQL 必须先向用户展示精确 SQL 与影响范围，待用户明确同意后才能传入 user_approved=true 执行".into();
+                }
+                let req = DbQueryRequest {
+                    sql: sql.to_string(),
+                    database: args
+                        .get("database")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    max_rows: 100,
+                    timeout_secs: 30,
+                    allow_write: true,
+                    allow_dangerous: false,
+                };
+                match self.db.execute_sql(db_id, req).await {
+                    Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    Err(e) => format!("SQL 写操作失败: {e}"),
                 }
             }
             other => format!("未知服务端工具: {other}"),
@@ -1185,6 +1488,153 @@ fn server_tool_definitions(
             "name": "list_synced_servers",
             "description": "查看已同步的服务器清单（脱敏，不含密码）",
             "parameters": { "type": "object", "properties": {} }
+        }
+    }));
+    if policy.allow_shell {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "ssh_exec",
+                "description": "通过服务端 SSH 在指定目标服务器上执行命令（默认等待最多 25 秒返回输出；耗时任务会返回 task_id 供 ssh_task_output 继续读取）",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server_id": { "type": "string", "description": "目标服务器 ID" },
+                        "command": { "type": "string", "description": "要在远程服务器执行的 POSIX Shell 命令" },
+                        "workdir": { "type": "string", "description": "可选工作目录" },
+                        "timeout_secs": { "type": "integer", "description": "超时秒数，默认 120" }
+                    },
+                    "required": ["server_id", "command"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "ssh_task_output",
+                "description": "读取尚未结束的远程 SSH 命令任务的最新状态和增量输出",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string", "description": "ssh_exec 返回的任务 ID" },
+                        "offset": { "type": "integer", "description": "可选读取字节偏移，省略则读取尾部" }
+                    },
+                    "required": ["task_id"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "sftp_list",
+                "description": "通过 SFTP 列出目标服务器指定目录的文件和子目录",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server_id": { "type": "string", "description": "目标服务器 ID" },
+                        "path": { "type": "string", "description": "远程目录路径，默认当前用户主目录" }
+                    },
+                    "required": ["server_id"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "sftp_read_text",
+                "description": "通过 SFTP 读取目标服务器上的文本配置文件或日志（大日志建议传 from_tail=true 读取尾部）",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "server_id": { "type": "string", "description": "目标服务器 ID" },
+                        "path": { "type": "string", "description": "远程文件绝对路径" },
+                        "max_bytes": { "type": "integer", "description": "最大读取字节数，默认 32768" },
+                        "from_tail": { "type": "boolean", "description": "是否从文件末尾读取（适合查日志尾部）" }
+                    },
+                    "required": ["server_id", "path"]
+                }
+            }
+        }));
+    }
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "workspace_list",
+            "description": "查看已同步的项目工作区清单及其关联的服务器、数据库、日志路径、重启命令与项目规则",
+            "parameters": { "type": "object", "properties": {} }
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "db_list",
+            "description": "查看已同步的数据库连接清单（脱敏，不含密码；支持 MySQL / PostgreSQL 及 SSH 隧道）",
+            "parameters": { "type": "object", "properties": {} }
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "db_tables",
+            "description": "列出指定数据库的表、视图与估算行数",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "database_id": { "type": "string", "description": "数据库连接 ID" },
+                    "database": { "type": "string", "description": "可选，覆盖默认数据库名" }
+                },
+                "required": ["database_id"]
+            }
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "db_schema",
+            "description": "查询指定表的字段定义、主键、默认值、注释与索引信息",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "database_id": { "type": "string", "description": "数据库连接 ID" },
+                    "table": { "type": "string", "description": "表名" },
+                    "schema": { "type": "string", "description": "可选 schema / 数据库名" }
+                },
+                "required": ["database_id", "table"]
+            }
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "db_query",
+            "description": "对指定数据库执行只读 SQL 查询（仅限 SELECT/SHOW/DESCRIBE/EXPLAIN，自动限行与超时保护）",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "database_id": { "type": "string", "description": "数据库连接 ID" },
+                    "sql": { "type": "string", "description": "只读 SQL 语句" },
+                    "database": { "type": "string", "description": "可选覆盖默认数据库名" },
+                    "max_rows": { "type": "integer", "description": "最大返回行数，默认 100，上限 500" }
+                },
+                "required": ["database_id", "sql"]
+            }
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "db_execute",
+            "description": "对指定数据库执行带 WHERE 条件的写操作 SQL（INSERT/UPDATE/DELETE）。严禁未经用户明确同意擅自调用；必须先展示精确 SQL 并获得用户批准后再传 user_approved=true",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "database_id": { "type": "string", "description": "数据库连接 ID" },
+                    "sql": { "type": "string", "description": "要执行的写操作 SQL（UPDATE/DELETE 必须含 WHERE）" },
+                    "database": { "type": "string", "description": "可选覆盖默认数据库名" },
+                    "user_approved": { "type": "boolean", "description": "用户是否已明确审批同意此 SQL" }
+                },
+                "required": ["database_id", "sql", "user_approved"]
+            }
         }
     }));
     if include_feishu_recall {

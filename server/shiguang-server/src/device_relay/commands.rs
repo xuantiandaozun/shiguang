@@ -51,10 +51,7 @@ struct WaitQuery {
 pub(super) fn routes() -> Router<Arc<ServerState>> {
     Router::new()
         .route("/device-relay/devices/:id/commands", post(create))
-        .route(
-            "/device-relay/commands/:id",
-            get(status).delete(finish),
-        )
+        .route("/device-relay/commands/:id", get(status).delete(finish))
         .route("/device-relay/commands/:id/output", post(append_output))
         .route("/device-relay/commands/:id/report", post(report))
         .route("/device-relay/commands/:id/cancel", post(cancel))
@@ -64,7 +61,9 @@ fn validate_spec(spec: &Value) -> Api<()> {
     let Some(obj) = spec.as_object() else {
         return Err(INVALID_CMD);
     };
-    let serialized_len = serde_json::to_vec(spec).map(|v| v.len()).unwrap_or(usize::MAX);
+    let serialized_len = serde_json::to_vec(spec)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
     if serialized_len > MAX_SPEC_BYTES {
         return Err((StatusCode::BAD_REQUEST, "命令请求过大"));
     }
@@ -81,7 +80,10 @@ fn validate_spec(spec: &Value) -> Api<()> {
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
     if !has_command && !has_argv && !has_python {
-        return Err((StatusCode::BAD_REQUEST, "请提供 command、argv 或 python_code"));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "请提供 command、argv 或 python_code",
+        ));
     }
     if let Some(secs) = obj.get("timeout_secs").and_then(Value::as_u64) {
         if secs == 0 || secs > 600 {
@@ -176,9 +178,15 @@ async fn create(
         Ok(response) => {
             state.device_relay.commands.lock().unwrap().remove(&job_id);
             if response.get("accepted").is_none() {
-                Err((StatusCode::BAD_GATEWAY, "设备端版本过旧，不支持命令执行，请更新设备端"))
+                Err((
+                    StatusCode::BAD_GATEWAY,
+                    "设备端版本过旧，不支持命令执行，请更新设备端",
+                ))
             } else {
-                Err((StatusCode::TOO_MANY_REQUESTS, "设备当前并行命令过多或拒绝执行"))
+                Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "设备当前并行命令过多或拒绝执行",
+                ))
             }
         }
         Err(err) => {
@@ -534,7 +542,11 @@ mod tests {
             .unwrap();
         let created_status = created_resp.status();
         let created_text = created_resp.text().await.unwrap();
-        assert_eq!(created_status, StatusCode::OK, "create failed: {created_status} {created_text}");
+        assert_eq!(
+            created_status,
+            StatusCode::OK,
+            "create failed: {created_status} {created_text}"
+        );
         let created: Value = serde_json::from_str(&created_text).unwrap();
         let job_id = created["job_id"].as_str().unwrap().to_string();
 
@@ -547,9 +559,16 @@ mod tests {
             .unwrap();
         let poll_status = poll_resp.status();
         let poll_text = poll_resp.text().await.unwrap();
-        assert_eq!(poll_status, StatusCode::OK, "poll failed: {poll_status} {poll_text}");
+        assert_eq!(
+            poll_status,
+            StatusCode::OK,
+            "poll failed: {poll_status} {poll_text}"
+        );
         let poll: Value = serde_json::from_str(&poll_text).unwrap();
-        assert!(t0.elapsed() < Duration::from_secs(2), "long-poll should wake immediately");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "long-poll should wake immediately"
+        );
         assert_eq!(poll["finished"], true);
         assert_eq!(poll["status"], "done");
         assert_eq!(poll["exit_code"], 0);
@@ -588,6 +607,88 @@ mod tests {
         assert!(cancelled_flag.load(std::sync::atomic::Ordering::SeqCst));
 
         dev_task.abort();
+        // A queued setting must not reach a legacy peer, and only the latest value
+        // may be delivered when the same device reconnects with management support.
+        let manage = |value: Value| {
+            http.post(format!("{base}/manage"))
+                .bearer_auth(&ctrl.device_token)
+                .json(&value)
+        };
+        let rename = manage(json!({"kind":"rename","id":dev_id,"name":"新名称"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rename.status(), StatusCode::OK);
+        // Simulate an old auto-start client submitting a stale local name.
+        let old = http
+            .put(format!("{base}/name"))
+            .bearer_auth(&dev_token)
+            .json(&json!({"name":"旧名称"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(old.status(), StatusCode::NO_CONTENT);
+        let unsigned = manage(json!({"kind":"update","id":dev_id,"object":"a".repeat(32),"manifest":"{}","signature":"invalid"})).send().await.unwrap();
+        assert_eq!(unsigned.status(), StatusCode::BAD_REQUEST);
+        for enabled in [true, false] {
+            let response = manage(json!({"kind":"autostart","enabled":enabled,"id":dev_id}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let mut req = format!("ws://{addr}/api/v1/device-relay/ws")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {dev_token}").parse().unwrap(),
+        );
+        req.headers_mut()
+            .insert("x-device-version", "0.1.0".parse().unwrap());
+        let (mut upgraded, _) = connect_async(req).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            for expected in ["autostart", "rename"] {
+                loop {
+                    if let Message::Text(text) = upgraded.next().await.unwrap().unwrap() {
+                        let v: Value = serde_json::from_str(&text).unwrap();
+                        let a = &v["operation"]["action"];
+                        assert_eq!(a["kind"], expected);
+                        if expected == "autostart" {
+                            assert_eq!(a["enabled"], false);
+                        } else {
+                            assert_eq!(a["name"], "新名称");
+                        }
+                        upgraded
+                            .send(Message::Text(
+                                json!({"managed":true,"autostart":false}).to_string(),
+                            ))
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                }
+            }
+            loop {
+                let list: Value = http
+                    .get(format!("{base}/devices"))
+                    .bearer_auth(&ctrl.device_token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let d = &list["devices"][0];
+                if d["tasks"][1]["status"] == "已完成" {
+                    assert_eq!(d["autostart"], false);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         server_task.abort();
     }
 }

@@ -1,7 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { CODE_AGENT_LABELS, ipc, onEvent } from "../lib/ipc";
-import type { AgentRun, AgentRunStatus, CodeAgentInfo, Workspace, WorkspaceData, WorkspaceLink } from "../lib/ipc";
+import type {
+  AgentRun,
+  AgentRunStatus,
+  CodeAgentInfo,
+  DatabaseProfileSummary,
+  ServerConnection,
+  Workspace,
+  WorkspaceData,
+  WorkspaceDatabaseLink,
+  WorkspaceLink,
+  WorkspaceServerLink,
+} from "../lib/ipc";
 
 const RUN_STATUS: Record<AgentRunStatus, string> = {
   running: "执行中", asking: "等待回答", idle: "本轮结束", error: "出错", cancelled: "已中断", closed: "已收尾",
@@ -19,11 +30,13 @@ interface Draft {
   links: string;
   rules: string;
   notes: string;
+  servers: WorkspaceServerLink[];
+  databases: WorkspaceDatabaseLink[];
   default_agent: string;
   agent_mode: string;
 }
 
-const EMPTY: Draft = { id: 0, name: "", root: "", aliases: "", summary: "", deploy: "", verify: "", tools: "", links: "", rules: "", notes: "", default_agent: "", agent_mode: "" };
+const EMPTY: Draft = { id: 0, name: "", root: "", aliases: "", summary: "", deploy: "", verify: "", tools: "", links: "", rules: "", notes: "", servers: [], databases: [], default_agent: "", agent_mode: "" };
 
 const lines = (s: string) => s.split("\n").map((l) => l.trim()).filter(Boolean);
 const linkText = (l: WorkspaceLink | string) => (typeof l === "string" ? l : l.label ? `${l.label} ${l.url}` : l.url);
@@ -35,6 +48,8 @@ function toDraft(w: Workspace): Draft {
     aliases: (d.aliases ?? []).join("、"), summary: d.summary ?? "", deploy: d.deploy ?? "",
     verify: (d.verify_commands ?? []).join("\n"), tools: d.tools ?? "",
     links: (d.links ?? []).map(linkText).join("\n"), rules: (d.rules ?? []).join("\n"), notes: (d.notes ?? []).join("\n"),
+    servers: (d.servers ?? []).map((s) => ({ ...s })),
+    databases: (d.databases ?? []).map((db) => ({ ...db })),
     default_agent: d.default_agent ?? "", agent_mode: d.agent_mode ?? "",
   };
 }
@@ -48,6 +63,8 @@ function toData(d: Draft): WorkspaceData {
     aliases: d.aliases.split(/[、,，\n]/).map((s) => s.trim()).filter(Boolean),
     summary: d.summary, deploy: d.deploy, verify_commands: lines(d.verify), tools: d.tools,
     links, rules: lines(d.rules), notes: lines(d.notes),
+    servers: d.servers.filter((s) => s.server_id.trim()),
+    databases: d.databases.filter((db) => db.database_id.trim()),
     default_agent: d.default_agent as WorkspaceData["default_agent"], agent_mode: d.agent_mode as WorkspaceData["agent_mode"],
   };
 }
@@ -63,6 +80,8 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
 
 export default function WorkspacesTab() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [serverList, setServerList] = useState<ServerConnection[]>([]);
+  const [dbList, setDbList] = useState<DatabaseProfileSummary[]>([]);
   const [agents, setAgents] = useState<CodeAgentInfo[] | null>(null);
   const [runs, setRuns] = useState<AgentRun[]>([]);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -73,9 +92,16 @@ export default function WorkspacesTab() {
 
   const refresh = useCallback(async () => {
     try {
-      const [ws, rs] = await Promise.all([ipc.listWorkspaces(), ipc.listAgentRuns()]);
+      const [ws, rs, srvs, dbs] = await Promise.all([
+        ipc.listWorkspaces(),
+        ipc.listAgentRuns(),
+        ipc.serverAction<ServerConnection[]>("list").catch(() => []),
+        ipc.listDatabases().catch(() => []),
+      ]);
       setWorkspaces(ws);
       setRuns(rs);
+      setServerList(Array.isArray(srvs) ? srvs : []);
+      setDbList(Array.isArray(dbs) ? dbs : []);
       setError("");
     } catch (e) { setError(`加载失败：${String(e)}`); }
   }, []);
@@ -93,7 +119,7 @@ export default function WorkspacesTab() {
     void loadAgents();
     let active = true;
     const stops: (() => void)[] = [];
-    for (const name of ["workspaces-changed", "agent-run-changed"]) {
+    for (const name of ["workspaces-changed", "agent-run-changed", "servers-changed", "databases-changed"]) {
       onEvent(name, () => { if (active) void refresh(); }).then((stop) => { if (active) stops.push(stop); else stop(); });
     }
     return () => { active = false; stops.forEach((s) => s()); };
@@ -117,7 +143,7 @@ export default function WorkspacesTab() {
 
   async function save() {
     if (!draft) return;
-    if (!draft.name.trim() || !draft.root.trim()) { setError("名称和根目录必填"); return; }
+    if (!draft.name.trim()) { setError("名称必填"); return; }
     setBusy(true);
     try { await ipc.saveWorkspace(draft.id, draft.name.trim(), draft.root.trim(), toData(draft)); setDraft(null); await refresh(); }
     catch (e) { setError(`保存失败：${String(e)}`); }
@@ -175,6 +201,258 @@ export default function WorkspacesTab() {
         <Field label="配套工具" hint="CLI 路径、配置文件路径；不要填密钥"><textarea rows={2} className={input} value={draft.tools} onChange={set("tools")} /></Field>
         <Field label="相关链接" hint="每行：名称 网址"><textarea rows={2} className={input} value={draft.links} onChange={set("links")} placeholder="线上站点 https://blog.example.com" /></Field>
         <Field label="经验" hint="每行一条，AI 也会追加"><textarea rows={3} className={input} value={draft.notes} onChange={set("notes")} /></Field>
+
+        {/* 关联服务器（同步到服务端/移动端） */}
+        <div className="space-y-2 rounded-lg border border-slate-700/60 p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-200">关联服务器（手机端/服务端 AI 排障自动定位）</span>
+            <button
+              type="button"
+              onClick={() =>
+                setDraft((d) =>
+                  d
+                    ? {
+                        ...d,
+                        servers: [
+                          ...d.servers,
+                          {
+                            server_id: serverList[0]?.id ?? "",
+                            role: "prod-api",
+                            service_name: "",
+                            log_path: "",
+                            restart_cmd: "",
+                          },
+                        ],
+                      }
+                    : d
+                )
+              }
+              className="rounded border border-slate-600 px-2 py-0.5 text-[11px] text-sky-400 hover:border-sky-500"
+            >
+              + 添加服务器
+            </button>
+          </div>
+          {draft.servers.length === 0 ? (
+            <div className="text-[11px] text-slate-500">未关联服务器</div>
+          ) : (
+            draft.servers.map((item, idx) => (
+              <div key={idx} className="grid grid-cols-2 gap-2 rounded-md border border-slate-700/50 p-2">
+                <select
+                  className={input}
+                  value={item.server_id}
+                  onChange={(e) =>
+                    setDraft((d) =>
+                      d
+                        ? {
+                            ...d,
+                            servers: d.servers.map((s, i) =>
+                              i === idx ? { ...s, server_id: e.target.value } : s
+                            ),
+                          }
+                        : d
+                    )
+                  }
+                >
+                  <option value="">选择服务器…</option>
+                  {serverList.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({s.host})
+                    </option>
+                  ))}
+                </select>
+                <div className="flex gap-1.5">
+                  <input
+                    className={input}
+                    value={item.role}
+                    placeholder="角色，如 prod-api"
+                    onChange={(e) =>
+                      setDraft((d) =>
+                        d
+                          ? {
+                              ...d,
+                              servers: d.servers.map((s, i) =>
+                                i === idx ? { ...s, role: e.target.value } : s
+                              ),
+                            }
+                          : d
+                      )
+                    }
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraft((d) =>
+                        d ? { ...d, servers: d.servers.filter((_, i) => i !== idx) } : d
+                      )
+                    }
+                    className="shrink-0 rounded border border-rose-500/40 px-2 text-[11px] text-rose-400"
+                  >
+                    删
+                  </button>
+                </div>
+                <input
+                  className={input}
+                  value={item.service_name}
+                  placeholder="服务名，如 order-service"
+                  onChange={(e) =>
+                    setDraft((d) =>
+                      d
+                        ? {
+                            ...d,
+                            servers: d.servers.map((s, i) =>
+                              i === idx ? { ...s, service_name: e.target.value } : s
+                            ),
+                          }
+                        : d
+                    )
+                  }
+                />
+                <input
+                  className={input}
+                  value={item.log_path}
+                  placeholder="日志路径，如 /var/log/app.log"
+                  onChange={(e) =>
+                    setDraft((d) =>
+                      d
+                        ? {
+                            ...d,
+                            servers: d.servers.map((s, i) =>
+                              i === idx ? { ...s, log_path: e.target.value } : s
+                            ),
+                          }
+                        : d
+                    )
+                  }
+                />
+                <input
+                  className={`${input} col-span-2`}
+                  value={item.restart_cmd}
+                  placeholder="常用重启命令，如 systemctl restart order-service"
+                  onChange={(e) =>
+                    setDraft((d) =>
+                      d
+                        ? {
+                            ...d,
+                            servers: d.servers.map((s, i) =>
+                              i === idx ? { ...s, restart_cmd: e.target.value } : s
+                            ),
+                          }
+                        : d
+                    )
+                  }
+                />
+              </div>
+            ))
+          )}
+        </div>
+
+        {/* 关联数据库（同步到服务端/移动端） */}
+        <div className="space-y-2 rounded-lg border border-slate-700/60 p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-200">关联数据库（手机端/服务端 AI 排障自动定位）</span>
+            <button
+              type="button"
+              onClick={() =>
+                setDraft((d) =>
+                  d
+                    ? {
+                        ...d,
+                        databases: [
+                          ...d.databases,
+                          {
+                            database_id: dbList[0]?.id ?? "",
+                            role: "prod-main",
+                            note: "",
+                          },
+                        ],
+                      }
+                    : d
+                )
+              }
+              className="rounded border border-slate-600 px-2 py-0.5 text-[11px] text-sky-400 hover:border-sky-500"
+            >
+              + 添加数据库
+            </button>
+          </div>
+          {draft.databases.length === 0 ? (
+            <div className="text-[11px] text-slate-500">未关联数据库</div>
+          ) : (
+            draft.databases.map((item, idx) => (
+              <div key={idx} className="grid grid-cols-3 gap-2 rounded-md border border-slate-700/50 p-2">
+                <select
+                  className={input}
+                  value={item.database_id}
+                  onChange={(e) =>
+                    setDraft((d) =>
+                      d
+                        ? {
+                            ...d,
+                            databases: d.databases.map((db, i) =>
+                              i === idx ? { ...db, database_id: e.target.value } : db
+                            ),
+                          }
+                        : d
+                    )
+                  }
+                >
+                  <option value="">选择数据库…</option>
+                  {dbList.map((db) => (
+                    <option key={db.id} value={db.id}>
+                      [{db.env}] {db.name} ({db.db_type})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className={input}
+                  value={item.role}
+                  placeholder="角色，如 prod-main"
+                  onChange={(e) =>
+                    setDraft((d) =>
+                      d
+                        ? {
+                            ...d,
+                            databases: d.databases.map((db, i) =>
+                              i === idx ? { ...db, role: e.target.value } : db
+                            ),
+                          }
+                        : d
+                    )
+                  }
+                />
+                <div className="flex gap-1.5">
+                  <input
+                    className={input}
+                    value={item.note}
+                    placeholder="备注，如核心订单库"
+                    onChange={(e) =>
+                      setDraft((d) =>
+                        d
+                          ? {
+                              ...d,
+                              databases: d.databases.map((db, i) =>
+                                i === idx ? { ...db, note: e.target.value } : db
+                              ),
+                            }
+                          : d
+                      )
+                    }
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraft((d) =>
+                        d ? { ...d, databases: d.databases.filter((_, i) => i !== idx) } : d
+                      )
+                    }
+                    className="shrink-0 rounded border border-rose-500/40 px-2 text-[11px] text-rose-400"
+                  >
+                    删
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
         <div className="grid grid-cols-2 gap-3">
           <Field label="默认外派">
             <select className={input} value={draft.default_agent} onChange={set("default_agent")}>
@@ -209,9 +487,30 @@ export default function WorkspacesTab() {
               <div className="font-medium text-slate-100">{w.name}
                 {(w.data.aliases ?? []).length > 0 && <span className="ml-2 text-xs font-normal text-slate-500">{(w.data.aliases ?? []).join("、")}</span>}
               </div>
-              <div className="mt-0.5 truncate text-xs text-slate-400" title={w.root}>{w.root}</div>
+              <div className="mt-0.5 truncate text-xs text-slate-400" title={w.root}>{w.root || "（无本地路径 · 仅云端运维项目）"}</div>
               {w.data.summary && <div className="mt-1 text-xs text-slate-300">{w.data.summary}</div>}
               {w.data.deploy && <div className="mt-0.5 text-xs text-amber-300/80">部署：{w.data.deploy}</div>}
+              {((w.data.servers ?? []).length > 0 || (w.data.databases ?? []).length > 0) && (
+                <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px]">
+                  {(w.data.servers ?? []).map((s, i) => {
+                    const name = serverList.find((x) => x.id === s.server_id)?.name ?? s.server_id;
+                    return (
+                      <span key={`s-${i}`} className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-sky-400">
+                        服务器: {name}{s.role ? ` (${s.role})` : ""}
+                      </span>
+                    );
+                  })}
+                  {(w.data.databases ?? []).map((d, i) => {
+                    const db = dbList.find((x) => x.id === d.database_id);
+                    const name = db ? `${db.name} (${db.env})` : d.database_id;
+                    return (
+                      <span key={`d-${i}`} className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-emerald-600">
+                        数据库: {name}{d.role ? ` · ${d.role}` : ""}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
             </div>
             <div className="flex shrink-0 gap-2 text-xs">
               <button type="button" onClick={() => { setDraft(toDraft(w)); setPendingDelete(null); }} className="text-sky-400 hover:text-sky-300">编辑</button>

@@ -9,6 +9,8 @@ pub enum SyncNamespace {
     ProfileEntries,
     Skills,
     Servers,
+    Databases,
+    Workspaces,
     Todos,
     BrowserRecipes,
     PluginSettings,
@@ -26,6 +28,8 @@ impl SyncNamespace {
             Self::ProfileEntries => "profile_entries",
             Self::Skills => "skills",
             Self::Servers => "servers",
+            Self::Databases => "databases",
+            Self::Workspaces => "workspaces",
             Self::Todos => "todos",
             Self::BrowserRecipes => "browser_recipes",
             Self::PluginSettings => "plugin_settings",
@@ -43,6 +47,8 @@ impl SyncNamespace {
             "profile_entries" => Some(Self::ProfileEntries),
             "skills" => Some(Self::Skills),
             "servers" => Some(Self::Servers),
+            "databases" => Some(Self::Databases),
+            "workspaces" => Some(Self::Workspaces),
             "todos" => Some(Self::Todos),
             "browser_recipes" => Some(Self::BrowserRecipes),
             "plugin_settings" => Some(Self::PluginSettings),
@@ -60,6 +66,7 @@ impl SyncNamespace {
             self,
             Self::Settings
                 | Self::Servers
+                | Self::Databases
                 | Self::CliSecrets
                 | Self::PluginSettings
                 | Self::PluginData

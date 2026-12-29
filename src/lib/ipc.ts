@@ -9,7 +9,35 @@ export type RelayChatEvent =
   | { type: "round_reset" }
   | { type: "tool_start"; id: string; name: string; label: string; detail?: string }
   | { type: "tool_done"; id: string; name: string; label: string; ok: boolean; summary?: string };
-export type RelayDevice = { id: string; name: string; online: boolean };
+export type RelayGroup = { id: string; name: string };
+export type RelayTask = {kind: 'rename'|'autostart'|'update'; ticket:string; status:string; version?:string; enabled?:boolean};
+export type RelayDevice = {
+  id: string; name: string; online: boolean;
+  group_id?: string | null;
+  stopped?: boolean;
+  version?: string | null;
+  autostart?: boolean | null;
+  tasks?: RelayTask[];
+};
+export type RelayClientInfo = {
+  available: boolean;
+  filename: string;
+  size_bytes: number;
+  sha256: string | null;
+  updated_at: string | null;
+  public_url: string | null;
+};
+export type RelayClientDownloadLink = {
+  url: string;
+  path: string;
+  public_url: string | null;
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  updated_at: string | null;
+  expires_at: string;
+  ttl_hours: number;
+};
 export type RelayDirectory = {
   entries: { name: string; directory: boolean; size: number }[];
   truncated: boolean;
@@ -241,6 +269,18 @@ export interface ChatWindowInfo {
 }
 
 export interface WorkspaceLink { label: string; url: string }
+export interface WorkspaceServerLink {
+  server_id: string;
+  role: string;
+  service_name: string;
+  log_path: string;
+  restart_cmd: string;
+}
+export interface WorkspaceDatabaseLink {
+  database_id: string;
+  role: string;
+  note: string;
+}
 export interface WorkspaceData {
   aliases?: string[];
   summary?: string;
@@ -250,6 +290,8 @@ export interface WorkspaceData {
   links?: (WorkspaceLink | string)[];
   rules?: string[];
   notes?: string[];
+  servers?: WorkspaceServerLink[];
+  databases?: WorkspaceDatabaseLink[];
   default_agent?: CodeAgentKind | "";
   agent_mode?: "plan" | "edit" | "full" | "";
 }
@@ -765,7 +807,15 @@ export const ipc = {
 
   // ---- 服务端模式（模式切换、自部署、同步、委托、CLI、双端定时任务） ----
   cloudGetStatus: () => invoke<CloudStatusSnapshot>("cloud_get_status"),
-  cloudRelayDevices: () => invoke<{ devices: RelayDevice[] }>("cloud_relay_devices"),
+  cloudRelayDevices: () => invoke<{ devices: RelayDevice[]; groups?:RelayGroup[] }>("cloud_relay_devices"),
+  relayManage: (action: Record<string,unknown>) => invoke<{pending?:boolean;error?:string;stopped?:boolean}>("cloud_relay_manage", {action}),
+  relayInspectUpdate: (path: string) =>
+    invoke<{version: string; hash: string}>("cloud_relay_upload_update", {path, expectedHash: null}),
+  relayUploadUpdate: (path: string, expectedHash: string) =>
+    invoke<{manifest: string; signature: string; object: string; version: string}>("cloud_relay_upload_update", {path, expectedHash}),
+  cloudRelayClientInfo: () => invoke<RelayClientInfo>("cloud_relay_client_info"),
+  cloudRelayCreateClientDownloadLink: (ttlHours = 24) =>
+    invoke<RelayClientDownloadLink>("cloud_relay_create_client_download_link", { ttlHours }),
   cloudRelayDirectory: (id: string, path: string) => invoke<RelayDirectory>("cloud_relay_directory", { id, path }),
   cloudRelayReadText: (id: string, path: string, offset?: number, maxChars?: number) =>
     invoke<RelayTextRead>("cloud_relay_read_text", { id, path, offset, maxChars }),
@@ -779,10 +829,10 @@ export const ipc = {
     status.onmessage = onStatus;
     return invoke<string>("cloud_relay_transfer", { id, local, remote, downloadSize, status });
   },
-  cloudRelayChat: (id: string, history: RelayMessage[], reference: string | null, onEvent: (ev: RelayChatEvent) => void) => {
+  cloudRelayChat: (id: string, history: RelayMessage[], reference: string | null, toolLimit: number, onEvent: (ev: RelayChatEvent) => void) => {
     const events = new Channel<RelayChatEvent>();
     events.onmessage = onEvent;
-    return invoke<string>("cloud_relay_chat", { id, history, reference, events });
+    return invoke<string>("cloud_relay_chat", { id, history, reference, toolLimit, events });
   },
   cloudRelayChatCancel: (id: string) => invoke<void>("cloud_relay_chat_cancel", { id }),
   cloudCreateWebLoginLink: (ttlHours = 24) =>
@@ -874,6 +924,28 @@ export const ipc = {
   deleteStartupTask: (id: string) => invoke<boolean>("delete_startup_task", { id }),
   runStartupTaskNow: (id: string) => invoke<string>("run_startup_task_now", { id }),
   listSkillPrograms: () => invoke<SkillProgramOption[]>("list_skill_programs"),
+  // 数据库管理
+  listDatabases: () => invoke<DatabaseProfileSummary[]>("list_databases"),
+  getDatabasePassword: (id: string) => invoke<string>("get_database_password", { id }),
+  createDatabase: (req: UpsertDatabaseRequest) => invoke<DatabaseProfileSummary>("create_database", { req }),
+  updateDatabase: (id: string, req: UpsertDatabaseRequest) =>
+    invoke<DatabaseProfileSummary>("update_database", { id, req }),
+  deleteDatabase: (id: string) => invoke<void>("delete_database", { id }),
+  testDatabaseConnection: (id: string) => invoke<TestDatabaseResponse>("test_database_connection", { id }),
+  listDatabaseTables: (id: string, database?: string) =>
+    invoke<DbTablesResponse>("list_database_tables", { id, database: database ?? null }),
+  getDatabaseTableSchema: (id: string, table: string, schema?: string) =>
+    invoke<DbSchemaResponse>("get_database_table_schema", { id, table, schema: schema ?? null }),
+  browseDatabaseTable: (id: string, table: string, opts?: { schema?: string; limit?: number; offset?: number }) =>
+    invoke<DbQueryResponse>("browse_database_table", {
+      id,
+      table,
+      schema: opts?.schema ?? null,
+      limit: opts?.limit ?? 100,
+      offset: opts?.offset ?? 0,
+    }),
+  executeDatabaseSql: (id: string, req: DbQueryRequest) =>
+    invoke<DbQueryResponse>("execute_database_sql", { id, req }),
 };
 
 export interface AppletEntry {
@@ -1255,4 +1327,99 @@ export interface SkillProgramOption {
   skill_description: string;
   entry: string;
   runtime: "powershell" | "python" | "node" | "direct";
+}
+
+export interface DatabaseProfileSummary {
+  id: string;
+  name: string;
+  db_type: "mysql" | "postgres" | string;
+  env: string;
+  group: string;
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  ssl_mode: "disabled" | "preferred" | "required" | string;
+  ssh_server_id?: string | null;
+  read_only: boolean;
+  note: string;
+  last_used_at?: number | null;
+  has_password: boolean;
+}
+
+export interface UpsertDatabaseRequest {
+  name: string;
+  db_type: string;
+  env: string;
+  group: string;
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  ssl_mode: string;
+  ssh_server_id?: string | null;
+  read_only: boolean;
+  note: string;
+  password?: string | null;
+}
+
+export interface TestDatabaseResponse {
+  ok: boolean;
+  version: string;
+  latency_ms: number;
+  via_ssh_tunnel: boolean;
+  message: string;
+}
+
+export interface DbQueryRequest {
+  sql: string;
+  database?: string | null;
+  max_rows?: number;
+  timeout_secs?: number;
+  allow_write?: boolean;
+  allow_dangerous?: boolean;
+}
+
+export interface DbQueryResponse {
+  risk_level: "read_only" | "write" | "dangerous";
+  columns: string[];
+  rows: unknown[][];
+  rows_affected: number;
+  truncated: boolean;
+  elapsed_ms: number;
+}
+
+export interface DbTableInfo {
+  schema: string;
+  name: string;
+  table_type: string;
+  row_estimate?: number | null;
+  comment: string;
+}
+
+export interface DbTablesResponse {
+  database: string;
+  tables: DbTableInfo[];
+}
+
+export interface DbColumnInfo {
+  name: string;
+  data_type: string;
+  nullable: boolean;
+  is_primary_key: boolean;
+  default_value?: string | null;
+  comment: string;
+}
+
+export interface DbIndexInfo {
+  name: string;
+  unique: boolean;
+  columns: string[];
+}
+
+export interface DbSchemaResponse {
+  schema: string;
+  table: string;
+  columns: DbColumnInfo[];
+  indexes: DbIndexInfo[];
 }

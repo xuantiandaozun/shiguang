@@ -136,7 +136,54 @@ export default function DeviceWindow() {
   const [previewBusy, setPreviewBusy] = useState(false);
 
   // ================= 右侧拾光对话状态 =================
-  const [messages, setMessages] = useState<ChatItem[]>([]);
+  const historyKey = `device-chat:v1:${deviceId}`;
+  const [saveError, setSaveError] = useState("");
+  const loadFailed = useRef(false);
+  const [toolLimit, setToolLimit] = useState(() => {
+    let saved: number;
+    try { saved = Number(localStorage.getItem(`${historyKey}:limit`)); }
+    catch { return 15; }
+    return [1, 5, 15, 30, 50, 100, 150].includes(saved) ? saved : 15;
+  });
+  const [messages, setMessages] = useState<ChatItem[]>(() => {
+    let saved: ChatItem[];
+    try {
+      saved = JSON.parse(localStorage.getItem(historyKey) ?? "[]");
+      if (!Array.isArray(saved) || saved.some((m) => typeof m?.content !== "string")) throw new Error();
+    } catch {
+      loadFailed.current = true;
+      return [];
+    }
+    return saved.map((m) => !m.streaming ? m : {
+      ...m, streaming: false, error: "上次对话中断，请核对设备上的执行结果。",
+      tools: m.tools?.map((t) => t.state === "running" ? { ...t, state: "error", summary: "结果未知" } : t),
+    });
+  });
+  useEffect(() => {
+    function persist() {
+      if (loadFailed.current) {
+        setSaveError("无法读取设备对话，已暂停保存以保护原记录。请重新打开窗口。");
+        return;
+      }
+      try {
+        if (messages.length) localStorage.setItem(historyKey, JSON.stringify(messages));
+        else localStorage.removeItem(historyKey);
+        localStorage.setItem(`${historyKey}:limit`, String(toolLimit));
+        setSaveError("");
+      } catch {
+        setSaveError("无法保存设备对话，请检查本地存储空间。");
+      }
+    }
+    // 发送和结束时立即保存，流式文本合并写入。
+    const last = messages[messages.length - 1];
+    if (!last?.streaming || (!last.content && !last.reasoning)) return persist();
+    const timer = window.setTimeout(persist, 400);
+    window.addEventListener("pagehide", persist);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("pagehide", persist);
+    };
+  }, [historyKey, messages, toolLimit]);
   const [input, setInput] = useState("");
   const [reference, setReference] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
@@ -439,12 +486,11 @@ export default function DeviceWindow() {
   }
 
   // ================= 右侧拾光对话发送逻辑 =================
-  async function sendMessage(overrideText?: string) {
+  async function sendMessage(overrideText?: string, history = messages, refPath = reference) {
     const text = (overrideText ?? input).trim();
     if (!text || streaming || !online) return;
     if (!overrideText) setInput("");
 
-    const refPath = reference;
     const userMsg: ChatItem = {
       id: `u-${Date.now()}`,
       role: "user",
@@ -461,7 +507,7 @@ export default function DeviceWindow() {
       streaming: true,
     };
 
-    const nextHistory = [...messages, userMsg];
+    const nextHistory = [...history, userMsg];
     setMessages([...nextHistory, asstMsg]);
     setStreaming(true);
     setStatusText("正在连接目标设备…");
@@ -475,7 +521,7 @@ export default function DeviceWindow() {
     const effectiveRef = refPath || (currentPath ? currentPath : null);
 
     try {
-      const finalReply = await ipc.cloudRelayChat(deviceId, apiHistory, effectiveRef, (ev: RelayChatEvent) => {
+      const finalReply = await ipc.cloudRelayChat(deviceId, apiHistory, effectiveRef, toolLimit, (ev: RelayChatEvent) => {
         if (ev.type === "status") {
           setStatusText(ev.text);
           return;
@@ -557,9 +603,8 @@ export default function DeviceWindow() {
     if (lastUserIdx < 0) return;
     const realIdx = messages.length - 1 - lastUserIdx;
     const target = messages[realIdx];
-    setMessages(messages.slice(0, realIdx));
-    if (target.reference) setReference(target.reference);
-    setTimeout(() => void sendMessage(target.content), 20);
+    setReference(target.reference ?? null);
+    void sendMessage(target.content, messages.slice(0, realIdx), target.reference ?? null);
   }
 
   return (
@@ -1005,16 +1050,21 @@ export default function DeviceWindow() {
             <div className="flex items-center gap-2 min-w-0">
               <img src={appIcon} alt="拾光" className="h-5 w-5 shrink-0" />
               <span className="text-sm font-semibold text-[#1f2329] truncate">拾光 · 远程协作</span>
-              <span className="rounded-md bg-[#fff4e2] border border-[#f2cfa0] px-1.5 py-0.5 text-[10px] font-medium text-[#875318] shrink-0">
-                Shell · Python · 文件
-              </span>
+
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
+              <label className="flex items-center gap-1 text-xs text-slate-600" title="每条消息可调用工具的次数，用完后询问是否继续">
+                工具额度
+                <select className={smallBtn} disabled={streaming} value={toolLimit} onChange={(e) => setToolLimit(Number(e.target.value))}>
+                  {[1, 5, 15, 30, 50, 100, 150].map((n) => <option key={n} value={n}>{n} 次</option>)}
+                </select>
+              </label>
               {messages.length > 0 && (
                 <button
                   type="button"
                   disabled={streaming}
-                  onClick={() => {
+                  onClick={async () => {
+                    if (!await confirm("新对话会清空这台设备的本地聊天记录，是否继续？", { title: "新对话" })) return;
                     setMessages([]);
                     setReference(null);
                   }}
@@ -1028,6 +1078,7 @@ export default function DeviceWindow() {
             </div>
           </div>
 
+          {saveError && <div role="alert" className="px-4 py-2 text-xs text-red-600">{saveError}</div>}
           {/* 消息流区域 */}
           <div className="min-h-0 flex-1 overflow-y-auto scrollbar-thin px-4 py-4 space-y-4 bg-[#fafbfc]" role="log">
             {messages.length === 0 ? (

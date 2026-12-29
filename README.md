@@ -13,7 +13,7 @@ and when you need a new feature, it can write a plugin for itself.
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app)
 [![Rust](https://img.shields.io/badge/Rust-backend-CE422B?logo=rust&logoColor=white)](src-tauri)
 [![React](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)](src)
-[![Version](https://img.shields.io/badge/version-0.1.9-8B5CF6)](https://github.com/xuantiandaozun/shiguang/releases)
+[![Version](https://img.shields.io/badge/version-0.1.10-8B5CF6)](https://github.com/xuantiandaozun/shiguang/releases)
 [![License](https://img.shields.io/badge/license-MIT-22C55E)](LICENSE)
 
 **English** · [简体中文](README.zh-CN.md) · [Download](https://github.com/xuantiandaozun/shiguang/releases) · [Plugins](docs/PLUGINS.md) · [LINUX DO](https://linux.do)
@@ -31,11 +31,27 @@ and when you need a new feature, it can write a plugin for itself.
 - 🌐 **Your own browser**: a companion extension reads, clicks and fills pages in the browser you are already logged into. A trusted-input engine waits for the page to settle before it reports what happened.
 - 📸 **Screenshots**: drag a region, or click any app window to capture all of it (even when covered); global hotkey, copied to the clipboard automatically.
 - 🎬 **Screen recording**: record web or desktop-app workflows; on export it zooms in on clicks and draws a smooth cursor. Sensitive data on web pages is blurred at the source, and you can cut clips, write narration, add a voiceover, background music and subtitles.
-- 🧑‍💻 **Workspaces & code agents**: it remembers how your projects are verified and deployed, and can hand code changes to Claude Code / Codex, then review the result and commit with your consent.
-- 🖥️ **Server ops (standalone applet + XFTP dual-pane)**: dedicated Server Manager applet with groups, custom tags, and recent activity; SSH terminal and an XFTP-style dual-pane SFTP file manager run as separate windows.
+- 🧑‍💻 **Workspaces & code agents**: remembers each project's verify/deploy rules and links servers, databases, and Git repositories with cloud sync; delegates code changes to Claude Code / Codex and commits only with your consent.
+- 🖥️ **Server Manager plugin (Desktop + Server)**: standalone Server Manager applet (groups, tags, recent list, card/list toggle), separate SSH terminal & XFTP dual-pane SFTP windows, plus a standalone async `russh` / `russh-sftp` layer inside `shiguang-server` for AI troubleshooting.
+- 🗄️ **Database Manager plugin**: manages MySQL / PostgreSQL with native **SSH tunnel** support for private-network databases, Navicat-style schema browsing, read-only guardrails, write/dangerous SQL approval gates, and one-click draft import from `application.yml` / `.env`.
+- ☁️ **Cloud Drive plugin**: standalone Cloud Drive applet with Windows Explorer right-click upload and end-to-end encrypted cross-device plugin sync.
+- 📱 **Server Mode & Native Android Client**: ultra-low-memory self-hosted `shiguang-server` (AES-256-GCM encrypted sync, Feishu DM, multi-device relay) paired with a Kotlin + Jetpack Compose Android app (`mobile/android/`) featuring QR pairing, `+` workspace context injection, ordered thinking/tool/Markdown rendering, screen-off auto-resume, and Aliyun OSS self-updates.
 - 🧩 **Plugins & standalone applets**: tools, prompts, skills and UI all come from plugins and hot-reload on edit. ShiGuang can author standalone applets (`ui.applets`), open multiple instances at once, and pin them to your Windows desktop with custom `.ico` shortcuts.
 
-## 🆕 What's New (v0.1.9)
+## 🆕 What's New (v0.1.10)
+
+- **📱 Mobile Ops Loop & Native Android App (`mobile/android/`)**
+  - **Minimal chat-first UX**: opens directly to a new chat; tap `+` beside the input box to pick a project workspace and auto-inject its servers, databases, and Git repo into AI context; renders thinking, tool calls, and full Markdown (tables, code blocks, lists) in chronological order with inline approvals and seamless screen-off recovery.
+  - **QR Pairing & Aliyun OSS Self-Updates**: desktop Cloud tab generates one-time invite links with an offline QR code for instant Keystore-encrypted pairing; `shiguang-server` hosts Android release metadata and streams APKs via presigned Aliyun OSS URLs.
+- **🗄️ Built-in Database Manager Plugin (Desktop + Server)**
+  - Supports MySQL / PostgreSQL and **SSH-tunneled private databases**, schema/index inspection, safe SQL execution with read-only protection and write/dangerous confirmation gates, plus server-side AI tools (`db_list`, `db_schema`, `db_query`).
+- **🖥️ Server-Side SSH/SFTP Execution & Synced Workspaces**
+  - Pure-Rust async `russh` / `russh-sftp` engine inside `shiguang-server`; workspaces link servers & databases and sync across devices while keeping local source paths private.
+- **☁️ Cloud Drive Plugin & Multi-Device Relay**
+  - Windows context-menu one-click Cloud Drive upload, encrypted user-plugin sync, remote Windows device management (`device-relay`), and server-side Feishu DM integration.
+
+<details>
+<summary>v0.1.9</summary>
 
 - **🚀 Standalone Applets & Desktop Shortcuts**
   - **Independent multi-window applets**: built-in tools and user/AI-authored plugins (`ui.applets`) run in their own standalone windows without cluttering the main settings window; supports opening multiple tools simultaneously or multi-opening the same tool.
@@ -45,6 +61,8 @@ and when you need a new feature, it can write a plugin for itself.
   - **Standalone Server Manager**: moved out of the main tab bar into its own applet with a group sidebar, **Recent** view (top 10 by last operation), custom **tags** (`#tag`) + tag search, card/list toggle, and one-click SSH command copy.
   - **Separate SSH Terminal & SFTP File Manager**: SSH terminal is now a clean full-width command + AI ops window; file management opens in a separate **XFTP-style dual-pane window** (left local Windows drives/folders + center bidirectional transfer controls & splitter + right remote SFTP browser/preview + bottom live transfer queue with folder support).
 - **🎙️ DeepSeek Native Enhancements**: voice input (ASR), reply speech playback (TTS), long-reply continuation, cloud document parsing, and DeepSeek web search/fetch fallback.
+
+</details>
 
 <details>
 <summary>v0.1.7 – v0.1.8</summary>
@@ -91,8 +109,12 @@ See the [v0.1.5 release notes (Chinese)](docs/releases/0.1.5.md).
 
 | Feature | Description |
 | --- | --- |
-| 🧑‍💻 Workspaces & agents | Remembers each project's path, verify commands, deploy steps and rules; delegates code changes to Claude Code / Codex, reviews the result and commits with your consent. [Docs (Chinese)](docs/WORKSPACES_AGENTS.md) |
-| 🖥️ Servers | Standalone Server Manager applet (groups, tags, recent list); separate SSH interactive terminal (Tab completion + AI ops) and XFTP-style dual-pane SFTP file manager. [Docs (Chinese)](docs/SERVERS_MCP.md) |
+| 🧑‍💻 Workspaces & agents | Remembers each project's path, verify commands, deploy steps, rules, and linked **servers, databases & Git repos** (synced across devices); delegates code changes to Claude Code / Codex and commits with your consent. [Docs (Chinese)](docs/WORKSPACES_AGENTS.md) |
+| 🖥️ Server Manager plugin | Standalone Server Manager applet (groups, tags, recent list); separate SSH interactive terminal and XFTP-style dual-pane SFTP file manager; server-side async SSH/SFTP execution for AI troubleshooting. [Docs (Chinese)](docs/SERVERS_MCP.md) |
+| 🗄️ Database Manager plugin | Built-in MySQL / PostgreSQL manager with **SSH tunnel** support, Navicat-style schema/index viewer, safe SQL runner with read-only protection & write/dangerous approval gates, and config import from `application.yml` / `.env` |
+| ☁️ Cloud Drive plugin | Standalone Cloud Drive applet with Windows right-click one-click upload and encrypted cross-device plugin sync |
+| 💻 Multi-Device Relay | Manage online Windows machines remotely (directory browsing, text read/edit, file transfers, remote commands, standalone workbench). [Docs (Chinese)](docs/DEVICE_RELAY.md) |
+| 📱 Server Mode & Android App | Self-hosted low-memory `shiguang-server` (AES-256-GCM sync, Feishu DM, dual-end schedules) + native Kotlin/Compose Android app with QR pairing, workspace context injection, ordered thinking/tool/Markdown rendering, and Aliyun OSS self-updates. [Roadmap (Chinese)](docs/MOBILE_OPS_ROADMAP.md) |
 | ⚙️ Background commands | Runs PowerShell, cmd or AI-written scripts; long jobs run in the background and the chat resumes when they finish; JSON output is parsed automatically |
 | 🤝 Delegation MCP | Codex / Cursor can hand tasks to ShiGuang, with review, follow-ups and interruption. [Docs (Chinese)](docs/DELEGATION_MCP.md) |
 

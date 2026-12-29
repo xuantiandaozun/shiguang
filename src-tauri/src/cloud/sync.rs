@@ -120,6 +120,43 @@ pub fn enqueue_server_upsert(app: &AppHandle, server_id: &str) {
     }
 }
 
+/// 将单个数据库连接配置（含加密密码）放入增量同步队列。
+pub fn enqueue_database_upsert(app: &AppHandle, db_id: &str) {
+    let state = app.state::<crate::AppState>();
+    if !is_server_mode(&state.db) {
+        return;
+    }
+    let Ok((profile, password)) = state.databases.get_with_secret(db_id) else {
+        return;
+    };
+    let Ok(profile_val) = serde_json::to_value(&profile) else {
+        return;
+    };
+    let bundle = DatabaseSyncBundle {
+        profile: profile_val,
+        password,
+    };
+    if let Ok(val) = serde_json::to_value(&bundle) {
+        enqueue_mutation(app, SyncNamespace::Databases, &profile.id, SyncOp::Upsert, Some(&val));
+    }
+}
+
+pub fn enqueue_database_delete(app: &AppHandle, db_id: &str) {
+    enqueue_mutation(app, SyncNamespace::Databases, db_id, SyncOp::Delete, None);
+}
+
+/// 将单个工作区的跨端运维元数据（剥离本机路径 root）放入增量同步队列。
+pub fn enqueue_workspace_upsert(app: &AppHandle, ws: &crate::db::WorkspaceRow) {
+    let synced = crate::workspaces::to_synced_workspace(ws);
+    if let Ok(val) = serde_json::to_value(&synced) {
+        enqueue_mutation(app, SyncNamespace::Workspaces, &ws.name, SyncOp::Upsert, Some(&val));
+    }
+}
+
+pub fn enqueue_workspace_delete(app: &AppHandle, workspace_name: &str) {
+    enqueue_mutation(app, SyncNamespace::Workspaces, workspace_name, SyncOp::Delete, None);
+}
+
 /// 将插件设置或启停覆盖值放入增量同步队列。
 pub fn enqueue_plugin_setting_upsert(app: &AppHandle, key: &str, value: &Value) {
     if !is_syncable_setting_key(key) {
@@ -336,6 +373,37 @@ pub async fn push_all_local(app: &AppHandle, force_overwrite: bool) -> Result<(u
                     entity_id: srv.id,
                     op: SyncOp::Upsert,
                     payload: serde_json::to_value(&bundle).ok(),
+                    updated_at: now.clone(),
+                });
+            }
+        }
+
+        // 4.5 Databases + Secrets
+        if let Ok(dbs) = state.databases.export_for_sync() {
+            for (profile, password) in dbs {
+                let bundle = DatabaseSyncBundle {
+                    profile: serde_json::to_value(&profile)?,
+                    password,
+                };
+                mutations.push(SyncMutation {
+                    namespace: SyncNamespace::Databases,
+                    entity_id: profile.id,
+                    op: SyncOp::Upsert,
+                    payload: serde_json::to_value(&bundle).ok(),
+                    updated_at: now.clone(),
+                });
+            }
+        }
+
+        // 4.6 Workspaces（剥离本机路径 root，同步跨端运维关联与规则）
+        if let Ok(ws_list) = state.db.workspace_list() {
+            for ws in ws_list {
+                let synced = crate::workspaces::to_synced_workspace(&ws);
+                mutations.push(SyncMutation {
+                    namespace: SyncNamespace::Workspaces,
+                    entity_id: ws.name,
+                    op: SyncOp::Upsert,
+                    payload: serde_json::to_value(&synced).ok(),
                     updated_at: now.clone(),
                 });
             }
@@ -790,6 +858,68 @@ async fn apply_pulled_item(
                 }
             }
             Ok(Some("servers-changed"))
+        }
+        SyncNamespace::Databases => {
+            let state = app.state::<crate::AppState>();
+            match item.op {
+                SyncOp::Delete => {
+                    let _ = state.databases.delete(&item.entity_id);
+                }
+                SyncOp::Upsert => {
+                    let Some(ref val) = item.payload else {
+                        return Ok(None);
+                    };
+                    let Ok(bundle) = serde_json::from_value::<DatabaseSyncBundle>(val.clone()) else {
+                        return Ok(None);
+                    };
+                    let Ok(profile) =
+                        serde_json::from_value::<crate::databases::LocalDbProfile>(bundle.profile)
+                    else {
+                        return Ok(None);
+                    };
+                    let _ = state
+                        .databases
+                        .upsert_raw(&profile, bundle.password.as_deref());
+                }
+            }
+            Ok(Some("databases-changed"))
+        }
+        SyncNamespace::Workspaces => {
+            let state = app.state::<crate::AppState>();
+            match item.op {
+                SyncOp::Delete => {
+                    if let Ok(Some(existing)) = state.db.workspace_by_name(&item.entity_id) {
+                        let _ = state.db.workspace_delete(existing.id);
+                    }
+                }
+                SyncOp::Upsert => {
+                    let Some(ref val) = item.payload else {
+                        return Ok(None);
+                    };
+                    let Ok(synced) = serde_json::from_value::<SyncedWorkspace>(val.clone()) else {
+                        return Ok(None);
+                    };
+                    let name = if synced.name.trim().is_empty() {
+                        item.entity_id.clone()
+                    } else {
+                        synced.name.trim().to_string()
+                    };
+                    if let Ok(Some(existing)) = state.db.workspace_by_name(&name) {
+                        let merged =
+                            crate::workspaces::merge_synced_workspace_data(&existing.data, &synced);
+                        let _ = state
+                            .db
+                            .workspace_save(existing.id, &name, &existing.root, &merged);
+                    } else {
+                        let data = crate::workspaces::merge_synced_workspace_data(
+                            &serde_json::json!({}),
+                            &synced,
+                        );
+                        let _ = state.db.workspace_save(0, &name, "", &data);
+                    }
+                }
+            }
+            Ok(Some("workspaces-changed"))
         }
         SyncNamespace::Todos => {
             let state = app.state::<crate::AppState>();

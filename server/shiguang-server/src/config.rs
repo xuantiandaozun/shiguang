@@ -9,6 +9,7 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     pub master_key: [u8; 32],
     pub bootstrap_token: String,
+    pub public_url: Option<String>,
     pub workers: usize,
     pub max_concurrent_tasks: usize,
 }
@@ -24,6 +25,10 @@ impl ServerConfig {
 
         let master_key = load_or_create_master_key(&data_dir)?;
         let bootstrap_token = load_or_create_bootstrap_token(&data_dir)?;
+        let public_url = std::env::var("SHIGUANG_PUBLIC_URL")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty());
         let workers = std::env::var("SHIGUANG_WORKERS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -40,6 +45,7 @@ impl ServerConfig {
             data_dir,
             master_key,
             bootstrap_token,
+            public_url,
             workers,
             max_concurrent_tasks,
         })
@@ -53,6 +59,7 @@ impl ServerConfig {
             data_dir,
             master_key,
             bootstrap_token,
+            public_url: None,
             workers: 2,
             max_concurrent_tasks: 2,
         }

@@ -485,6 +485,8 @@ fn tool_meta(name: &str, raw_args: &str) -> (&'static str, String) {
 pub async fn cloud_relay_chat(
     app: AppHandle,
     id: String,
+    window: tauri::WebviewWindow,
+    tool_limit: usize,
     history: Vec<DeviceMessage>,
     reference: Option<String>,
     events: Channel<Value>,
@@ -570,8 +572,9 @@ pub async fn cloud_relay_chat(
     }
 
     let definitions = tools();
-    const MAX_ROUNDS: usize = 15;
-    for round in 0..=MAX_ROUNDS {
+    let tool_limit = tool_limit.clamp(1, 150);
+    let mut used = 0usize;
+    loop {
         if cancel.is_cancelled() {
             return Err("已停止本次设备协作".into());
         }
@@ -582,7 +585,7 @@ pub async fn cloud_relay_chat(
             "stream": true,
             "stream_options": { "include_usage": true },
             "tools": definitions,
-            "tool_choice": if round < MAX_ROUNDS { "auto" } else { "none" }
+            "tool_choice": "auto"
         });
         if cfg.base_url.contains("deepseek") {
             body["thinking"] = json!({"type": "disabled"});
@@ -619,10 +622,10 @@ pub async fn cloud_relay_chat(
                 _ => Ok(answer.content),
             };
         }
-        if round == MAX_ROUNDS || answer.tool_calls.len() > 8 {
-            break;
-        }
         let _ = events.send(json!({"type": "round_reset"}));
+        if answer.tool_calls.len() > 8 {
+            return Err("模型单次请求超过 8 个工具，已停止，请拆分任务。".into());
+        }
         let calls: Vec<Value> = answer
             .tool_calls
             .iter()
@@ -644,6 +647,26 @@ pub async fn cloud_relay_chat(
                 return Err("已停止本次设备协作".into());
             }
             let (label, detail) = tool_meta(&tool.name, &tool.arguments);
+            // 在下一次实际调用前暂停，允许模型用最后一次结果直接回答。
+            if used > 0 && used % tool_limit == 0 {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+                let _ = events.send(json!({"type": "status", "text": "工具额度已用完，等待确认…"}));
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                app.dialog()
+                    .message(format!("本次任务已调用工具 {used} 次。下一步：{label}。\n是否允许在「{name}」上再调用最多 {tool_limit} 次工具？"))
+                    .title("设备协作 · 工具额度已用完")
+                    .parent(&window)
+                    .buttons(MessageDialogButtons::OkCancelCustom("继续".into(), "停止".into()))
+                    .show(move |yes| { let _ = tx.send(yes); });
+                let approved = tokio::select! {
+                    _ = cancel.cancelled() => false,
+                    answer = rx => answer.unwrap_or(false),
+                };
+                if !approved || cancel.is_cancelled() {
+                    return Err("已停止本次设备协作".into());
+                }
+            }
+            used += 1;
             let _ = events.send(json!({
                 "type": "tool_start",
                 "id": tool.id,
@@ -695,5 +718,4 @@ pub async fn cloud_relay_chat(
             }));
         }
     }
-    Err("设备工具调用达到上限（15 轮），若已执行操作请刷新核对。".into())
 }

@@ -373,9 +373,14 @@ async fn sftp_action(
                     bail!("只支持普通文本文件预览");
                 }
                 let mut bytes = Vec::new();
-                sftp.open(Path::new(&path))?
-                    .take(131073)
-                    .read_to_end(&mut bytes)?;
+                let mut file = sftp.open(Path::new(&path))?;
+                if let Err(err) = Read::by_ref(&mut file).take(131073).read_to_end(&mut bytes) {
+                    let err: anyhow::Error = err.into();
+                    if !is_sftp_protocol_error(&err) {
+                        abort_broken_sftp_file(&session, &mut file, false);
+                    }
+                    return Err(err);
+                }
                 terminal_preview_text(bytes)
             })
             .await?
@@ -414,8 +419,15 @@ async fn sftp_action(
                     0o644,
                     OpenType::File,
                 )?;
-                file.write_all(content.as_bytes())?;
+                if let Err(err) = file.write_all(content.as_bytes()) {
+                    let err: anyhow::Error = err.into();
+                    if !is_sftp_protocol_error(&err) {
+                        abort_broken_sftp_file(&session, &mut file, true);
+                    }
+                    return Err(err);
+                }
                 file.flush()?;
+                file.close()?;
                 Ok(json!({ "saved": true, "bytes": content.len() }))
             })
             .await?

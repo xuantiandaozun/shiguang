@@ -1,7 +1,9 @@
 use crate::agent::AgentRuntime;
 use crate::cli_mgr::CliManager;
 use crate::config::{current_rss_kb, ServerConfig};
+use crate::db_mgr::DbManager;
 use crate::scheduler::trigger_server_job_now;
+use crate::ssh_mgr::SshManager;
 use crate::store::Store;
 use crate::web_assets::serve_web_asset;
 use axum::{
@@ -33,6 +35,8 @@ pub struct ServerState {
     pub config: ServerConfig,
     pub store: Arc<Store>,
     pub cli: Arc<CliManager>,
+    pub ssh: Arc<SshManager>,
+    pub db: Arc<DbManager>,
     pub agent: Arc<AgentRuntime>,
     pub ws_tx: broadcast::Sender<WsServerEvent>,
     pub online_devices: Mutex<HashSet<String>>,
@@ -100,9 +104,14 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/schedules", get(list_schedules))
         .route("/schedules/:id/run", post(run_schedule_now))
         .route("/schedules/runs", get(list_job_runs).post(report_job_run))
+        // Workspaces overview (enriched with linked servers & databases)
+        .route("/workspaces", get(list_workspaces))
         // WebSocket
         .route("/ws", get(ws_handler))
+        .merge(crate::ssh_api::routes())
+        .merge(crate::db_api::routes())
         .merge(crate::device_relay::routes())
+        .merge(crate::android_release::routes())
         .with_state(state);
 
     Router::new()
@@ -127,6 +136,104 @@ async fn health(State(state): State<Arc<ServerState>>) -> Json<HealthResponse> {
         active_tasks: state.agent.active_task_count(),
         connected_devices: connected,
     })
+}
+
+pub(crate) fn build_workspace_overviews(
+    store: &Store,
+    ssh: &SshManager,
+    db: &DbManager,
+) -> Vec<WorkspaceOverview> {
+    let Ok(rows) = store.list_namespace_active(SyncNamespace::Workspaces) else {
+        return Vec::new();
+    };
+    let servers_map: std::collections::HashMap<String, RemoteServerSummary> = ssh
+        .list_servers()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.id.clone(), s))
+        .collect();
+    let dbs_map: std::collections::HashMap<String, DatabaseProfileSummary> = db
+        .list_databases()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| (d.id.clone(), d))
+        .collect();
+
+    let mut out = Vec::new();
+    for (entity_id, val, _) in rows {
+        let Ok(mut ws) = serde_json::from_value::<SyncedWorkspace>(val) else {
+            continue;
+        };
+        if ws.name.trim().is_empty() {
+            ws.name = entity_id;
+        }
+        let servers = ws
+            .servers
+            .into_iter()
+            .map(|link| {
+                if let Some(s) = servers_map.get(&link.server_id) {
+                    WorkspaceServerView {
+                        link,
+                        server_name: s.name.clone(),
+                        host: s.host.clone(),
+                        port: s.port,
+                        group: s.group.clone(),
+                    }
+                } else {
+                    WorkspaceServerView {
+                        server_name: link.server_id.clone(),
+                        host: String::new(),
+                        port: 22,
+                        group: String::new(),
+                        link,
+                    }
+                }
+            })
+            .collect();
+        let databases = ws
+            .databases
+            .into_iter()
+            .map(|link| {
+                if let Some(d) = dbs_map.get(&link.database_id) {
+                    WorkspaceDatabaseView {
+                        link,
+                        database_name: d.name.clone(),
+                        db_type: d.db_type.clone(),
+                        env: d.env.clone(),
+                        read_only: d.read_only,
+                    }
+                } else {
+                    WorkspaceDatabaseView {
+                        database_name: link.database_id.clone(),
+                        db_type: String::new(),
+                        env: String::new(),
+                        read_only: false,
+                        link,
+                    }
+                }
+            })
+            .collect();
+        out.push(WorkspaceOverview {
+            name: ws.name,
+            aliases: ws.aliases,
+            summary: ws.summary,
+            deploy: ws.deploy,
+            rules: ws.rules,
+            notes: ws.notes,
+            servers,
+            databases,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+async fn list_workspaces(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = state.authenticate(&headers, None) {
+        return r;
+    }
+    let list = build_workspace_overviews(&state.store, &state.ssh, &state.db);
+    Json(list).into_response()
 }
 
 async fn register_device(

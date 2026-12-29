@@ -1,0 +1,31 @@
+{
+  "id": "databases",
+  "name": "数据库",
+  "version": "1.0.0",
+  "description": "MySQL / PostgreSQL 连接管理、SSH 隧道、表数据浏览、表结构查看与 SQL 查询。",
+  "order": 62,
+  "ui": {
+    "tabs": [
+      {
+        "id": "databases",
+        "label": "数据库",
+        "title": "数据库管理",
+        "icon": "server",
+        "order": 35,
+        "component": "builtin:DatabasesTab"
+      }
+    ],
+    "applets": [
+      {
+        "id": "databases",
+        "label": "数据库",
+        "title": "数据库管理",
+        "icon": "server",
+        "width": 1360,
+        "height": 840,
+        "maximized": true,
+        "component": "builtin:DatabasesTab"
+      }
+    ]
+  }
+}

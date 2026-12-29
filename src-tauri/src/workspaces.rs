@@ -3,6 +3,7 @@
 use crate::db::{Db, WorkspaceRow};
 use anyhow::{bail, Result};
 use serde_json::{json, Map, Value};
+use shiguang_protocol::{SyncedWorkspace, WorkspaceDatabaseLink, WorkspaceServerLink};
 use std::path::Path;
 
 const LIST_FIELDS: &[&str] = &["aliases", "verify_commands", "rules", "notes", "links"];
@@ -63,7 +64,113 @@ pub fn normalize_data(input: &Value) -> Result<Value> {
             out.insert((*key).into(), Value::Array(items));
         }
     }
+    if let Some(arr) = input.get("servers").and_then(Value::as_array) {
+        let mut servers: Vec<WorkspaceServerLink> = Vec::new();
+        for item in arr.iter().take(MAX_ITEMS) {
+            if let Ok(mut link) = serde_json::from_value::<WorkspaceServerLink>(item.clone()) {
+                link.server_id = clip(&link.server_id, 120);
+                if link.server_id.is_empty() {
+                    continue;
+                }
+                link.role = clip(&link.role, 80);
+                link.service_name = clip(&link.service_name, 120);
+                link.log_path = clip(&link.log_path, 400);
+                link.restart_cmd = clip(&link.restart_cmd, 400);
+                servers.push(link);
+            }
+        }
+        if !servers.is_empty() {
+            out.insert("servers".into(), serde_json::to_value(servers)?);
+        }
+    }
+    if let Some(arr) = input.get("databases").and_then(Value::as_array) {
+        let mut dbs: Vec<WorkspaceDatabaseLink> = Vec::new();
+        for item in arr.iter().take(MAX_ITEMS) {
+            if let Ok(mut link) = serde_json::from_value::<WorkspaceDatabaseLink>(item.clone()) {
+                link.database_id = clip(&link.database_id, 120);
+                if link.database_id.is_empty() {
+                    continue;
+                }
+                link.role = clip(&link.role, 80);
+                link.note = clip(&link.note, 300);
+                dbs.push(link);
+            }
+        }
+        if !dbs.is_empty() {
+            out.insert("databases".into(), serde_json::to_value(dbs)?);
+        }
+    }
     Ok(Value::Object(out))
+}
+
+pub fn server_links(ws: &WorkspaceRow) -> Vec<WorkspaceServerLink> {
+    ws.data
+        .get("servers")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+pub fn database_links(ws: &WorkspaceRow) -> Vec<WorkspaceDatabaseLink> {
+    ws.data
+        .get("databases")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+pub fn to_synced_workspace(ws: &WorkspaceRow) -> SyncedWorkspace {
+    SyncedWorkspace {
+        name: ws.name.clone(),
+        aliases: list(ws, "aliases"),
+        summary: text(ws, "summary").to_string(),
+        deploy: text(ws, "deploy").to_string(),
+        rules: list(ws, "rules"),
+        notes: list(ws, "notes"),
+        servers: server_links(ws),
+        databases: database_links(ws),
+    }
+}
+
+/// 将云端同步的工作区合并到本地 `data_json`（保留本机的 verify_commands / tools / links / default_agent / agent_mode）。
+pub fn merge_synced_workspace_data(local_data: &Value, synced: &SyncedWorkspace) -> Value {
+    let mut map = local_data.as_object().cloned().unwrap_or_default();
+    if synced.aliases.is_empty() {
+        map.remove("aliases");
+    } else {
+        map.insert("aliases".into(), json!(synced.aliases));
+    }
+    if synced.summary.is_empty() {
+        map.remove("summary");
+    } else {
+        map.insert("summary".into(), json!(synced.summary));
+    }
+    if synced.deploy.is_empty() {
+        map.remove("deploy");
+    } else {
+        map.insert("deploy".into(), json!(synced.deploy));
+    }
+    if synced.rules.is_empty() {
+        map.remove("rules");
+    } else {
+        map.insert("rules".into(), json!(synced.rules));
+    }
+    if synced.notes.is_empty() {
+        map.remove("notes");
+    } else {
+        map.insert("notes".into(), json!(synced.notes));
+    }
+    if synced.servers.is_empty() {
+        map.remove("servers");
+    } else if let Ok(v) = serde_json::to_value(&synced.servers) {
+        map.insert("servers".into(), v);
+    }
+    if synced.databases.is_empty() {
+        map.remove("databases");
+    } else if let Ok(v) = serde_json::to_value(&synced.databases) {
+        map.insert("databases".into(), v);
+    }
+    Value::Object(map)
 }
 
 pub fn text<'a>(ws: &'a WorkspaceRow, key: &str) -> &'a str {
@@ -159,6 +266,46 @@ pub fn brief(ws: &WorkspaceRow) -> String {
     if !notes.is_empty() {
         let recent: Vec<_> = notes.iter().rev().take(8).rev().map(|n| format!("  - {n}")).collect();
         lines.push(format!("经验：\n{}", recent.join("\n")));
+    }
+    let srv_links = server_links(ws);
+    if !srv_links.is_empty() {
+        let rendered: Vec<String> = srv_links
+            .iter()
+            .map(|s| {
+                let mut parts = vec![format!("server_id={}", s.server_id)];
+                if !s.role.is_empty() {
+                    parts.push(format!("角色={}", s.role));
+                }
+                if !s.service_name.is_empty() {
+                    parts.push(format!("服务={}", s.service_name));
+                }
+                if !s.log_path.is_empty() {
+                    parts.push(format!("日志={}", s.log_path));
+                }
+                if !s.restart_cmd.is_empty() {
+                    parts.push(format!("重启命令={}", s.restart_cmd));
+                }
+                format!("  - {}", parts.join("，"))
+            })
+            .collect();
+        lines.push(format!("关联服务器：\n{}", rendered.join("\n")));
+    }
+    let db_links = database_links(ws);
+    if !db_links.is_empty() {
+        let rendered: Vec<String> = db_links
+            .iter()
+            .map(|d| {
+                let mut parts = vec![format!("database_id={}", d.database_id)];
+                if !d.role.is_empty() {
+                    parts.push(format!("角色={}", d.role));
+                }
+                if !d.note.is_empty() {
+                    parts.push(format!("说明={}", d.note));
+                }
+                format!("  - {}", parts.join("，"))
+            })
+            .collect();
+        lines.push(format!("关联数据库：\n{}", rendered.join("\n")));
     }
     let agent = text(ws, "default_agent");
     if !agent.is_empty() {

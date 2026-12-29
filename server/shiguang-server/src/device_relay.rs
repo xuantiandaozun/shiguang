@@ -1,6 +1,8 @@
 //! Dedicated channel for Windows workers enrolled with the existing server.
 use crate::{api::ServerState, crypto::sha256_hex};
+mod client_download;
 mod commands;
+mod management;
 mod transfers;
 use axum::{
     extract::{
@@ -39,6 +41,8 @@ pub(crate) struct DeviceRelay {
     commands: Mutex<HashMap<String, commands::CommandJob>>,
 }
 struct Peer {
+    version: Option<String>,
+    pending: Arc<tokio::sync::Notify>,
     generation: Uuid,
     sender: mpsc::Sender<Work>,
 }
@@ -55,6 +59,9 @@ struct DirectoryRequest {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum FileOperation {
+    Manage {
+        action: Value,
+    },
     ReadText {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offset: Option<usize>,
@@ -116,8 +123,15 @@ impl DeviceRelay {
             "CREATE TABLE IF NOT EXISTS relay_devices (
             id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL,
             token_hash TEXT NOT NULL UNIQUE
-        ); CREATE INDEX IF NOT EXISTS relay_owner ON relay_devices(owner);",
+        ); CREATE INDEX IF NOT EXISTS relay_owner ON relay_devices(owner);
+        CREATE TABLE IF NOT EXISTS relay_download_tokens (
+            token_hash TEXT PRIMARY KEY,
+            created_by TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        ); CREATE INDEX IF NOT EXISTS relay_download_expires ON relay_download_tokens(expires_at);",
         )?;
+        management::init(&db)?;
         Ok(Self {
             db: Mutex::new(db),
             peers: Mutex::default(),
@@ -129,6 +143,8 @@ impl DeviceRelay {
 
 pub(crate) fn routes() -> Router<Arc<ServerState>> {
     Router::new()
+        .merge(client_download::routes())
+        .route("/device-relay/manage", post(management::manage))
         .merge(transfers::routes())
         .merge(commands::routes())
         .route("/device-relay/register", post(register))
@@ -186,15 +202,17 @@ async fn list(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Api<
     controller(&state, &headers)?;
     let db = state.device_relay.db.lock().unwrap();
     let mut stmt = db
-        .prepare("SELECT id, name FROM relay_devices WHERE owner=?1 ORDER BY name, id")
+        .prepare("SELECT d.id,d.name,m.group_id,m.stopped,m.version,m.autostart FROM relay_devices d LEFT JOIN relay_management m ON m.device=d.id WHERE d.owner=?1 ORDER BY d.name,d.id")
         .map_err(|_| STORAGE)?;
     let peers = state.device_relay.peers.lock().unwrap();
     let items = stmt.query_map([""], |row| {
         let id: String = row.get(0)?;
         let name: String = row.get(1)?;
-        Ok(json!({ "id": id, "name": name, "online": peers.get(&id).is_some_and(|p| !p.sender.is_closed()) }))
+        let peer = peers.get(&id).filter(|p| !p.sender.is_closed());
+        Ok(json!({ "id": id, "name": name, "online": peer.is_some(), "group_id": row.get::<_,Option<String>>(2)?, "stopped": row.get::<_,Option<bool>>(3)?.unwrap_or(false), "tasks":management::tasks(&db,&id)?, "version":row.get::<_,Option<String>>(4)?, "autostart":row.get::<_,Option<bool>>(5)? }))
     }).map_err(|_| STORAGE)?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| STORAGE)?;
-    Ok(Json(json!({ "devices": items })))
+    let groups = management::groups(&db).map_err(|_| STORAGE)?;
+    Ok(Json(json!({ "devices": items, "groups": groups })))
 }
 
 async fn revoke(
@@ -329,7 +347,7 @@ async fn connect(
     Ok(ws
         .max_message_size(2 * 1024 * 1024)
         .max_frame_size(2 * 1024 * 1024)
-        .on_upgrade(move |socket| serve(socket, state, hash)))
+        .on_upgrade(move |socket| serve(socket, state, hash, headers)))
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -360,7 +378,10 @@ async fn rename(
         .lock()
         .unwrap()
         .execute(
-            "UPDATE relay_devices SET name=?1 WHERE token_hash=?2 AND owner=''",
+            // Legacy agents PUT their cached name at every startup. Preserve pending controller edits.
+            "UPDATE relay_devices SET name=CASE WHEN EXISTS(
+                SELECT 1 FROM relay_tasks WHERE device=relay_devices.id AND kind='rename' AND status<>'已完成'
+             ) THEN name ELSE ?1 END WHERE token_hash=?2 AND owner=''" ,
             params![name, hash],
         )
         .map_err(|_| STORAGE)?
@@ -381,20 +402,37 @@ fn find_device(db: &Connection, hash: &str) -> Api<Option<String>> {
     .map_err(|_| STORAGE)
 }
 
-async fn serve(mut socket: WebSocket, state: Arc<ServerState>, hash: String) {
+async fn serve(mut socket: WebSocket, state: Arc<ServerState>, hash: String, headers: HeaderMap) {
     let (sender, mut incoming) = mpsc::channel::<Work>(4);
     let generation = Uuid::new_v4();
+    let pending = Arc::new(tokio::sync::Notify::new());
     let id = {
         let db = state.device_relay.db.lock().unwrap();
         let Ok(Some(id)) = find_device(&db, &hash) else {
             return;
         };
-        state
-            .device_relay
-            .peers
-            .lock()
-            .unwrap()
-            .insert(id.clone(), Peer { generation, sender });
+        let version = headers
+            .get("x-device-version")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| v.len() <= 32 && !v.is_empty())
+            .map(str::to_owned);
+        let autostart = headers
+            .get("x-device-autostart")
+            .and_then(|v| v.to_str().ok()?.parse::<bool>().ok());
+        if db.execute("INSERT INTO relay_management(device,version,autostart) VALUES (?1,?2,?3) ON CONFLICT(device) DO UPDATE SET stopped=0,version=excluded.version,autostart=excluded.autostart",params![id,version,autostart]).is_err() {return;}
+        if let Some(v) = &version {
+            management::connected(&db, &id, v);
+            pending.notify_one();
+        }
+        state.device_relay.peers.lock().unwrap().insert(
+            id.clone(),
+            Peer {
+                generation,
+                sender,
+                version,
+                pending: pending.clone(),
+            },
+        );
         id
     };
     let mut heartbeats = tokio::time::interval(Duration::from_secs(15));
@@ -406,9 +444,17 @@ async fn serve(mut socket: WebSocket, state: Arc<ServerState>, hash: String) {
                     !matches!(timeout(WAIT, socket.send(Message::Ping(Vec::new()))).await, Ok(Ok(()))) { break; }
             }
             event = socket.recv() => match event {
+                Some(Ok(Message::Pong(data))) if data==b"auto:1" || data==b"auto:0" => {
+                    last_seen = Instant::now();
+                    management::record(&state,&id,generation,&json!({"autostart":data==b"auto:1"}));
+                }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => last_seen = Instant::now(),
                 _ => break,
             },
+            _ = pending.notified() => {
+                if !management::deliver(&state,&id,generation,&mut socket).await {break;}
+                last_seen=Instant::now();
+            }
             work = incoming.recv() => {
                 let Some(work) = work else { break; };
                 if work.result.is_closed() { continue; }
@@ -416,7 +462,12 @@ async fn serve(mut socket: WebSocket, state: Arc<ServerState>, hash: String) {
                 match timeout(WAIT, exchange(&mut socket, &work.request)).await {
                     Ok(Some(response)) => {
                         last_seen = Instant::now();
+                        let stopped = response["stopped"] == true;
+                        if response["managed"] == true {
+                            management::record(&state, &id, generation, &response);
+                        }
                         let _ = work.result.send(response);
+                        if stopped {break;}
                     }
                     _ => break,
                 }

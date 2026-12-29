@@ -739,6 +739,7 @@ pub async fn create_web_login_link(app: &AppHandle, ttl_hours: u64) -> Result<We
 
 pub(crate) mod device_chat;
 pub(crate) mod device_files;
+pub(crate) mod device_mcp;
 
 struct DeviceRelayClient {
     http: reqwest::Client,
@@ -784,6 +785,13 @@ impl DeviceRelayClient {
             return Err(match status {
                 401 | 403 => "服务端登录已失效，请重新连接".into(),
                 404 if route == "devices" => "当前服务端不支持设备管理，请升级服务端".into(),
+                404 if route == "client-info" || route == "client-download-link" => {
+                    if !trimmed.is_empty() && trimmed.len() <= 200 && !trimmed.starts_with('<') {
+                        trimmed.into()
+                    } else {
+                        "服务端尚未支持或未上传目标设备安装包 (shiguang-device.exe)".into()
+                    }
+                }
                 404 => "设备或任务不存在".into(),
                 429 => "设备正忙，请稍后重试".into(),
                 502 if route.ends_with("/transfers") => "OSS 中转未配置或签名失败，请检查服务端凭证".into(),
@@ -813,6 +821,70 @@ impl DeviceRelayClient {
 #[tauri::command]
 pub async fn cloud_relay_devices(app: AppHandle) -> Result<serde_json::Value, String> {
     DeviceRelayClient::from_app(&app)?.request("devices", None).await
+}
+
+#[allow(dead_code)]
+#[path = "../../../server/shiguang-server/src/device_release.rs"]
+mod device_release;
+
+#[tauri::command]
+pub async fn cloud_relay_manage(app: AppHandle, action: serde_json::Value) -> Result<serde_json::Value,String> {
+    DeviceRelayClient::from_app(&app)?.request("manage",Some(action)).await
+}
+
+#[tauri::command]
+pub async fn cloud_relay_upload_update(app: AppHandle, path: String, expected_hash: Option<String>) -> Result<serde_json::Value,String> {
+    use sha2::{Digest,Sha256};
+    let relay=DeviceRelayClient::from_app(&app)?;
+    let manifest=tokio::fs::read_to_string(format!("{path}.json")).await.map_err(|_|"缺少同目录的 EXE.json 更新清单")?;
+    let signature=tokio::fs::read_to_string(format!("{path}.json.sig")).await.map_err(|_|"缺少同目录的 EXE.json.sig 签名")?;
+    let meta=device_release::verify(&manifest,&signature).map_err(|_|"设备端更新清单签名无效")?;
+    let Some(expected_hash) = expected_hash else {
+        return Ok(serde_json::json!({"version":meta.version,"hash":meta.sha256}));
+    };
+    if expected_hash != meta.sha256 {return Err("更新清单已变更，请重新选择".into());}
+    if tokio::fs::metadata(&path).await.map_err(|_|"无法读取更新包")?.len()!=meta.size {return Err("更新包大小与清单不符".into());}
+    let bytes=tokio::fs::read(path).await.map_err(|_|"无法读取更新包")?;
+    if format!("{:x}",Sha256::digest(&bytes))!=meta.sha256 {return Err("更新包内容与签名不一致".into());}
+    let ticket=relay.request("manage",Some(serde_json::json!({"kind":"upload"}))).await?;
+    let url=reqwest::Url::parse(ticket["url"].as_str().ok_or("未返回上传地址")?).map_err(|_|"上传地址无效")?;
+    if url.scheme()!="https" || url.host_str()!=Some("shiguang-device-relay-1462059990432848.oss-cn-chengdu.aliyuncs.com") || !url.path().starts_with("/device-updates/") {return Err("不是设备升级存储地址".into());}
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(180)).build().map_err(|_|"无法创建上传请求")?.put(url).body(bytes).send().await.map_err(|_|"上传设备更新包失败")?.error_for_status().map_err(|_|"OSS 拒绝上传，请检查 device-updates 目录权限")?;
+    Ok(serde_json::json!({"manifest":manifest,"signature":signature,"object":ticket["object"],"version":meta.version}))
+}
+
+#[tauri::command]
+pub async fn cloud_relay_client_info(app: AppHandle) -> Result<serde_json::Value, String> {
+    DeviceRelayClient::from_app(&app)?.request("client-info", None).await
+}
+
+#[tauri::command]
+pub async fn cloud_relay_create_client_download_link(
+    app: AppHandle,
+    ttl_hours: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    let relay = DeviceRelayClient::from_app(&app)?;
+    let mut data = relay
+        .request(
+            "client-download-link",
+            Some(serde_json::json!({ "ttl_hours": ttl_hours.unwrap_or(24) })),
+        )
+        .await?;
+    let need_fallback = data
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none();
+    if need_fallback {
+        if let Some(path) = data.get("path").and_then(|v| v.as_str()) {
+            let full = format!("{}{}", relay.base, path);
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("url".into(), serde_json::Value::String(full));
+            }
+        }
+    }
+    Ok(data)
 }
 
 #[tauri::command]
