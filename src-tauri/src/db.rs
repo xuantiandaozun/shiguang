@@ -704,7 +704,11 @@ impl Db {
               data_json TEXT NOT NULL DEFAULT '{}',
               last_used_at TEXT,
               created_at TEXT NOT NULL,
-              updated_at TEXT NOT NULL
+              updated_at TEXT NOT NULL,
+              favorite INTEGER NOT NULL DEFAULT 0,
+              group_name TEXT NOT NULL DEFAULT '',
+              archived INTEGER NOT NULL DEFAULT 0,
+              default_tool_id INTEGER
             );
             CREATE TABLE IF NOT EXISTS session_workspaces(
               session_id INTEGER PRIMARY KEY,
@@ -851,8 +855,95 @@ impl Db {
               task_json TEXT NOT NULL,
               updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS workspace_cli_tools(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              name TEXT NOT NULL UNIQUE,
+              command TEXT NOT NULL,
+              enabled INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS workspace_launch_history(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+              tool_id INTEGER NOT NULL REFERENCES workspace_cli_tools(id) ON DELETE CASCADE,
+              command TEXT NOT NULL,
+              launched_at TEXT NOT NULL,
+              proxy_enabled INTEGER NOT NULL DEFAULT 0,
+              proxy_url TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_ws_launch_history_at
+              ON workspace_launch_history(launched_at DESC);
+            CREATE TABLE IF NOT EXISTS workspace_cli_sessions(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+              tool_id INTEGER NOT NULL REFERENCES workspace_cli_tools(id) ON DELETE CASCADE,
+              title TEXT NOT NULL,
+              source_path TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              matched_by TEXT NOT NULL,
+              UNIQUE(workspace_id, tool_id, source_path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_ws_cli_sessions_updated
+              ON workspace_cli_sessions(updated_at DESC);
             "#,
         )?;
+        // 老库迁移：workspaces 增加 favorite / group_name / archived / default_tool_id 列
+        {
+            let ws_cols: Vec<String> = {
+                let mut stmt = conn.prepare("PRAGMA table_info(workspaces)")?;
+                let collected: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                collected
+            };
+            if !ws_cols.iter().any(|c| c == "favorite") {
+                conn.execute_batch(
+                    "ALTER TABLE workspaces ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            if !ws_cols.iter().any(|c| c == "group_name") {
+                conn.execute_batch(
+                    "ALTER TABLE workspaces ADD COLUMN group_name TEXT NOT NULL DEFAULT '';",
+                )?;
+            }
+            if !ws_cols.iter().any(|c| c == "archived") {
+                conn.execute_batch(
+                    "ALTER TABLE workspaces ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            if !ws_cols.iter().any(|c| c == "default_tool_id") {
+                conn.execute_batch(
+                    "ALTER TABLE workspaces ADD COLUMN default_tool_id INTEGER REFERENCES workspace_cli_tools(id) ON DELETE SET NULL;",
+                )?;
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_workspaces_activity ON workspaces(archived, favorite, last_used_at, created_at);",
+            )?;
+        }
+        // 首次初始化默认 CLI 工具清单（仅种一次，尊重用户后续删除）
+        {
+            let seeded: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key='workspace_cli_tools_seeded'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if seeded.as_deref() != Some("1") {
+                for (name, command) in BUILTIN_WORKSPACE_CLI_TOOLS {
+                    conn.execute(
+                        "INSERT INTO workspace_cli_tools(name, command, enabled) VALUES(?1, ?2, 1)
+                         ON CONFLICT(name) DO NOTHING",
+                        params![name, command],
+                    )?;
+                }
+                conn.execute(
+                    "INSERT INTO settings(key, value) VALUES('workspace_cli_tools_seeded', '1')
+                     ON CONFLICT(key) DO UPDATE SET value='1'",
+                    [],
+                )?;
+            }
+        }
         // 迁移前的存量消息归入「之前的会话」
         let orphan: i64 = conn.query_row(
             "SELECT COUNT(*) FROM chat_messages WHERE session_id=0",
@@ -3144,6 +3235,19 @@ mod llm_usage_tests {
 
 // ---------- workspaces & agent runs ----------
 
+pub const BUILTIN_WORKSPACE_CLI_TOOLS: &[(&str, &str)] = &[
+    ("opencode", "opencode"),
+    ("codex", "codex"),
+    ("claude code", "claude"),
+    ("antigravity cli", "agy"),
+    ("cursor", "agent"),
+    ("github copilot cli", "copilot"),
+    ("devin cli", "devin"),
+    ("qoder cli", "qodercli"),
+    ("kiro cli", "kiro-cli"),
+    ("pi", "pi"),
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceRow {
     pub id: i64,
@@ -3153,6 +3257,45 @@ pub struct WorkspaceRow {
     pub last_used_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub favorite: bool,
+    pub group_name: String,
+    pub archived: bool,
+    pub default_tool_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliToolRow {
+    pub id: i64,
+    pub name: String,
+    pub command: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliLaunchRecord {
+    pub id: i64,
+    pub workspace_id: i64,
+    pub workspace_name: String,
+    pub workspace_path: String,
+    pub tool_id: i64,
+    pub tool_name: String,
+    pub command: String,
+    pub launched_at: String,
+    pub proxy_enabled: bool,
+    pub proxy_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliSessionRecord {
+    pub id: i64,
+    pub workspace_id: i64,
+    pub workspace_name: String,
+    pub tool_id: i64,
+    pub tool_name: String,
+    pub title: String,
+    pub source_path: String,
+    pub updated_at: String,
+    pub matched_by: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3189,6 +3332,10 @@ fn workspace_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceRow> {
         last_used_at: r.get(4)?,
         created_at: r.get(5)?,
         updated_at: r.get(6)?,
+        favorite: r.get::<_, i64>(7).unwrap_or(0) != 0,
+        group_name: r.get::<_, String>(8).unwrap_or_default(),
+        archived: r.get::<_, i64>(9).unwrap_or(0) != 0,
+        default_tool_id: r.get(10).unwrap_or(None),
     })
 }
 
@@ -3209,13 +3356,16 @@ fn agent_run_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRunRow> {
     })
 }
 
-const WORKSPACE_COLS: &str = "id, name, root, data_json, last_used_at, created_at, updated_at";
+const WORKSPACE_COLS: &str = "id, name, root, data_json, last_used_at, created_at, updated_at, favorite, group_name, archived, default_tool_id";
 const AGENT_RUN_COLS: &str = "id, agent, workspace_id, session_id, title, root, mode, status, data_json, created_at, updated_at";
 
 impl Db {
     pub fn workspace_list(&self) -> Result<Vec<WorkspaceRow>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!("SELECT {WORKSPACE_COLS} FROM workspaces ORDER BY COALESCE(last_used_at, updated_at) DESC"))?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {WORKSPACE_COLS} FROM workspaces
+             ORDER BY archived ASC, favorite DESC, COALESCE(last_used_at, updated_at, created_at) DESC, LOWER(name) ASC, id DESC"
+        ))?;
         let rows = stmt.query_map([], workspace_from_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
@@ -3234,7 +3384,19 @@ impl Db {
             .map_err(Into::into)
     }
 
-    /// id=0 新建；否则更新。名称唯一（忽略大小写）。
+    pub fn workspace_by_root(&self, normalized_root: &str) -> Result<Option<WorkspaceRow>> {
+        let needle = normalized_root.trim().replace('\\', "/").to_lowercase();
+        if needle.is_empty() {
+            return Ok(None);
+        }
+        let all = self.workspace_list()?;
+        Ok(all.into_iter().find(|w| {
+            let r = w.root.trim().replace('\\', "/").to_lowercase();
+            r == needle
+        }))
+    }
+
+    /// id=0 新建；否则更新。名称唯一（忽略大小写）。更新时保留 favorite/group_name/archived/default_tool_id。
     pub fn workspace_save(&self, id: i64, name: &str, root: &str, data: &serde_json::Value) -> Result<WorkspaceRow> {
         let name = name.trim();
         if name.is_empty() {
@@ -3250,7 +3412,7 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let id = if id == 0 {
             conn.execute(
-                "INSERT INTO workspaces(name, root, data_json, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?4)",
+                "INSERT INTO workspaces(name, root, data_json, last_used_at, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?4, ?4)",
                 params![name, root.trim(), raw, now],
             )?;
             conn.last_insert_rowid()
@@ -3268,9 +3430,73 @@ impl Db {
         self.workspace_get(id)?.ok_or_else(|| anyhow!("工作区保存失败"))
     }
 
+    pub fn workspace_update_org(
+        &self,
+        id: i64,
+        group_name: Option<&str>,
+        default_tool_id: Option<Option<i64>>,
+    ) -> Result<WorkspaceRow> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(g) = group_name {
+            let changed = conn.execute(
+                "UPDATE workspaces SET group_name=?1, updated_at=?2 WHERE id=?3",
+                params![g.trim(), now_str(), id],
+            )?;
+            if changed == 0 {
+                return Err(anyhow!("工作区不存在"));
+            }
+        }
+        if let Some(tid) = default_tool_id {
+            let changed = conn.execute(
+                "UPDATE workspaces SET default_tool_id=?1, updated_at=?2 WHERE id=?3",
+                params![tid, now_str(), id],
+            )?;
+            if changed == 0 {
+                return Err(anyhow!("工作区不存在"));
+            }
+        }
+        drop(conn);
+        self.workspace_get(id)?.ok_or_else(|| anyhow!("工作区不存在"))
+    }
+
+    pub fn workspace_toggle_favorite(&self, id: i64) -> Result<WorkspaceRow> {
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE workspaces SET favorite = CASE favorite WHEN 1 THEN 0 ELSE 1 END WHERE id=?1",
+            params![id],
+        )?;
+        if changed == 0 {
+            return Err(anyhow!("工作区不存在"));
+        }
+        self.workspace_get(id)?.ok_or_else(|| anyhow!("工作区不存在"))
+    }
+
+    pub fn workspace_toggle_archived(&self, id: i64) -> Result<WorkspaceRow> {
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE workspaces SET archived = CASE archived WHEN 1 THEN 0 ELSE 1 END WHERE id=?1",
+            params![id],
+        )?;
+        if changed == 0 {
+            return Err(anyhow!("工作区不存在"));
+        }
+        self.workspace_get(id)?.ok_or_else(|| anyhow!("工作区不存在"))
+    }
+
+    pub fn workspace_set_default_tool(&self, workspace_id: i64, tool_id: Option<i64>) -> Result<WorkspaceRow> {
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE workspaces SET default_tool_id=?1 WHERE id=?2",
+            params![tool_id, workspace_id],
+        )?;
+        if changed == 0 {
+            return Err(anyhow!("工作区不存在"));
+        }
+        self.workspace_get(workspace_id)?.ok_or_else(|| anyhow!("工作区不存在"))
+    }
+
     pub fn workspace_delete(&self, id: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM session_workspaces WHERE workspace_id=?1", params![id])?;
+        conn.execute("DELETE FROM workspace_launch_history WHERE workspace_id=?1", params![id])?;
+        conn.execute("DELETE FROM workspace_cli_sessions WHERE workspace_id=?1", params![id])?;
         conn.execute("DELETE FROM workspaces WHERE id=?1", params![id])?;
         Ok(())
     }
@@ -3278,6 +3504,285 @@ impl Db {
     pub fn workspace_touch(&self, id: i64) -> Result<()> {
         self.conn.lock().unwrap().execute("UPDATE workspaces SET last_used_at=?1 WHERE id=?2", params![now_str(), id])?;
         Ok(())
+    }
+
+    /// 从外部工具（如 CLI Manager）导入或补全单个工作区：已存在时保留原 data_json，仅补全分组/收藏/归档/默认工具/最近时间。
+    /// 返回 (WorkspaceRow, 是否为新建)。
+    pub fn workspace_import_upsert(
+        &self,
+        name: &str,
+        root: &str,
+        favorite: bool,
+        group_name: &str,
+        archived: bool,
+        default_tool_id: Option<i64>,
+        last_used_at: Option<&str>,
+        created_at: Option<&str>,
+    ) -> Result<(WorkspaceRow, bool)> {
+        let trimmed_name = name.trim();
+        let trimmed_root = root.trim();
+        let trimmed_group = group_name.trim();
+        let existing = if !trimmed_root.is_empty() {
+            self.workspace_by_root(trimmed_root)?
+        } else {
+            None
+        }
+        .or_else(|| self.workspace_by_name(trimmed_name).ok().flatten());
+
+        if let Some(ex) = existing {
+            let next_fav = ex.favorite || favorite;
+            let next_group = if !trimmed_group.is_empty() {
+                trimmed_group.to_string()
+            } else {
+                ex.group_name.clone()
+            };
+            let next_arch = ex.archived || archived;
+            let next_tool = ex.default_tool_id.or(default_tool_id);
+            let next_last = match (&ex.last_used_at, last_used_at) {
+                (None, Some(v)) if !v.trim().is_empty() => Some(v.to_string()),
+                (Some(cur), Some(v)) if !v.trim().is_empty() && v > cur.as_str() => Some(v.to_string()),
+                (cur, _) => cur.clone(),
+            };
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE workspaces SET favorite=?1, group_name=?2, archived=?3, default_tool_id=?4, last_used_at=?5 WHERE id=?6",
+                params![
+                    if next_fav { 1 } else { 0 },
+                    next_group,
+                    if next_arch { 1 } else { 0 },
+                    next_tool,
+                    next_last,
+                    ex.id
+                ],
+            )?;
+            drop(conn);
+            let updated = self.workspace_get(ex.id)?.ok_or_else(|| anyhow!("工作区更新失败"))?;
+            return Ok((updated, false));
+        }
+
+        let base = if trimmed_name.is_empty() { "workspace" } else { trimmed_name };
+        let mut final_name = base.to_string();
+        let mut suffix = 2u32;
+        while self.workspace_by_name(&final_name)?.is_some() {
+            final_name = format!("{base} ({suffix})");
+            suffix += 1;
+        }
+        let now = now_str();
+        let created = created_at
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&now);
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO workspaces(name, root, data_json, last_used_at, created_at, updated_at, favorite, group_name, archived, default_tool_id)
+             VALUES(?1, ?2, '{}', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                final_name,
+                trimmed_root,
+                last_used_at.filter(|s| !s.trim().is_empty()),
+                created,
+                now,
+                if favorite { 1 } else { 0 },
+                trimmed_group,
+                if archived { 1 } else { 0 },
+                default_tool_id,
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        drop(conn);
+        let inserted = self.workspace_get(id)?.ok_or_else(|| anyhow!("工作区插入失败"))?;
+        Ok((inserted, true))
+    }
+
+    // ---------- workspace CLI tools / history / sessions ----------
+
+    pub fn cli_tool_list(&self) -> Result<Vec<CliToolRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, name, command, enabled FROM workspace_cli_tools ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(CliToolRow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                command: r.get(2)?,
+                enabled: r.get::<_, i64>(3)? != 0,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn cli_tool_get(&self, id: i64) -> Result<Option<CliToolRow>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name, command, enabled FROM workspace_cli_tools WHERE id=?1",
+            params![id],
+            |r| {
+                Ok(CliToolRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    command: r.get(2)?,
+                    enabled: r.get::<_, i64>(3)? != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn cli_tool_save(&self, id: i64, name: &str, command: &str, enabled: bool) -> Result<CliToolRow> {
+        let name = name.trim();
+        let command = command.trim();
+        if name.is_empty() {
+            return Err(anyhow!("工具名称不能为空"));
+        }
+        if command.is_empty() {
+            return Err(anyhow!("启动命令不能为空"));
+        }
+        let conn = self.conn.lock().unwrap();
+        let saved_id = if id == 0 {
+            conn.execute(
+                "INSERT INTO workspace_cli_tools(name, command, enabled) VALUES(?1, ?2, ?3)",
+                params![name, command, if enabled { 1 } else { 0 }],
+            )
+            .map_err(|e| anyhow!("保存工具失败（名称可能重复）: {e}"))?;
+            conn.last_insert_rowid()
+        } else {
+            let changed = conn
+                .execute(
+                    "UPDATE workspace_cli_tools SET name=?1, command=?2, enabled=?3 WHERE id=?4",
+                    params![name, command, if enabled { 1 } else { 0 }, id],
+                )
+                .map_err(|e| anyhow!("更新工具失败（名称可能重复）: {e}"))?;
+            if changed == 0 {
+                return Err(anyhow!("工具不存在"));
+            }
+            id
+        };
+        drop(conn);
+        self.cli_tool_get(saved_id)?.ok_or_else(|| anyhow!("工具保存失败"))
+    }
+
+    pub fn cli_tool_delete(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE workspaces SET default_tool_id=NULL WHERE default_tool_id=?1", params![id])?;
+        conn.execute("DELETE FROM workspace_launch_history WHERE tool_id=?1", params![id])?;
+        conn.execute("DELETE FROM workspace_cli_sessions WHERE tool_id=?1", params![id])?;
+        let changed = conn.execute("DELETE FROM workspace_cli_tools WHERE id=?1", params![id])?;
+        if changed == 0 {
+            return Err(anyhow!("工具不存在"));
+        }
+        Ok(())
+    }
+
+    pub fn cli_tool_seed_builtins(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        for (name, command) in BUILTIN_WORKSPACE_CLI_TOOLS {
+            conn.execute(
+                "INSERT INTO workspace_cli_tools(name, command, enabled) VALUES(?1, ?2, 1)
+                 ON CONFLICT(name) DO NOTHING",
+                params![name, command],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn cli_launch_history_add(
+        &self,
+        workspace_id: i64,
+        tool_id: i64,
+        command: &str,
+        proxy_enabled: bool,
+        proxy_url: Option<&str>,
+    ) -> Result<()> {
+        let now = now_str();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO workspace_launch_history(workspace_id, tool_id, command, launched_at, proxy_enabled, proxy_url)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![workspace_id, tool_id, command, now, if proxy_enabled { 1 } else { 0 }, proxy_url],
+        )?;
+        conn.execute(
+            "UPDATE workspaces SET last_used_at=?1 WHERE id=?2",
+            params![now, workspace_id],
+        )?;
+        conn.execute(
+            "DELETE FROM workspace_launch_history
+             WHERE id NOT IN (SELECT id FROM workspace_launch_history ORDER BY launched_at DESC, id DESC LIMIT 200)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn cli_launch_history_list(&self, limit: usize) -> Result<Vec<CliLaunchRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT h.id, h.workspace_id, w.name, w.root, h.tool_id, t.name, h.command, h.launched_at, h.proxy_enabled, h.proxy_url
+             FROM workspace_launch_history h
+             JOIN workspaces w ON w.id = h.workspace_id
+             JOIN workspace_cli_tools t ON t.id = h.tool_id
+             ORDER BY h.launched_at DESC, h.id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(CliLaunchRecord {
+                id: r.get(0)?,
+                workspace_id: r.get(1)?,
+                workspace_name: r.get(2)?,
+                workspace_path: r.get(3)?,
+                tool_id: r.get(4)?,
+                tool_name: r.get(5)?,
+                command: r.get(6)?,
+                launched_at: r.get(7)?,
+                proxy_enabled: r.get::<_, i64>(8)? != 0,
+                proxy_url: r.get(9)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    pub fn cli_session_upsert(
+        &self,
+        workspace_id: i64,
+        tool_id: i64,
+        title: &str,
+        source_path: &str,
+        updated_at: &str,
+        matched_by: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO workspace_cli_sessions(workspace_id, tool_id, title, source_path, updated_at, matched_by)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(workspace_id, tool_id, source_path)
+             DO UPDATE SET title=excluded.title, updated_at=excluded.updated_at, matched_by=excluded.matched_by",
+            params![workspace_id, tool_id, title, source_path, updated_at, matched_by],
+        )?;
+        Ok(())
+    }
+
+    pub fn cli_sessions_list(&self, limit: usize) -> Result<Vec<CliSessionRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.workspace_id, w.name, s.tool_id, t.name, s.title, s.source_path, s.updated_at, s.matched_by
+             FROM workspace_cli_sessions s
+             JOIN workspaces w ON w.id = s.workspace_id
+             JOIN workspace_cli_tools t ON t.id = s.tool_id
+             ORDER BY s.updated_at DESC, s.id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(CliSessionRecord {
+                id: r.get(0)?,
+                workspace_id: r.get(1)?,
+                workspace_name: r.get(2)?,
+                tool_id: r.get(3)?,
+                tool_name: r.get(4)?,
+                title: r.get(5)?,
+                source_path: r.get(6)?,
+                updated_at: r.get(7)?,
+                matched_by: r.get(8)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
     pub fn session_workspace(&self, session_id: i64) -> Result<Option<i64>> {
@@ -3747,6 +4252,68 @@ mod workspace_store_tests {
         assert_eq!(db.session_workspace(7).unwrap(), Some(ws.id));
         db.workspace_delete(ws.id).unwrap();
         assert_eq!(db.session_workspace(7).unwrap(), None);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn workspace_cli_org_tools_history_and_sessions() {
+        let path = std::env::temp_dir().join(format!("shiguang-ws-cli-{}.db", uuid::Uuid::new_v4()));
+        let db = Db::new(&path).unwrap();
+
+        // Builtin tools seeded on first init
+        let tools = db.cli_tool_list().unwrap();
+        assert!(tools.len() >= 10);
+        let codex = tools.iter().find(|t| t.name == "codex").unwrap();
+
+        // Create workspace & update org metadata
+        let ws = db
+            .workspace_save(0, "测试项目", "D:/openspace/demo", &serde_json::json!({}))
+            .unwrap();
+        let ws = db
+            .workspace_update_org(ws.id, Some("公司项目"), Some(Some(codex.id)))
+            .unwrap();
+        assert_eq!(ws.group_name, "公司项目");
+        assert_eq!(ws.default_tool_id, Some(codex.id));
+
+        // Toggle favorite & archived
+        let ws = db.workspace_toggle_favorite(ws.id).unwrap();
+        assert!(ws.favorite);
+        let ws = db.workspace_toggle_archived(ws.id).unwrap();
+        assert!(ws.archived);
+
+        // Save keeps org metadata intact
+        let ws = db
+            .workspace_save(ws.id, "测试项目", "D:/openspace/demo", &serde_json::json!({"summary":"hi"}))
+            .unwrap();
+        assert!(ws.favorite);
+        assert!(ws.archived);
+        assert_eq!(ws.group_name, "公司项目");
+        assert_eq!(ws.default_tool_id, Some(codex.id));
+
+        // Launch history & session index
+        db.cli_launch_history_add(ws.id, codex.id, "codex", true, Some("http://127.0.0.1:7890"))
+            .unwrap();
+        let hist = db.cli_launch_history_list(10).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert!(hist[0].proxy_enabled);
+        assert_eq!(hist[0].proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
+
+        db.cli_session_upsert(ws.id, codex.id, "rollout.jsonl", "C:/Users/u/.codex/rollout.jsonl", "2026-12-30T00:00:00Z", "workspace_path")
+            .unwrap();
+        let sess = db.cli_sessions_list(10).unwrap();
+        assert_eq!(sess.len(), 1);
+        assert_eq!(sess[0].title, "rollout.jsonl");
+
+        // Deleting tool clears workspace.default_tool_id and cleans related records
+        db.cli_tool_delete(codex.id).unwrap();
+        let ws_after = db.workspace_get(ws.id).unwrap().unwrap();
+        assert_eq!(ws_after.default_tool_id, None);
+        assert!(db.cli_launch_history_list(10).unwrap().is_empty());
+        assert!(db.cli_sessions_list(10).unwrap().is_empty());
+
         drop(db);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));

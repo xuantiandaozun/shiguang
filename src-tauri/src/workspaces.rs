@@ -198,12 +198,15 @@ pub fn list(ws: &WorkspaceRow, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 在用户消息里按名称/别名找工作区：取最长命中；两个工作区并列最长时视为歧义。
+/// 在用户消息里按名称/别名找工作区：取最长命中；两个工作区并列最长时视为歧义。已归档工作区不参与自动匹配。
 pub fn match_in_text(workspaces: &[WorkspaceRow], message: &str) -> Option<i64> {
     let haystack = message.to_lowercase();
     let mut best: Option<(usize, i64)> = None;
     let mut tie = false;
     for ws in workspaces {
+        if ws.archived {
+            continue;
+        }
         let mut needles = list(ws, "aliases");
         needles.push(ws.name.clone());
         let longest = needles
@@ -225,12 +228,12 @@ pub fn match_in_text(workspaces: &[WorkspaceRow], message: &str) -> Option<i64> 
     if tie { None } else { best.map(|(_, id)| id) }
 }
 
-/// 工作区目录：按 id 排序保持稳定，作为独立 system 消息不破坏前缀缓存。
+/// 工作区目录：按 id 排序保持稳定，作为独立 system 消息不破坏前缀缓存。跳过已归档工作区。
 pub fn catalog_block(workspaces: &[WorkspaceRow]) -> Option<String> {
-    if workspaces.is_empty() {
+    let mut sorted: Vec<&WorkspaceRow> = workspaces.iter().filter(|w| !w.archived).collect();
+    if sorted.is_empty() {
         return None;
     }
-    let mut sorted: Vec<&WorkspaceRow> = workspaces.iter().collect();
     sorted.sort_by_key(|w| w.id);
     let mut out = String::from("<workspaces>\n用户登记的工作区（固定项目）。提到名称或别名时就是指它；本轮已绑定的工作区会在末尾给出摘要，需要 git 状态和项目说明时调用 workspace_open。\n");
     for ws in sorted {
@@ -476,6 +479,10 @@ mod tests {
             last_used_at: None,
             created_at: String::new(),
             updated_at: String::new(),
+            favorite: false,
+            group_name: String::new(),
+            archived: false,
+            default_tool_id: None,
         }
     }
 
@@ -520,7 +527,19 @@ pub const TOOL_NAMES: &[&str] = &["workspace_list", "workspace_open", "workspace
 
 fn preview(name: &str, root: &str, data: &Value, appended: &[String]) -> String {
     let mut lines = vec![format!("名称：{name}"), format!("根目录：{root}")];
-    let stub = WorkspaceRow { id: 0, name: name.into(), root: root.into(), data: data.clone(), last_used_at: None, created_at: String::new(), updated_at: String::new() };
+    let stub = WorkspaceRow {
+        id: 0,
+        name: name.into(),
+        root: root.into(),
+        data: data.clone(),
+        last_used_at: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+        favorite: false,
+        group_name: String::new(),
+        archived: false,
+        default_tool_id: None,
+    };
     for (label, key) in [("别名", "aliases"), ("验证命令", "verify_commands"), ("链接", "links")] {
         let items = list(&stub, key);
         if !items.is_empty() {
@@ -548,6 +567,8 @@ fn summary_json(ws: &WorkspaceRow, current: Option<i64>) -> Value {
         "id": ws.id, "name": ws.name, "root": ws.root,
         "aliases": list(ws, "aliases"), "summary": text(ws, "summary"),
         "default_agent": text(ws, "default_agent"),
+        "favorite": ws.favorite, "group_name": ws.group_name, "archived": ws.archived,
+        "default_tool_id": ws.default_tool_id,
         "current": current == Some(ws.id), "last_used_at": ws.last_used_at,
     })
 }

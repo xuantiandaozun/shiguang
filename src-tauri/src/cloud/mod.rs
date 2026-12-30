@@ -6,6 +6,8 @@
 //! - 外部 CLI 跨端同步安装与凭据同步
 //! - 双端定时任务区分调度（server 7x24 vs local_device 本机绑定）
 
+pub mod cli_login_ai;
+pub mod cli_skills;
 pub mod cli_sync;
 pub mod delegation;
 pub mod deploy;
@@ -503,6 +505,9 @@ pub fn switch_to_local_mode(app: &AppHandle, clear_token: bool) -> Result<CloudS
     if clear_token {
         state.db.set_setting("cloud_device_token", "")?;
     }
+    // 切回单机本地模式时，自动无损还原曾被云化的外部 Skill（从 .cloud-backup 恢复）
+    let _ = cli_skills::restore_local_cli_skills(app, None);
+    cli_login_ai::stop_all_callback_forwards();
     state.cloud.restart_runtime(app);
     Ok(state.cloud.snapshot(&state.db))
 }
@@ -864,25 +869,20 @@ pub async fn cloud_relay_create_client_download_link(
     ttl_hours: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     let relay = DeviceRelayClient::from_app(&app)?;
-    let mut data = relay
+    if !relay.base.starts_with("https://") {
+        return Err("请先在主端将服务地址切换为 HTTPS，再生成接入链接".into());
+    }
+    let data = relay
         .request(
             "client-download-link",
-            Some(serde_json::json!({ "ttl_hours": ttl_hours.unwrap_or(24) })),
+            Some(serde_json::json!({ "ttl_hours": ttl_hours.unwrap_or(24), "invite": true })),
         )
         .await?;
-    let need_fallback = data
-        .get("url")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none();
-    if need_fallback {
-        if let Some(path) = data.get("path").and_then(|v| v.as_str()) {
-            let full = format!("{}{}", relay.base, path);
-            if let Some(obj) = data.as_object_mut() {
-                obj.insert("url".into(), serde_json::Value::String(full));
-            }
-        }
+    if data.get("invite").and_then(|v| v.as_bool()) != Some(true) {
+        return Err("请先升级服务端和设备端安装包，再生成专用下载链接".into());
+    }
+    if !data.get("url").and_then(|v| v.as_str()).is_some_and(|url| url.starts_with("https://")) {
+        return Err("请检查服务端的 HTTPS 公网地址配置".into());
     }
     Ok(data)
 }
@@ -1184,6 +1184,139 @@ pub async fn cloud_probe_cli(app: AppHandle, tool_id: String) -> Result<cli_sync
     cli_sync::probe_both(&app, &tool_id)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cloud_exec_server_cli(
+    app: AppHandle,
+    tool_id: String,
+    command: String,
+    account: Option<String>,
+    timeout_secs: Option<u64>,
+) -> Result<CliExecResponse, String> {
+    cli_sync::exec_on_server(&app, &tool_id, &command, account.as_deref(), timeout_secs)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cloud_upsert_cli_account(
+    app: AppHandle,
+    tool_id: String,
+    id: Option<String>,
+    label: String,
+    set_default: Option<bool>,
+) -> Result<CliAccountProfile, String> {
+    cli_sync::upsert_server_account(
+        &app,
+        &tool_id,
+        CliAccountUpsertRequest {
+            id,
+            label,
+            set_default: set_default.unwrap_or(false),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cloud_set_default_cli_account(
+    app: AppHandle,
+    tool_id: String,
+    account_id: String,
+) -> Result<(), String> {
+    cli_sync::set_default_server_account(&app, &tool_id, &account_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cloud_delete_cli_account(
+    app: AppHandle,
+    tool_id: String,
+    account_id: String,
+) -> Result<(), String> {
+    cli_sync::delete_server_account(&app, &tool_id, &account_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cloud_probe_cli_account(
+    app: AppHandle,
+    tool_id: String,
+    account_id: String,
+) -> Result<CliAccountProfile, String> {
+    cli_sync::probe_server_account(&app, &tool_id, &account_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cloud_uninstall_local_cli(
+    app: AppHandle,
+    tool_id: String,
+    remove_binary: Option<bool>,
+    remove_credentials: Option<bool>,
+    force: Option<bool>,
+) -> Result<CliUninstallResult, String> {
+    cli_sync::uninstall_local_cli(
+        &app,
+        &tool_id,
+        remove_binary.unwrap_or(true),
+        remove_credentials.unwrap_or(true),
+        force.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn cloud_set_cli_keep_local(
+    app: AppHandle,
+    tool_id: String,
+    keep: bool,
+) -> Result<(), String> {
+    cli_sync::set_keep_local(&app, &tool_id, keep).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn cloud_sync_cli_skills(
+    app: AppHandle,
+    tool_id: String,
+) -> Result<CliSkillSyncResult, String> {
+    cli_sync::sync_skills_for_tool(&app, &tool_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn cloud_restore_local_cli_skills(
+    app: AppHandle,
+    tool_id: Option<String>,
+) -> Result<CliSkillSyncResult, String> {
+    cli_skills::restore_local_cli_skills(&app, tool_id.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cloud_cli_login_chat_step(
+    app: AppHandle,
+    req: cli_login_ai::CliLoginChatStepRequest,
+) -> Result<cli_login_ai::CliLoginChatStepResponse, String> {
+    cli_login_ai::run_login_chat_step(&app, req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cloud_cli_login_stop(
+    app: AppHandle,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        let _ = cli_sync::stop_server_login_session(&app, &sid).await;
+    }
+    cli_login_ai::stop_all_callback_forwards();
+    Ok(())
 }
 
 #[tauri::command]

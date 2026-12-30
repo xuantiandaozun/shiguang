@@ -238,6 +238,38 @@ async fn dispatch(app: &AppHandle, r: &Value) -> anyhow::Result<Value> {
             let cancel = tokio_util::sync::CancellationToken::new();
             return crate::llm::tools::execute_skill_program(app, &args, &cancel, 0).await;
         }
+        "run_cloud_cli" => {
+            let args = r.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            anyhow::ensure!(args.is_object(), "工具参数必须是对象");
+            let tool_id = args
+                .get("tool_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+                .ok_or_else(|| anyhow::anyhow!("缺少有效的 tool_id"))?;
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("缺少 command"))?;
+            let account = args.get("account").and_then(Value::as_str);
+            let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64);
+            let res = crate::cloud::cli_sync::exec_on_server(
+                app,
+                tool_id,
+                command,
+                account,
+                timeout_secs,
+            )
+            .await?;
+            return Ok(serde_json::to_value(res)?);
+        }
         _ => {}
     }
     let id = r.get("id").and_then(Value::as_str).unwrap_or("");

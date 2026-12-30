@@ -77,6 +77,13 @@ body:not([data-window="terminal"]) textarea.chat-input:focus-visible { outline: 
 .server-card:hover { border-color: #dfa658; box-shadow: 0 8px 22px -14px rgba(15, 23, 42, 0.24); }
 .server-card.is-selected { border-color: #c97a16; background: #fffbf4; box-shadow: 0 0 0 1px rgba(201, 122, 22, 0.28); }
 .server-card.is-connected { border-left: 3px solid #10b981; }
+.ws-card { background: #ffffff; border: 1px solid #e2e6ec; transition: border-color 130ms, box-shadow 130ms, background-color 130ms; }
+.ws-card:hover { border-color: #dfa658; box-shadow: 0 10px 24px -16px rgba(15, 23, 42, 0.22); }
+.ws-card.is-selected { border-color: #c97a16; background: #fffbf4; box-shadow: 0 0 0 1px rgba(201, 122, 22, 0.26); }
+.ws-card.is-archived { opacity: 0.82; background: #fafbfc; }
+.ws-chip { border: 1px solid #e2e6ec; background: #ffffff; color: #475569; transition: all 120ms; }
+.ws-chip:hover { border-color: #dfa658; background: #fff8ee; color: #7c3f12; }
+.ws-chip.is-active { border-color: #c97a16; background: #fff3df; color: #8c4711; font-weight: 600; }
 .server-list-row.is-selected { background-color: #fff3df; }
 .server-list-row.is-selected > td:first-child { box-shadow: inset 3px 0 #bc5228; }
 .server-group-btn { transition: background-color 120ms, color 120ms; }

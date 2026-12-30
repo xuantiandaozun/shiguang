@@ -444,6 +444,18 @@ extern "system" {
     fn RegCloseKey(h_key: isize) -> u32;
 }
 
+// Preserve the signed bytes. Browsers may append a duplicate counter before .exe.
+fn download_invitation() -> Option<String> {
+    let path = std::env::current_exe().ok()?;
+    let stem = path.file_stem()?.to_str()?;
+    let raw = stem.strip_prefix("shiguang-device-sgjoin_")?;
+    let code = raw.get(..64)?;
+    if !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("sgjoin_{code}"))
+}
+
 pub fn show(runtime: Handle, autostart: bool) -> Result<()> {
     let Some(_singleton) = acquire_single_instance(autostart) else {
         return Ok(());
@@ -451,6 +463,8 @@ pub fn show(runtime: Handle, autostart: bool) -> Result<()> {
 
     let mode = super::build_mode();
     let is_embedded = mode == DeviceBuildMode::Embedded;
+    let invite = download_invitation();
+    let invited = invite.is_some();
     let has_bundled_token = super::bundled_bootstrap_token().is_some();
 
     nwg::init()?;
@@ -463,7 +477,7 @@ pub fn show(runtime: Handle, autostart: bool) -> Result<()> {
 
     let win_height = if is_embedded {
         236
-    } else if has_bundled_token {
+    } else if has_bundled_token || invited {
         276
     } else {
         316
@@ -501,7 +515,9 @@ pub fn show(runtime: Handle, autostart: bool) -> Result<()> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let last_server = if is_embedded {
+    let last_server = if invited {
+        super::bundled_server_url().filter(|url| url.starts_with("https://")).unwrap_or_default().to_owned()
+    } else if is_embedded {
         super::bundled_server_url()
             .map(str::to_string)
             .or(saved_server)
@@ -519,9 +535,10 @@ pub fn show(runtime: Handle, autostart: bool) -> Result<()> {
         .or_else(|| std::env::var("COMPUTERNAME").ok())
         .unwrap_or_else(|| "目标设备".into());
 
-    let autostart_enabled = load_autostart_pref(autostart_pref.as_deref());
-    let autostart_sync_err = set_windows_autostart(autostart_enabled).err();
-    if autostart_sync_err.is_none() {
+    let first_invite = invited && !super::has_saved_token(&last_server);
+    let autostart_enabled = !first_invite && load_autostart_pref(autostart_pref.as_deref());
+    let autostart_sync_err = if first_invite { None } else { set_windows_autostart(autostart_enabled).err() };
+    if !first_invite && autostart_sync_err.is_none() {
         save_autostart_pref(autostart_pref.as_deref(), autostart_enabled);
     }
 
@@ -555,6 +572,7 @@ pub fn show(runtime: Handle, autostart: bool) -> Result<()> {
     if !is_embedded {
         _server_label = Some(label("服务地址", y + 2)?);
         server_input = Some(input(&last_server, y, false, 344)?);
+        if invited { server_input.as_ref().unwrap().set_readonly(true); }
         y += 40;
     }
 
@@ -571,7 +589,7 @@ pub fn show(runtime: Handle, autostart: bool) -> Result<()> {
 
     let mut _key_label = None;
     let mut key_input = None;
-    if !is_embedded && !has_bundled_token {
+    if !is_embedded && !has_bundled_token && !invited {
         _key_label = Some(label("首次接入凭证", y + 2)?);
         key_input = Some(input("", y, true, 344)?);
         y += 40;
@@ -608,7 +626,11 @@ pub fn show(runtime: Handle, autostart: bool) -> Result<()> {
         .build(&mut to_tray)?;
     y += 48;
 
-    let initial_msg = if let Some(err) = autostart_sync_err {
+    let initial_msg = if invited && last_server.is_empty() {
+        "此安装包未配置 HTTPS 服务地址，请联系管理员重新打包。".to_string()
+    } else if first_invite {
+        "确认后，主端可读写本机文件、执行命令并传输文件。仅在信任该服务端时允许访问。".to_string()
+    } else if let Some(err) = autostart_sync_err {
         format!("未连接 · 开机自启设置失败：{err}")
     } else {
         "未连接 · 不允许远程访问".to_string()
@@ -646,7 +668,7 @@ pub fn show(runtime: Handle, autostart: bool) -> Result<()> {
     let notifier = notice.sender();
 
     // Auto-connect immediately on startup if we have URL, name, and saved/bundled/env credential.
-    let can_autoconnect = !last_server.is_empty()
+    let can_autoconnect = !first_invite && !last_server.is_empty()
         && !last_name.is_empty()
         && (super::has_saved_token(&last_server)
             || has_bundled_token
@@ -868,7 +890,16 @@ pub fn show(runtime: Handle, autostart: bool) -> Result<()> {
                     });
                     return;
                 }
-                let mut secret = key_input.as_ref().map(|k| k.text()).unwrap_or_default();
+                if invited && !super::has_saved_token(&url) {
+                    let prompt = format!("允许 {url} 的主端远程管理本机「{device_name}」？\n\n主端可以读取、修改和删除文件，传输文件并执行命令。可在拾光设备端停止访问。仅在信任管理方时选择是。");
+                    let choice = nwg::modal_message(window_handle, &nwg::MessageParams {
+                        title: "确认允许远程管理", content: &prompt,
+                        buttons: nwg::MessageButtons::YesNo, icons: nwg::MessageIcons::Warning,
+                    });
+                    if !matches!(choice, nwg::MessageChoice::Yes) { return; }
+                    save_autostart_pref(autostart_pref.as_deref(), autostart_box.check_state() == nwg::CheckBoxState::Checked);
+                }
+                let mut secret = invite.clone().or_else(|| key_input.as_ref().map(|k| k.text())).unwrap_or_default();
                 if secret.trim().is_empty() {
                     secret = std::env::var("SHIGUANG_BOOTSTRAP_TOKEN")
                         .ok()

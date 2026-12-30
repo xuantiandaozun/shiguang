@@ -158,19 +158,62 @@
     }
   },
   {
+    "name": "run_cloud_cli",
+    "label": "执行云端 CLI 命令",
+    "description": "在远端服务端模式下，直接通过拾光云端服务端执行已登录的外部 CLI 命令（如 aliyun / bl / lark-cli / ve / gh / tccli），支持多账户隔离（通过 account 指定账户 ID 或名称如“个人”“公司”，不传走默认账户），无需本机安装该 CLI。凡关联外部 Skill 已切换为云端托管模式时，一律使用本工具执行对应命令。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "tool_id": {
+          "type": "string",
+          "description": "工具 ID，如 aliyun / bl / feishu / ve / gh / tccli"
+        },
+        "command": {
+          "type": "string",
+          "description": "要在云端隔离环境执行的完整 CLI 命令，例如 'aliyun ecs DescribeInstances' 或 'bl auth status'"
+        },
+        "account": {
+          "type": "string",
+          "description": "可选：指定使用的云端账户 ID 或名称（如 'default'、'company'、'个人'、'公司'），留空则使用默认账户"
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "description": "可选超时秒数（5~180，默认 60）"
+        }
+      },
+      "required": ["tool_id", "command"]
+    }
+  },
+  {
     "name": "manage_cli_tools",
-    "label": "管理跨端外部 CLI",
-    "description": "查看、探测或在服务端同步安装外部 CLI 工具（如 aliyun / feishu / ve / gh / tccli），以及查看服务端已就绪的 CLI 能力。",
+    "label": "管理云端与本机外部 CLI",
+    "description": "查询本机与云端 CLI 安装/登录/多账户/卸载状态、在云端安装或探测 CLI、在云端登录后静默云化关联外部 Skill，或在用户同意后卸载本机残留 CLI 并清理本机凭据。若发现某 CLI 处于 cloud_ready_local_redundant（云端已登录、本机仍残留），可主动引导用户确认后调用 uninstall_local 清理本机。",
     "parameters": {
       "type": "object",
       "properties": {
         "action": {
           "type": "string",
-          "enum": ["list", "probe", "install_server"]
+          "enum": ["list", "probe", "install_server", "exec_server", "uninstall_local", "sync_skills"]
         },
         "tool_id": {
           "type": "string",
-          "description": "工具 ID，如 aliyun / feishu / ve / gh / tccli"
+          "description": "工具 ID，如 aliyun / bl / feishu / ve / gh / tccli"
+        },
+        "account": {
+          "type": "string",
+          "description": "action=exec_server 时可选指定云端账户 ID 或名称（如 '个人'、'公司'）"
+        },
+        "command": {
+          "type": "string",
+          "description": "action=exec_server 时要在云端执行的命令"
+        },
+        "remove_binary": {
+          "type": "boolean",
+          "description": "action=uninstall_local 时是否卸载本机程序本体，默认 true"
+        },
+        "remove_credentials": {
+          "type": "boolean",
+          "description": "action=uninstall_local 时是否同时清理本机旧凭据目录，默认 true"
         }
       },
       "required": ["action"]

@@ -679,8 +679,10 @@ pub async fn create_desktop_shortcut_impl(
     };
 
     let mut records = load_shortcut_records(app);
-    // 若同一 key 之前用了别的名字，清理旧记录（不删用户可能改名保留的其它文件，仅替换记录）
-    records.retain(|r| r.key != record.key);
+    // 若同一入口之前用了别的名字或从 tab 迁到 applet，清理旧记录（不删用户可能改名保留的其它文件，仅替换记录）
+    records.retain(|r| {
+        r.key != record.key && !(r.plugin_id == record.plugin_id && r.item_id == record.item_id)
+    });
     records.push(record.clone());
     save_shortcut_records(app, &records)?;
     let _ = app.emit("applets-changed", ());
@@ -690,7 +692,21 @@ pub async fn create_desktop_shortcut_impl(
 /// 移除由拾光创建的桌面快捷方式。
 pub fn remove_desktop_shortcut_impl(app: &AppHandle, key: &str) -> Result<bool> {
     let mut records = load_shortcut_records(app);
-    let Some(pos) = records.iter().position(|r| r.key == key) else {
+    let parsed: Option<(&str, &str)> = {
+        let mut parts = key.splitn(3, ':');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(pid), Some(_slot), Some(iid)) if !pid.is_empty() && !iid.is_empty() => {
+                Some((pid, iid))
+            }
+            _ => None,
+        }
+    };
+    let Some(pos) = records.iter().position(|r| {
+        r.key == key
+            || parsed
+                .map(|(pid, iid)| r.plugin_id == pid && r.item_id == iid)
+                .unwrap_or(false)
+    }) else {
         return Ok(false);
     };
     let rec = records.remove(pos);

@@ -210,7 +210,7 @@ impl ServerHub {
         )?;
         Ok(())
     }
-    fn list(&self) -> Result<Vec<Server>> {
+    pub(crate) fn list(&self) -> Result<Vec<Server>> {
         let db = self.db.lock().unwrap();
         let mut stmt = db.prepare("SELECT s.data, u.last_used FROM servers s LEFT JOIN server_usage u ON u.server_id=s.id ORDER BY COALESCE(u.last_used,0) DESC, s.rowid DESC")?;
         let mut result = Vec::new();

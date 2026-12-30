@@ -80,12 +80,22 @@ deskHelper/
 - 服务端执行支持：`web_fetch`、`server_shell`（含同步 CLI `PATH` 与密钥 env 注入）、`load_skill` / `create_skill`、`ask_peer` / `report_checkpoint`；
 - 任务完成或到达检查点时经 WS 推送桌面端，通过 `chat_queue::post_event` 以【后台通知】回流原会话；本地离线则重连后自动补收。
 
-## 7. 外部 CLI 同步安装体系
+## 7. 外部 CLI 云管理与外部 Skill 自动云化体系
 
-- 内置首批高频配方：`aliyun`（阿里云 CLI）、`feishu`（飞书 CLI）、`ve`（火山引擎 CLI）、`gh`（GitHub CLI）、`tccli`（腾讯云 CLI）；
+- **核心原则（Single-Active）**：
+  - **单机本地模式（`local`）**：CLI 安装并运行于本机；
+  - **远端服务端模式（`server`）**：CLI 统一迁移至服务端隔离目录（`$SHIGUANG_DATA/tools`）安装并**在云端独立重新登录**（不再默认跨机拷贝易受系统密钥链/OAuth 轮换影响的本机凭据文件）。
+- 内置首批高频配方：`aliyun`（阿里云 CLI）、`bl`（阿里云百炼 CLI）、`feishu`（飞书 `lark-cli`）、`ve`（火山引擎 CLI）、`gh`（GitHub CLI）、`tccli`（腾讯云 CLI）；
 - 通用安装策略：`builtin_recipe` / `github_release` / `npm` / `uv_tool` / `custom_script`；
-- 服务端隔离目录：`$SHIGUANG_DATA/tools/bin`（执行时置入 `PATH` 最前）；
-- 凭据同步支持：环境变量（子进程级按需注入）+ 白名单配置文件映射（`chmod 600` 落盘）+ 交互式授权回显。
+- **AI 驱动的云端登录 + 浏览器授权弹窗**：
+  - 外部 CLI 管理页极简呈现三态（服务端安装 / 云端登录 / 本机卸载）与关联外部 Skill；
+  - 点击「云端登录」弹出专属 AI 登录聊天框，由 AI 通过服务端 PTY 交互式登录会话（`/api/v1/cli/tools/:id/login/start` 等）完成安装、引导登录与验真；
+  - 遇到浏览器 OAuth / 扫码 / 设备码授权时，拾光自动弹出「云端浏览器授权弹窗」（支持一键打开浏览器、复制设备码、二维码，以及针对 `localhost:<port>` 回调的临时 SSH 端口转发）。
+- **外部 Skill 自动静默云化与回退**：
+  - 服务端登录验真通过后，拾光自动静默扫描并改造关联的既有外部 Skill（无损备份原文至 `.cloud-backup/SKILL.md.local`，写入云端 CLI 路由区块将桌面端调用统一路由至轻量代理工具 `run_cloud_cli`，服务端路由至 `server_shell`），若无现成 Skill 则自动封装一个标准外部 Skill 并同步全端；
+  - 切回单机本地模式时自动无损还原受管外部 Skill。
+- **本机 CLI 引导卸载与凭据清理**：
+  - 云端登录验真通过后，UI 与 AI 主动提示可安全卸载本机 CLI（自动识别 `npm` / `winget` / `scoop` / `uv` / `pip` / 独立二进制路径）并清理白名单内的本机旧凭据目录。
 
 ## 8. 双端定时任务调度（`scheduled_jobs`）
 

@@ -8,7 +8,8 @@
     "tools.json"
   ],
   "core_tools": [
-    "manage_cloud_mode"
+    "manage_cloud_mode",
+    "run_cloud_cli"
   ],
   "categories": {
     "cloud": {
@@ -20,6 +21,7 @@
         "reply_server_task",
         "cancel_server_task",
         "deploy_shiguang_server",
+        "run_cloud_cli",
         "manage_cli_tools",
         "manage_scheduled_jobs"
       ]
@@ -33,12 +35,16 @@
         "icon": "server",
         "order": 52,
         "component": "builtin:CloudTab"
-      },
+      }
+    ],
+    "applets": [
       {
         "id": "device-management",
         "label": "设备管理",
+        "title": "设备管理",
         "icon": "files",
-        "order": 53,
+        "width": 1240,
+        "height": 780,
         "component": "builtin:DeviceManagementTab"
       }
     ],
@@ -49,7 +55,8 @@
       "reply_server_task": "回复服务端任务",
       "cancel_server_task": "取消服务端任务",
       "deploy_shiguang_server": "部署拾光服务端",
-      "manage_cli_tools": "管理跨端外部 CLI",
+      "run_cloud_cli": "执行云端 CLI 命令",
+      "manage_cli_tools": "管理云端与本机外部 CLI",
       "manage_scheduled_jobs": "管理双端定时任务"
     },
     "slash_commands": [

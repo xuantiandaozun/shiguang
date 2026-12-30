@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import QRCode from "qrcode";
 import {
+  CliAccountProfile,
   CliOverview,
+  CliToolSpec,
   CloudStatusSnapshot,
   DeployProbeResult,
   DeployServerResult,
@@ -13,6 +16,7 @@ import {
   ServerTaskDetail,
   ServerTaskSummary,
 } from "../lib/ipc";
+import CloudCliLoginModal from "./CloudCliLoginModal";
 
 type SubTab = "mode" | "deploy" | "tasks" | "cli" | "schedules";
 
@@ -59,8 +63,21 @@ export default function CloudTab() {
 
   // CLI Tools
   const [cliOverview, setCliOverview] = useState<CliOverview | null>(null);
-  const [editingCliId, setEditingCliId] = useState<string>("");
-  const [cliEnvDraft, setCliEnvDraft] = useState<Record<string, string>>({});
+  const [loginTarget, setLoginTarget] = useState<{
+    spec: CliToolSpec;
+    accountId: string;
+    accountLabel: string;
+  } | null>(null);
+  const [addAccountTool, setAddAccountTool] = useState<CliToolSpec | null>(null);
+  const [newAccountLabel, setNewAccountLabel] = useState("");
+  const [renameTarget, setRenameTarget] = useState<{
+    toolId: string;
+    account: CliAccountProfile;
+    label: string;
+  } | null>(null);
+  const [uninstallModalSpec, setUninstallModalSpec] = useState<CliToolSpec | null>(null);
+  const [uninstallRemoveBin, setUninstallRemoveBin] = useState(true);
+  const [uninstallRemoveCreds, setUninstallRemoveCreds] = useState(true);
   const [cliLog, setCliLog] = useState("");
 
   // Scheduled Jobs
@@ -243,15 +260,39 @@ export default function CloudTab() {
     }
   }
 
-  async function handleSaveCliSecrets(toolId: string) {
+  async function handleConfirmUninstallLocal() {
+    if (!uninstallModalSpec) return;
     setBusy(true);
     setNotice(null);
     try {
-      await ipc.cloudSyncCliSecrets(toolId, cliEnvDraft, true);
-      setEditingCliId("");
-      setCliEnvDraft({});
+      const res = await ipc.cloudUninstallLocalCli(
+        uninstallModalSpec.id,
+        uninstallRemoveBin,
+        uninstallRemoveCreds,
+        false
+      );
+      setUninstallModalSpec(null);
       await loadCli();
-      setNotice({ kind: "ok", text: `已捕获本地配置文件并加密同步 ${toolId} 凭据到服务端。` });
+      const parts: string[] = [];
+      if (uninstallRemoveBin) {
+        parts.push(res.binary_removed ? "本机程序已卸载" : "本机程序未完全自动卸载（请查看下方说明）");
+      }
+      if (uninstallRemoveCreds) {
+        parts.push(
+          res.credentials_removed.length > 0
+            ? `已清理 ${res.credentials_removed.length} 处本机凭据`
+            : "本机无残留凭据目录"
+        );
+      }
+      if (res.stderr.trim() || res.stdout.trim()) {
+        setCliLog(`${res.stdout}\n${res.stderr}`.trim());
+      } else {
+        setCliLog("");
+      }
+      setNotice({
+        kind: res.binary_removed || !uninstallRemoveBin ? "ok" : "err",
+        text: `${uninstallModalSpec.name}：${parts.join(" · ")}`,
+      });
     } catch (e: any) {
       setNotice({ kind: "err", text: String(e) });
     } finally {
@@ -259,15 +300,100 @@ export default function CloudTab() {
     }
   }
 
-  async function handleInstallServerCli(toolId: string) {
+  async function handleToggleKeepLocal(toolId: string, keep: boolean) {
     setBusy(true);
-    setCliLog(`正在服务端隔离目录安装 ${toolId}...`);
     try {
-      const res = await ipc.cloudInstallServerCli(toolId);
-      setCliLog(`${res.success ? "安装成功" : "安装未完全成功"}\n${res.stdout}\n${res.stderr}`.trim());
+      await ipc.cloudSetCliKeepLocal(toolId, keep);
       await loadCli();
     } catch (e: any) {
-      setCliLog(`安装失败：${String(e)}`);
+      setNotice({ kind: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleProbeCli(toolId: string) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await ipc.cloudProbeCli(toolId);
+      await loadCli();
+      if (res.skill_sync?.created_skills.length || res.skill_sync?.updated_skills.length) {
+        setNotice({ kind: "ok", text: res.skill_sync.message });
+      }
+    } catch (e: any) {
+      setNotice({ kind: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateAccountAndLogin() {
+    if (!addAccountTool || !newAccountLabel.trim()) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const acc = await ipc.cloudUpsertCliAccount(
+        addAccountTool.id,
+        newAccountLabel.trim(),
+        undefined,
+        false
+      );
+      const spec = addAccountTool;
+      setAddAccountTool(null);
+      setNewAccountLabel("");
+      await loadCli();
+      setLoginTarget({ spec, accountId: acc.id, accountLabel: acc.label });
+    } catch (e: any) {
+      setNotice({ kind: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRenameAccount() {
+    if (!renameTarget || !renameTarget.label.trim()) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      await ipc.cloudUpsertCliAccount(
+        renameTarget.toolId,
+        renameTarget.label.trim(),
+        renameTarget.account.id,
+        renameTarget.account.is_default
+      );
+      setRenameTarget(null);
+      await loadCli();
+    } catch (e: any) {
+      setNotice({ kind: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSetDefaultAccount(toolId: string, accountId: string) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await ipc.cloudSetDefaultCliAccount(toolId, accountId);
+      await loadCli();
+      setNotice({ kind: "ok", text: "已切换默认云端账户并同步关联外部 Skill。" });
+    } catch (e: any) {
+      setNotice({ kind: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteAccount(toolId: string, acc: CliAccountProfile) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await ipc.cloudDeleteCliAccount(toolId, acc.id);
+      await loadCli();
+      setNotice({ kind: "ok", text: `已删除云端账户「${acc.label}」及其隔离目录。` });
+    } catch (e: any) {
+      setNotice({ kind: "err", text: String(e) });
     } finally {
       setBusy(false);
     }
@@ -559,20 +685,25 @@ export default function CloudTab() {
             ["mode", "模式与同步"],
             ["deploy", "一键自部署"],
             ["tasks", "服务端委托"],
-            ["cli", "外部 CLI 同步"],
+            ["cli", "外部 CLI 管理"],
             ["schedules", "双端定时任务"],
           ] as [SubTab, string][]
         ).map(([k, label]) => (
           <button
             key={k}
             onClick={() => setSubTab(k)}
-            className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
               subTab === k
                 ? "bg-sky-600 text-white"
                 : "bg-slate-800 text-slate-300 hover:bg-slate-700"
             }`}
           >
-            {label}
+            <span>{label}</span>
+            {k === "cli" && isServer && (cliOverview?.pending_attention_count ?? 0) > 0 && (
+              <span className="rounded-full bg-amber-500/25 border border-amber-400/40 px-1.5 py-0 text-[10px] text-amber-200">
+                {cliOverview?.pending_attention_count}
+              </span>
+            )}
           </button>
         ))}
       </div>
@@ -945,94 +1076,341 @@ export default function CloudTab() {
         </div>
       )}
 
-      {/* 4. 外部 CLI 同步安装与凭据 */}
+      {/* 4. 外部 CLI 云管理（服务端安装 / 云端登录 / 本机卸载 + 外部 Skill 自动云化） */}
       {subTab === "cli" && (
         <div className="space-y-3">
+          <div className="rounded-xl border border-slate-700 bg-slate-800/60 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="space-y-0.5 text-slate-300">
+              <div className="font-medium text-slate-100">
+                {isServer
+                  ? "远端模式：CLI 统一在云端安装并独立登录"
+                  : "单机本地模式：CLI 直接在本机运行"}
+              </div>
+              <div className="text-slate-400">
+                {isServer
+                  ? "点击「云端登录」由 AI 在服务端安装并引导完成登录（含浏览器授权弹窗）；登录成功后会自动静默改造/封装外部 Skill 切换至云端交互，随后可一键卸载本机 CLI 并清理本地凭据。"
+                  : "切换到远端模式后，可逐个将本机已装 CLI 迁移到云端并卸载本机残留；切回单机模式时关联外部 Skill 会自动还原为本机模式。"}
+              </div>
+            </div>
+            <button
+              className={`${btnCls} bg-slate-700 hover:bg-slate-600 text-slate-100`}
+              disabled={busy}
+              onClick={() => void loadCli()}
+            >
+              刷新状态
+            </button>
+          </div>
+
           {cliLog && (
-            <pre className="rounded-xl border border-slate-700 bg-slate-950 p-3 text-xs text-slate-200 whitespace-pre-wrap">
+            <pre className="rounded-xl border border-slate-700 bg-slate-950 p-3 text-xs text-slate-200 whitespace-pre-wrap max-h-48 overflow-y-auto">
               {cliLog}
             </pre>
           )}
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {cliOverview?.specs.map((spec) => {
               const loc = cliOverview.local_statuses.find((s) => s.tool_id === spec.id);
               const srv = cliOverview.server_statuses.find((s) => s.tool_id === spec.id);
-              const syncedKeys = cliOverview.configured_secret_keys[spec.id] || [];
+              const accounts = cliOverview.server_accounts?.[spec.id] || [];
+              const loggedAccounts = accounts.filter((a) => a.auth_ok);
+              const defaultAcc = accounts.find((a) => a.is_default) || accounts[0];
+              const localInfo = cliOverview.local_installs?.[spec.id];
+              const mstate = cliOverview.migration_states?.[spec.id];
+              const skills = cliOverview.linked_skills?.[spec.id] || [];
+              const serverReady = Boolean(srv?.installed && (srv?.auth_ok || loggedAccounts.length > 0));
+              const hasLocalResidue = Boolean(
+                localInfo?.installed || (localInfo?.credential_paths?.length ?? 0) > 0
+              );
+
               return (
-                <div key={spec.id} className="rounded-xl border border-slate-700 bg-slate-800/50 p-4 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <strong className="text-sm">{spec.name}</strong>
-                    <span className="rounded-full bg-slate-700 px-2 py-0.5 text-[11px] text-slate-300">
-                      {spec.install_strategy}
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-400">{spec.description}</p>
-                  <div className="text-xs space-y-1 pt-1">
+                <div
+                  key={spec.id}
+                  className={`rounded-xl border p-4 space-y-2.5 transition ${
+                    mstate === "cloud_ready_local_redundant"
+                      ? "border-amber-500/45 bg-amber-500/5"
+                      : mstate === "cloud_only"
+                      ? "border-emerald-500/35 bg-emerald-500/5"
+                      : "border-slate-700 bg-slate-800/50"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
                     <div>
-                      本机：
-                      <span className={loc?.installed ? "text-emerald-300" : "text-slate-400"}>
-                        {loc?.installed ? `已安装 (${loc.version || "ok"})` : "未安装"}
-                      </span>
+                      <strong className="text-sm text-slate-100">{spec.name}</strong>
+                      <p className="text-xs text-slate-400 mt-0.5">{spec.description}</p>
                     </div>
-                    <div>
-                      服务端：
-                      <span className={srv?.installed && srv?.auth_ok ? "text-emerald-300" : srv?.installed ? "text-amber-300" : "text-slate-400"}>
-                        {srv?.installed ? `${srv.auth_ok ? "已就绪" : "已装待鉴权"} (${srv.version || srv.message})` : "未安装 / 未探测"}
+                    {isServer && (
+                      <span
+                        className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                          mstate === "cloud_only"
+                            ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
+                            : mstate === "cloud_ready_local_redundant"
+                            ? "bg-amber-500/20 text-amber-200 border border-amber-500/35"
+                            : mstate === "cloud_and_local_kept"
+                            ? "bg-sky-500/20 text-sky-200 border border-sky-500/30"
+                            : mstate === "pending_migration" || mstate === "awaiting_cloud_login"
+                            ? "bg-sky-500/15 text-sky-300"
+                            : "bg-slate-700 text-slate-300"
+                        }`}
+                      >
+                        {mstate === "cloud_only"
+                          ? "云端托管中"
+                          : mstate === "cloud_ready_local_redundant"
+                          ? "可卸载本机"
+                          : mstate === "cloud_and_local_kept"
+                          ? "云端就绪·保留本机"
+                          : mstate === "pending_migration"
+                          ? "待上云登录"
+                          : mstate === "awaiting_cloud_login"
+                          ? "待云端登录"
+                          : "未启用"}
                       </span>
-                    </div>
-                    {syncedKeys.length > 0 && (
-                      <div className="text-[11px] text-sky-300">已加密同步凭据：{syncedKeys.join(", ")}</div>
                     )}
                   </div>
-                  <div className="flex flex-wrap gap-2 pt-1">
-                    <button
-                      className={`${btnCls} bg-slate-700 hover:bg-slate-600 text-slate-100`}
-                      onClick={() => {
-                        setEditingCliId(editingCliId === spec.id ? "" : spec.id);
-                        setCliEnvDraft({});
-                      }}
-                    >
-                      配置/同步凭据
-                    </button>
-                    <button
-                      className={`${btnCls} bg-sky-600 hover:bg-sky-500 text-white`}
-                      disabled={busy || !isServer}
-                      onClick={() => handleInstallServerCli(spec.id)}
-                    >
-                      服务端一键安装
-                    </button>
-                    <button
-                      className={`${btnCls} bg-slate-700 hover:bg-slate-600 text-slate-200`}
-                      disabled={busy}
-                      onClick={() => ipc.cloudProbeCli(spec.id).then(loadCli)}
-                    >
-                      探测双端
-                    </button>
-                  </div>
-                  {editingCliId === spec.id && (
-                    <div className="mt-2 pt-2 border-t border-slate-700 space-y-2">
-                      <div className="text-[11px] text-slate-400">
-                        填写环境变量（留空不修改），保存时也会自动捕获本机白名单配置文件（如 {spec.config_files.map((f) => f.win_path).join(", ") || "无"}）并加密同步到服务端：
+
+                  {/* 三态核心状态行：服务端安装 / 云端登录 / 本机状态 */}
+                  <div className="grid grid-cols-3 gap-2 pt-1 text-[11px]">
+                    <div className="rounded-lg bg-slate-900/70 border border-slate-700/70 px-2.5 py-1.5">
+                      <div className="text-slate-400">服务端安装</div>
+                      <div className={`mt-0.5 font-medium truncate ${srv?.installed ? "text-emerald-300" : "text-slate-400"}`}>
+                        {srv?.installed ? `已安装 ${srv.version ? `(${srv.version})` : ""}` : "未安装"}
                       </div>
-                      {spec.env_keys.map((ek) => (
-                        <input
-                          key={ek}
-                          type="password"
-                          className={inputCls}
-                          placeholder={ek}
-                          value={cliEnvDraft[ek] || ""}
-                          onChange={(e) => setCliEnvDraft((prev) => ({ ...prev, [ek]: e.target.value }))}
-                        />
-                      ))}
-                      <button
-                        className={`${btnCls} bg-emerald-600 text-white`}
-                        disabled={busy}
-                        onClick={() => handleSaveCliSecrets(spec.id)}
+                    </div>
+                    <div className="rounded-lg bg-slate-900/70 border border-slate-700/70 px-2.5 py-1.5">
+                      <div className="text-slate-400">云端登录</div>
+                      <div
+                        className={`mt-0.5 font-medium truncate ${
+                          serverReady ? "text-emerald-300" : srv?.installed ? "text-amber-300" : "text-slate-400"
+                        }`}
                       >
-                        加密保存并同步到服务端
-                      </button>
+                        {loggedAccounts.length > 0
+                          ? `已登录 ${loggedAccounts.length} 个账户`
+                          : srv?.auth_ok
+                          ? "已登录"
+                          : "未登录"}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-slate-900/70 border border-slate-700/70 px-2.5 py-1.5">
+                      <div className="text-slate-400">本机状态</div>
+                      <div
+                        className={`mt-0.5 font-medium truncate ${
+                          !hasLocalResidue
+                            ? "text-emerald-300"
+                            : localInfo?.kept_local
+                            ? "text-sky-300"
+                            : serverReady
+                            ? "text-amber-300"
+                            : "text-slate-200"
+                        }`}
+                      >
+                        {!hasLocalResidue
+                          ? "已卸载"
+                          : localInfo?.kept_local
+                          ? "已保留本机"
+                          : localInfo?.installed
+                          ? `已安装 (${localInfo.install_source})`
+                          : "残余本地凭据"}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 云端多账户列表（按账户隔离 HOME，清晰展示云端已登录账户与身份） */}
+                  {isServer && (
+                    <div className="rounded-lg border border-slate-700/80 bg-slate-900/60 p-2.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-slate-300">
+                          云端账户（已登录 {loggedAccounts.length}/{accounts.length || 1}）
+                        </span>
+                        <button
+                          className="rounded-md bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/35 px-2 py-0.5 text-[11px] font-medium text-sky-200 disabled:opacity-40"
+                          disabled={busy}
+                          onClick={() => {
+                            setAddAccountTool(spec);
+                            setNewAccountLabel("");
+                          }}
+                        >
+                          + 添加账户
+                        </button>
+                      </div>
+                      {accounts.length === 0 ? (
+                        <div className="text-[11px] text-slate-400">
+                          尚未初始化云端账户，点击下方「云端登录」或「+ 添加账户」开始。
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {accounts.map((acc) => (
+                            <div
+                              key={acc.id}
+                              className="rounded-md bg-slate-950/75 border border-slate-800 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-medium text-slate-100">{acc.label}</span>
+                                  {acc.is_default && (
+                                    <span className="rounded bg-sky-500/20 px-1.5 py-0 text-[10px] text-sky-300">
+                                      默认
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`rounded px-1.5 py-0 text-[10px] ${
+                                      acc.auth_ok
+                                        ? "bg-emerald-500/20 text-emerald-300"
+                                        : "bg-slate-800 text-slate-400"
+                                    }`}
+                                  >
+                                    {acc.auth_ok ? "已登录" : "未登录"}
+                                  </span>
+                                  <span className="font-mono text-[10px] text-slate-500">
+                                    #{acc.id}
+                                  </span>
+                                </div>
+                                {(acc.identity || acc.message) && (
+                                  <div className="text-[10px] text-slate-400 truncate mt-0.5" title={acc.identity || acc.message}>
+                                    {acc.identity || acc.message}
+                                  </div>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  className="rounded bg-slate-800 hover:bg-sky-600/80 px-2 py-0.5 text-[10px] text-slate-200 hover:text-white"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    setLoginTarget({
+                                      spec,
+                                      accountId: acc.id,
+                                      accountLabel: acc.label,
+                                    })
+                                  }
+                                >
+                                  {acc.auth_ok ? "重登" : "登录"}
+                                </button>
+                                <button
+                                  className="rounded bg-slate-800 hover:bg-slate-700 px-1.5 py-0.5 text-[10px] text-slate-300"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    setRenameTarget({
+                                      toolId: spec.id,
+                                      account: acc,
+                                      label: acc.label,
+                                    })
+                                  }
+                                >
+                                  改名
+                                </button>
+                                {!acc.is_default && acc.auth_ok && (
+                                  <button
+                                    className="rounded bg-slate-800 hover:bg-slate-700 px-1.5 py-0.5 text-[10px] text-sky-300"
+                                    disabled={busy}
+                                    onClick={() => void handleSetDefaultAccount(spec.id, acc.id)}
+                                  >
+                                    设默认
+                                  </button>
+                                )}
+                                {!acc.is_primary_home && (
+                                  <button
+                                    className="rounded bg-slate-800 hover:bg-rose-600/80 px-1.5 py-0.5 text-[10px] text-rose-300 hover:text-white"
+                                    disabled={busy}
+                                    onClick={() => void handleDeleteAccount(spec.id, acc)}
+                                  >
+                                    删
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
+
+                  {/* 关联外部 Skill 状态 */}
+                  {skills.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-300">
+                      <span className="text-slate-400">外部 Skill：</span>
+                      {skills.map((sk) => (
+                        <span
+                          key={sk.name}
+                          className={`rounded-md px-1.5 py-0.5 border ${
+                            sk.cloud_adapted
+                              ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-200"
+                              : "bg-slate-800 border-slate-700 text-slate-300"
+                          }`}
+                        >
+                          {sk.name}
+                          {sk.cloud_adapted ? " · 云端" : " · 本地"}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* 主操作区：收敛为最少最直观的按钮 */}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {isServer && (
+                      <button
+                        className={`${btnCls} ${
+                          serverReady
+                            ? "bg-slate-700 hover:bg-slate-600 text-slate-200"
+                            : "bg-sky-600 hover:bg-sky-500 text-white"
+                        }`}
+                        disabled={busy}
+                        onClick={() =>
+                          setLoginTarget({
+                            spec,
+                            accountId: defaultAcc?.id || "default",
+                            accountLabel: defaultAcc?.label || "默认账户",
+                          })
+                        }
+                      >
+                        {serverReady ? "云端登录 / 重登默认" : "云端登录"}
+                      </button>
+                    )}
+
+                    {isServer && serverReady && hasLocalResidue && !localInfo?.kept_local && (
+                      <>
+                        <button
+                          className={`${btnCls} bg-amber-600 hover:bg-amber-500 text-white`}
+                          disabled={busy}
+                          onClick={() => {
+                            setUninstallRemoveBin(Boolean(localInfo?.installed));
+                            setUninstallRemoveCreds((localInfo?.credential_paths?.length ?? 0) > 0);
+                            setUninstallModalSpec(spec);
+                          }}
+                        >
+                          卸载本机并清理凭据
+                        </button>
+                        <button
+                          className={`${btnCls} bg-slate-700 hover:bg-slate-600 text-slate-300`}
+                          disabled={busy}
+                          onClick={() => void handleToggleKeepLocal(spec.id, true)}
+                        >
+                          保留本机
+                        </button>
+                      </>
+                    )}
+
+                    {isServer && localInfo?.kept_local && (
+                      <button
+                        className={`${btnCls} bg-slate-700 hover:bg-slate-600 text-slate-300`}
+                        disabled={busy}
+                        onClick={() => void handleToggleKeepLocal(spec.id, false)}
+                      >
+                        取消保留
+                      </button>
+                    )}
+
+                    <button
+                      className={`${btnCls} bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300`}
+                      disabled={busy}
+                      onClick={() => void handleProbeCli(spec.id)}
+                    >
+                      检查状态
+                    </button>
+
+                    {!isServer && loc?.installed && (
+                      <span className="text-[11px] text-emerald-300">
+                        本机可用{loc.version ? ` (${loc.version})` : ""}
+                      </span>
+                    )}
+                  </div>
                 </div>
               );
             })}
@@ -1216,6 +1594,233 @@ export default function CloudTab() {
           )}
         </div>
       )}
+
+      {/* 云端 CLI AI 登录聊天弹窗 */}
+      {loginTarget && (
+        <CloudCliLoginModal
+          spec={loginTarget.spec}
+          accountId={loginTarget.accountId}
+          accountLabel={loginTarget.accountLabel}
+          localInstall={cliOverview?.local_installs?.[loginTarget.spec.id]}
+          onClose={() => setLoginTarget(null)}
+          onCompleted={(syncRes) => {
+            void loadCli();
+            if (syncRes?.message) {
+              setNotice({ kind: "ok", text: syncRes.message });
+            }
+          }}
+          onRequestUninstallLocal={(spec) => {
+            const info = cliOverview?.local_installs?.[spec.id];
+            setUninstallRemoveBin(Boolean(info?.installed));
+            setUninstallRemoveCreds((info?.credential_paths?.length ?? 0) > 0);
+            setUninstallModalSpec(spec);
+          }}
+        />
+      )}
+
+      {/* 新增云端隔离账户弹窗 */}
+      {addAccountTool &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 p-4"
+            style={{ margin: 0 }}
+          >
+            <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-2xl text-slate-900 overflow-hidden">
+              <div className="border-b border-slate-200 bg-slate-50 px-5 py-3.5">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  为 {addAccountTool.name} 添加云端新账户
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  新账户拥有完全独立的云端隔离目录，不会覆盖或影响已登录的个人/公司账户。
+                </p>
+              </div>
+              <div className="p-5 space-y-3 text-xs">
+                <div>
+                  <label className="block text-slate-700 font-medium mb-1">账户名称</label>
+                  <input
+                    autoFocus
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none focus:border-amber-500"
+                    placeholder="例如：个人、公司、客户A、测试环境"
+                    value={newAccountLabel}
+                    onChange={(e) => setNewAccountLabel(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && newAccountLabel.trim()) {
+                        void handleCreateAccountAndLogin();
+                      }
+                    }}
+                  />
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {["个人", "公司", "测试"].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setNewAccountLabel(preset)}
+                      className="rounded-md bg-slate-100 hover:bg-amber-50 border border-slate-200 hover:border-amber-300 px-2.5 py-1 text-[11px] text-slate-700"
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
+                <button
+                  className="rounded-lg border border-slate-200 bg-white hover:bg-slate-100 px-3.5 py-1.5 text-xs text-slate-600"
+                  disabled={busy}
+                  onClick={() => setAddAccountTool(null)}
+                >
+                  取消
+                </button>
+                <button
+                  className="rounded-lg bg-amber-600 hover:bg-amber-700 px-4 py-1.5 text-xs font-medium text-white disabled:opacity-40"
+                  disabled={busy || !newAccountLabel.trim()}
+                  onClick={() => void handleCreateAccountAndLogin()}
+                >
+                  创建并立即云端登录
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* 重命名云端账户弹窗 */}
+      {renameTarget &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 p-4"
+            style={{ margin: 0 }}
+          >
+            <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white shadow-2xl text-slate-900 overflow-hidden">
+              <div className="border-b border-slate-200 bg-slate-50 px-5 py-3.5">
+                <h3 className="text-sm font-semibold text-slate-900">重命名云端账户</h3>
+              </div>
+              <div className="p-5 text-xs">
+                <input
+                  autoFocus
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:outline-none focus:border-amber-500"
+                  placeholder="例如：个人、公司"
+                  value={renameTarget.label}
+                  onChange={(e) =>
+                    setRenameTarget((prev) => (prev ? { ...prev, label: e.target.value } : null))
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && renameTarget.label.trim()) {
+                      void handleRenameAccount();
+                    }
+                  }}
+                />
+              </div>
+              <div className="flex justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
+                <button
+                  className="rounded-lg border border-slate-200 bg-white hover:bg-slate-100 px-3.5 py-1.5 text-xs text-slate-600"
+                  disabled={busy}
+                  onClick={() => setRenameTarget(null)}
+                >
+                  取消
+                </button>
+                <button
+                  className="rounded-lg bg-amber-600 hover:bg-amber-700 px-4 py-1.5 text-xs font-medium text-white disabled:opacity-40"
+                  disabled={busy || !renameTarget.label.trim()}
+                  onClick={() => void handleRenameAccount()}
+                >
+                  保存
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* 卸载本机 CLI 并清理凭据确认弹窗 */}
+      {uninstallModalSpec &&
+        (() => {
+          const info = cliOverview?.local_installs?.[uninstallModalSpec.id];
+          return createPortal(
+            <div
+              className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 p-4"
+              style={{ margin: 0 }}
+            >
+              <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-2xl text-slate-900 overflow-hidden">
+                <div className="border-b border-slate-200 bg-slate-50 px-5 py-3.5">
+                  <h3 className="text-sm font-semibold text-amber-800">
+                    卸载本机 {uninstallModalSpec.name} 并清理本地凭据
+                  </h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    云端服务端已完成登录且关联外部 Skill 已切至云端执行，可安全清理本机残留。
+                  </p>
+                </div>
+                <div className="p-5 space-y-3 text-xs">
+                  {info?.installed && (
+                    <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={uninstallRemoveBin}
+                        onChange={(e) => setUninstallRemoveBin(e.target.checked)}
+                      />
+                      <div className="space-y-1 min-w-0">
+                        <div className="font-medium text-slate-900">
+                          卸载本机 CLI 程序（来源：{info.install_source}）
+                        </div>
+                        <div className="text-[11px] text-slate-500 break-all">
+                          路径：{info.binary_path}
+                        </div>
+                        {info.can_auto_uninstall && info.uninstall_cmd ? (
+                          <div className="rounded bg-white border border-slate-200 px-2 py-1 font-mono text-[11px] text-slate-700 break-all">
+                            {info.uninstall_cmd}
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-amber-700">
+                            未能识别自动卸载器，勾选后将提示手动删除路径，不会误删系统运行时。
+                          </div>
+                        )}
+                      </div>
+                    </label>
+                  )}
+
+                  {(info?.credential_paths?.length ?? 0) > 0 && (
+                    <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={uninstallRemoveCreds}
+                        onChange={(e) => setUninstallRemoveCreds(e.target.checked)}
+                      />
+                      <div className="space-y-1 min-w-0">
+                        <div className="font-medium text-slate-900">
+                          同时清理本机旧凭据目录/文件（共 {info?.credential_paths.length} 处）
+                        </div>
+                        <div className="space-y-0.5 font-mono text-[11px] text-slate-600 break-all">
+                          {info?.credential_paths.map((p) => (
+                            <div key={p}>• {p}</div>
+                          ))}
+                        </div>
+                      </div>
+                    </label>
+                  )}
+                </div>
+                <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
+                  <button
+                    className="rounded-lg border border-slate-200 bg-white hover:bg-slate-100 px-3.5 py-1.5 text-xs text-slate-600"
+                    disabled={busy}
+                    onClick={() => setUninstallModalSpec(null)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    className="rounded-lg bg-amber-600 hover:bg-amber-700 px-4 py-1.5 text-xs font-medium text-white disabled:opacity-40"
+                    disabled={busy || (!uninstallRemoveBin && !uninstallRemoveCreds)}
+                    onClick={() => void handleConfirmUninstallLocal()}
+                  >
+                    确认卸载并清理
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body
+          );
+        })()}
     </div>
   );
 }

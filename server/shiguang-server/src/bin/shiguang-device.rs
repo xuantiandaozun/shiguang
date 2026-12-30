@@ -218,15 +218,16 @@ async fn worker(
                 .or_else(|| std::env::var("COMPUTERNAME").ok())
                 .unwrap_or_else(|| "目标设备".into());
             std::fs::create_dir_all(credentials.parent().unwrap())?;
-            let registered: Registered = client
+            let response = client
                 .post(format!("{api}/register"))
                 .bearer_auth(key)
                 .json(&json!({"name": initial_name}))
                 .send()
-                .await?
-                .error_for_status()?
-                .json()
                 .await?;
+            if key.starts_with("sgjoin_") && response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                bail!("邀请已使用或过期，请让管理员重新复制下载链接并下载新文件");
+            }
+            let registered: Registered = response.error_for_status()?.json().await?;
             std::fs::write(&credentials, &registered.token)?;
             eprintln!("设备已接入：{}", registered.id);
             (registered.token, false)

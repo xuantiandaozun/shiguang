@@ -1708,6 +1708,20 @@ async fn execute_inner(
                 Ok(serde_json::to_value(res)?)
             }
         }
+        "run_cloud_cli" => {
+            let tool_id = args
+                .get("tool_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("缺少 tool_id"))?;
+            let command = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("缺少 command"))?;
+            let account = args.get("account").and_then(|v| v.as_str());
+            let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+            let res = crate::cloud::cli_sync::exec_on_server(app, tool_id, command, account, timeout_secs).await?;
+            Ok(serde_json::to_value(res)?)
+        }
         "manage_cli_tools" => {
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
             match action {
@@ -1723,6 +1737,25 @@ async fn execute_inner(
                 "install_server" => {
                     let tool_id = args.get("tool_id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 tool_id"))?;
                     let res = crate::cloud::cli_sync::install_on_server(app, tool_id).await?;
+                    Ok(serde_json::to_value(res)?)
+                }
+                "exec_server" => {
+                    let tool_id = args.get("tool_id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 tool_id"))?;
+                    let command = args.get("command").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 command"))?;
+                    let account = args.get("account").and_then(|v| v.as_str());
+                    let res = crate::cloud::cli_sync::exec_on_server(app, tool_id, command, account, Some(60)).await?;
+                    Ok(serde_json::to_value(res)?)
+                }
+                "uninstall_local" => {
+                    let tool_id = args.get("tool_id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 tool_id"))?;
+                    let remove_binary = args.get("remove_binary").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let remove_credentials = args.get("remove_credentials").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let res = crate::cloud::cli_sync::uninstall_local_cli(app, tool_id, remove_binary, remove_credentials, false).await?;
+                    Ok(serde_json::to_value(res)?)
+                }
+                "sync_skills" => {
+                    let tool_id = args.get("tool_id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("缺少 tool_id"))?;
+                    let res = crate::cloud::cli_sync::sync_skills_for_tool_async(app, tool_id).await?;
                     Ok(serde_json::to_value(res)?)
                 }
                 other => bail!("未知 action: {other}"),

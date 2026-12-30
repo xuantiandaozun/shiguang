@@ -223,7 +223,7 @@ async fn handle(req: &Value, ctx: RequestContext) -> Result<Value> {
             "protocolVersion":"2025-11-25",
             "capabilities":{"tools":{}},
             "serverInfo":{"name":"shiguang-delegation","version":env!("CARGO_PKG_VERSION")},
-            "instructions":"网页和桌面软件默认直接操控：由 MCP 客户端调用 browser_* 或 desktop_*，观察结果并决定下一步，无需创建委托。用户明确指定直接操作或委托时遵从用户，不擅自切换。委托时用 delegate_to_shiguang 让拾光自主执行。两种方式可并行处理独立目标，勿争用同一页面、窗口或输入焦点；操作前核实授权和目标，结果不明先核实，勿重复提交。远程 Windows 设备管理通道直接调用 list_devices 及 device_* 工具（列目录、读写/编辑文本、执行命令或 Python 脚本、上传下载文件、移入回收站），无需委托模型；先用 list_devices 核对设备编号与在线状态，长命令和大文件传输会自动汇报进度并支持取消。服务器操作直接使用 list_servers/ssh_exec/sftp_* 等工具，不需要委托模型；ssh_exec/sftp_upload/sftp_download 在拾光后台保持长连接与自动保活（SFTP 断线可自动续传）并返回 task_id，用 wait_remote_task 等待（返回 running 表示仍在后台运行，复用原 task_id 继续等待即可，勿重复执行或重传）；需要主动中止或断开连接时调用 cancel_remote_task。已有密码不会自动返回；首次连接自动记住主机指纹，无需人工确认；指纹变化且未允许自动连接时才需在服务器页核对；取消或断线后远程命令可能继续，先核实状态再操作。拾光技能（Skills）仅在用户明确要求调用、查询或使用拾光 skill/技能时按需触发（普通任务不要主动扫描）：先用 list_shiguang_skills（可带 query 关键词）查询，再用 get_shiguang_skill 读取完整说明和脚本清单；包含脚本的技能可直接用 run_shiguang_skill_program 执行；技能涉及网页或桌面时同样优先直接操控。新目标才使用 delegate_to_shiguang，goal 必须明确对象、环境、验收标准、输出绝对路径和范围；复杂任务约定少量关键节点并用 wait_shiguang_delegation/reply/resume 跟进原 id。"
+            "instructions":"网页和桌面软件默认直接操控：由 MCP 客户端调用 browser_* 或 desktop_*，观察结果并决定下一步，无需创建委托。用户明确指定直接操作或委托时遵从用户，不擅自切换。委托时用 delegate_to_shiguang 让拾光自主执行。两种方式可并行处理独立目标，勿争用同一页面、窗口或输入焦点；操作前核实授权和目标，结果不明先核实，勿重复提交。远程 Windows 设备管理通道直接调用 list_devices 及 device_* 工具（列目录、读写/编辑文本、执行命令或 Python 脚本、上传下载文件、移入回收站），无需委托模型；先用 list_devices 核对设备编号与在线状态，长命令和大文件传输会自动汇报进度并支持取消。服务器操作直接使用 list_servers/ssh_exec/sftp_* 等工具，不需要委托模型；ssh_exec/sftp_upload/sftp_download 在拾光后台保持长连接与自动保活（SFTP 断线可自动续传）并返回 task_id，用 wait_remote_task 等待（返回 running 表示仍在后台运行，复用原 task_id 继续等待即可，勿重复执行或重传）；需要主动中止或断开连接时调用 cancel_remote_task。已有密码不会自动返回；首次连接自动记住主机指纹，无需人工确认；指纹变化且未允许自动连接时才需在服务器页核对；取消或断线后远程命令可能继续，先核实状态再操作。云端托管 CLI（如 aliyun / bl / feishu / ve / gh / tccli 等）可直接调用 run_cloud_cli 在拾光云端服务端执行，支持多账户隔离，无需本机安装或委托模型。拾光技能（Skills）仅在用户明确要求调用、查询或使用拾光 skill/技能时按需触发（普通任务不要主动扫描）：先用 list_shiguang_skills（可带 query 关键词）查询，再用 get_shiguang_skill 读取完整说明和脚本清单；包含脚本的技能可直接用 run_shiguang_skill_program 执行；技能涉及网页或桌面时同样优先直接操控。新目标才使用 delegate_to_shiguang，goal 必须明确对象、环境、验收标准、输出绝对路径和范围；复杂任务约定少量关键节点并用 wait_shiguang_delegation/reply/resume 跟进原 id。"
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools":tool_list().await})),
@@ -234,7 +234,7 @@ async fn handle(req: &Value, ctx: RequestContext) -> Result<Value> {
             let output = call(name, args, ctx).await;
             match output {
                 Ok(data) if control::plugin(name).is_some() => control_result(data),
-                Ok(data) if device_tools::is_device_tool(name) => {
+                Ok(data) if device_tools::is_device_tool(name) || name == "run_cloud_cli" => {
                     Ok(json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":{"data":data}}))
                 }
                 Ok(data) => {
@@ -299,9 +299,42 @@ async fn tool_list() -> Vec<Value> {
     let mut tools = control_tool_definitions().await;
     tools.extend(delegation_tools());
     tools.extend(skill_tools());
+    tools.extend(cloud_cli_tools());
     tools.extend(server_tool_definitions().await);
     tools.extend(device_tool_definitions().await);
     tools
+}
+
+fn cloud_cli_tools() -> Vec<Value> {
+    vec![json!({
+        "name": "run_cloud_cli",
+        "description": "在拾光云端服务端执行已登录的外部 CLI 命令（如 aliyun / bl / feishu / ve / gh / tccli），支持多账户隔离（通过 account 指定账户 ID 或名称如“个人”“公司”，留空走默认账户），无需本机安装该 CLI。当关联技能说明提示使用 run_cloud_cli 或目标 CLI 托管在拾光云端时，直接调用本工具。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool_id": {
+                    "type": "string",
+                    "description": "工具 ID，如 aliyun / bl / feishu / ve / gh / tccli"
+                },
+                "command": {
+                    "type": "string",
+                    "description": "要在云端隔离环境执行的完整 CLI 命令，例如 'aliyun ecs DescribeInstances' 或 'bl auth status'"
+                },
+                "account": {
+                    "type": "string",
+                    "description": "可选：指定使用的云端账户 ID 或名称（如 'default'、'company'、'个人'、'公司'），留空则使用默认账户"
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "minimum": 5,
+                    "maximum": 180,
+                    "description": "可选超时秒数（5~180，默认 60）"
+                }
+            },
+            "required": ["tool_id", "command"],
+            "additionalProperties": false
+        }
+    })]
 }
 
 fn delegation_tools() -> Vec<Value> {
@@ -712,6 +745,17 @@ async fn run_device_transfer(name: &str, args: Value, mut ctx: RequestContext) -
     }
 }
 
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 async fn call(name: &str, args: Value, mut ctx: RequestContext) -> Result<Value> {
     if control::plugin(name).is_some() {
         if ctx.is_cancelled() { return Err(anyhow!("直接操控已取消")); }
@@ -754,6 +798,20 @@ async fn call(name: &str, args: Value, mut ctx: RequestContext) -> Result<Value>
                 "arguments": args,
             }))
             .await
+        }
+        "run_cloud_cli" => {
+            if ctx.is_cancelled() {
+                return Err(anyhow!("云端 CLI 执行已取消"));
+            }
+            let fut = bridge(json!({
+                "action": "run_cloud_cli",
+                "arguments": args,
+            }));
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut ctx.cancel_rx) => Err(anyhow!("云端 CLI 执行已取消")),
+                res = fut => res,
+            }
         }
         "delegate_to_shiguang" => {
             bridge(json!({"action":"create","title":get("title"),"goal":get("goal"),"origin":get("origin")})).await
@@ -992,6 +1050,21 @@ mod tests {
         }
         assert!(!device_tools::is_device_tool("cloud_relay_revoke"));
         assert!(!device_tools::is_device_tool("list_servers"));
+    }
+
+    #[test]
+    fn cloud_cli_tool_schema_is_well_formed() {
+        let tools = cloud_cli_tools();
+        assert_eq!(tools.len(), 1);
+        let tool = &tools[0];
+        assert_eq!(tool["name"], "run_cloud_cli");
+        assert_eq!(
+            tool["inputSchema"]["required"],
+            json!(["tool_id", "command"])
+        );
+        assert_eq!(tool["inputSchema"]["additionalProperties"], json!(false));
+        assert_eq!(tool["inputSchema"]["properties"]["timeout_secs"]["minimum"], json!(5));
+        assert_eq!(tool["inputSchema"]["properties"]["timeout_secs"]["maximum"], json!(180));
     }
 }
 

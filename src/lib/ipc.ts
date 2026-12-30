@@ -303,6 +303,66 @@ export interface Workspace {
   last_used_at: string | null;
   created_at: string;
   updated_at: string;
+  favorite: boolean;
+  group_name: string;
+  archived: boolean;
+  default_tool_id: number | null;
+}
+export interface CliTool {
+  id: number;
+  name: string;
+  command: string;
+  detected_path: string | null;
+  enabled: boolean;
+}
+export interface CliProxyConfig {
+  enabled: boolean;
+  host: string;
+  port: string;
+}
+export interface CliLaunchRecord {
+  id: number;
+  workspace_id: number;
+  workspace_name: string;
+  workspace_path: string;
+  tool_id: number;
+  tool_name: string;
+  command: string;
+  launched_at: string;
+  proxy_enabled: boolean;
+  proxy_url: string | null;
+}
+export interface CliSessionRecord {
+  id: number;
+  workspace_id: number;
+  workspace_name: string;
+  tool_id: number;
+  tool_name: string;
+  title: string;
+  source_path: string;
+  updated_at: string;
+  matched_by: string;
+}
+export interface ToolSessionItem {
+  id: string;
+  title: string;
+  updated: string;
+  line: string;
+}
+export interface ToolSessionList {
+  command: string;
+  output: string;
+  stderr: string;
+  lines: string[];
+  sessions: ToolSessionItem[];
+  interactive_only: boolean;
+  interactive_command: string | null;
+}
+export interface CliManagerImportReport {
+  added: number;
+  updated: number;
+  proxy_imported: boolean;
+  source_path: string;
 }
 export type CodeAgentKind = "claude_code" | "codex" | "cursor" | "pi";
 export const CODE_AGENT_LABELS: Record<CodeAgentKind, string> = { claude_code: "Claude Code", codex: "Codex", cursor: "Cursor", pi: "Pi" };
@@ -622,9 +682,56 @@ export const ipc = {
   screenshotRecent: (limit?: number) => invoke<{ path: string; name: string }[]>("screenshot_recent", { limit: limit ?? null }),
   screenshotCopy: (path: string) => invoke<void>("screenshot_copy", { path }),
   listWorkspaces: () => invoke<Workspace[]>("list_workspaces"),
-  saveWorkspace: (id: number, name: string, root: string, data: WorkspaceData) => invoke<Workspace>("save_workspace", { id, name, root, data }),
+  importWorkspacesFromCliManager: (path?: string) =>
+    invoke<CliManagerImportReport>("import_workspaces_from_climanager", { path: path ?? null }),
+  saveWorkspace: (
+    id: number,
+    name: string,
+    root: string,
+    data: WorkspaceData,
+    opts?: { groupName?: string; defaultToolId?: number | null }
+  ) =>
+    invoke<Workspace>("save_workspace", {
+      id,
+      name,
+      root,
+      data,
+      groupName: opts?.groupName,
+      defaultToolId:
+        opts?.defaultToolId === undefined
+          ? undefined
+          : opts.defaultToolId === null
+            ? 0
+            : opts.defaultToolId,
+    }),
+  quickAddWorkspace: (path: string, name?: string, groupName?: string) =>
+    invoke<Workspace>("quick_add_workspace", { path, name: name ?? null, groupName: groupName ?? null }),
   deleteWorkspace: (id: number) => invoke<void>("delete_workspace", { id }),
   detectWorkspace: (root: string) => invoke<Record<string, any>>("detect_workspace", { root }),
+  toggleWorkspaceFavorite: (id: number) => invoke<Workspace>("toggle_workspace_favorite", { id }),
+  toggleWorkspaceArchived: (id: number) => invoke<Workspace>("toggle_workspace_archived", { id }),
+  setWorkspaceDefaultTool: (workspaceId: number, toolId: number | null) =>
+    invoke<Workspace>("set_workspace_default_tool", { workspaceId, toolId }),
+  openWorkspaceInVSCode: (id: number) => invoke<Workspace>("open_workspace_in_vscode", { id }),
+  openWorkspaceInExplorer: (id: number) => invoke<void>("open_workspace_in_explorer", { id }),
+  listCliTools: (refresh = false) => invoke<CliTool[]>("list_cli_tools", { refresh }),
+  saveCliTool: (id: number, name: string, command: string, enabled: boolean) =>
+    invoke<CliTool[]>("save_cli_tool", { id, name, command, enabled }),
+  deleteCliTool: (id: number) => invoke<CliTool[]>("delete_cli_tool", { id }),
+  restoreBuiltinCliTools: () => invoke<CliTool[]>("restore_builtin_cli_tools"),
+  getCliProxyConfig: () => invoke<CliProxyConfig>("get_cli_proxy_config"),
+  saveCliProxyConfig: (config: CliProxyConfig) => invoke<CliProxyConfig>("save_cli_proxy_config", { config }),
+  launchWorkspaceCli: (workspaceId: number, toolId: number) =>
+    invoke<CliLaunchRecord[]>("launch_workspace_cli", { workspaceId, toolId }),
+  listCliLaunchHistory: () => invoke<CliLaunchRecord[]>("list_cli_launch_history"),
+  listCliSessions: () => invoke<CliSessionRecord[]>("list_cli_sessions"),
+  scanCliSessions: () => invoke<CliSessionRecord[]>("scan_cli_sessions"),
+  listWorkspaceToolSessions: (workspaceId: number, toolId: number) =>
+    invoke<ToolSessionList>("list_workspace_tool_sessions", { workspaceId, toolId }),
+  openWorkspaceToolSession: (workspaceId: number, toolId: number, sessionId: string) =>
+    invoke<void>("open_workspace_tool_session", { workspaceId, toolId, sessionId }),
+  openWorkspaceToolSessionPicker: (workspaceId: number, toolId: number) =>
+    invoke<void>("open_workspace_tool_session_picker", { workspaceId, toolId }),
   listCodeAgents: () => invoke<CodeAgentInfo[]>("list_code_agents"),
   setCodeAgent: (kind: string, enabled: boolean, path: string) => invoke<CodeAgentInfo[]>("set_code_agent", { kind, enabled, path }),
   listAgentRuns: () => invoke<AgentRun[]>("list_agent_runs"),
@@ -909,7 +1016,61 @@ export const ipc = {
   cloudInstallServerCli: (toolId: string) =>
     invoke<CliInstallResult>("cloud_install_server_cli", { toolId }),
   cloudProbeCli: (toolId: string) =>
-    invoke<{ local: CliRuntimeStatus; server: CliRuntimeStatus | null }>("cloud_probe_cli", { toolId }),
+    invoke<CliDualProbe>("cloud_probe_cli", { toolId }),
+  cloudExecServerCli: (
+    toolId: string,
+    command: string,
+    account?: string,
+    timeoutSecs?: number
+  ) =>
+    invoke<CliExecResponse>("cloud_exec_server_cli", {
+      toolId,
+      command,
+      account: account ?? null,
+      timeoutSecs: timeoutSecs ?? null,
+    }),
+  cloudUpsertCliAccount: (
+    toolId: string,
+    label: string,
+    id?: string,
+    setDefault = false
+  ) =>
+    invoke<CliAccountProfile>("cloud_upsert_cli_account", {
+      toolId,
+      id: id ?? null,
+      label,
+      setDefault,
+    }),
+  cloudSetDefaultCliAccount: (toolId: string, accountId: string) =>
+    invoke<void>("cloud_set_default_cli_account", { toolId, accountId }),
+  cloudDeleteCliAccount: (toolId: string, accountId: string) =>
+    invoke<void>("cloud_delete_cli_account", { toolId, accountId }),
+  cloudProbeCliAccount: (toolId: string, accountId: string) =>
+    invoke<CliAccountProfile>("cloud_probe_cli_account", { toolId, accountId }),
+  cloudUninstallLocalCli: (
+    toolId: string,
+    removeBinary = true,
+    removeCredentials = true,
+    force = false
+  ) =>
+    invoke<CliUninstallResult>("cloud_uninstall_local_cli", {
+      toolId,
+      removeBinary,
+      removeCredentials,
+      force,
+    }),
+  cloudSetCliKeepLocal: (toolId: string, keep: boolean) =>
+    invoke<void>("cloud_set_cli_keep_local", { toolId, keep }),
+  cloudSyncCliSkills: (toolId: string) =>
+    invoke<CliSkillSyncResult>("cloud_sync_cli_skills", { toolId }),
+  cloudRestoreLocalCliSkills: (toolId?: string) =>
+    invoke<CliSkillSyncResult>("cloud_restore_local_cli_skills", {
+      toolId: toolId ?? null,
+    }),
+  cloudCliLoginChatStep: (req: CliLoginChatStepRequest) =>
+    invoke<CliLoginChatStepResponse>("cloud_cli_login_chat_step", { req }),
+  cloudCliLoginStop: (sessionId?: string | null) =>
+    invoke<void>("cloud_cli_login_stop", { sessionId: sessionId ?? null }),
   cloudListScheduledJobs: () => invoke<ScheduledJobsView>("cloud_list_scheduled_jobs"),
   cloudSaveScheduledJob: (job: ScheduledJob) =>
     invoke<ScheduledJob>("cloud_save_scheduled_job", { job }),
@@ -1199,6 +1360,15 @@ export interface ServerTaskDetail {
   checkpoint?: Record<string, unknown> | null;
 }
 
+export type CliMigrationState =
+  | "local_only"
+  | "pending_migration"
+  | "awaiting_cloud_login"
+  | "cloud_ready_local_redundant"
+  | "cloud_only"
+  | "cloud_and_local_kept"
+  | "not_installed";
+
 export interface CliConfigFileMapping {
   key: string;
   win_path: string;
@@ -1222,6 +1392,10 @@ export interface CliToolSpec {
   config_files: CliConfigFileMapping[];
   verify_cmd: string;
   auth_check_cmd: string;
+  login_hint?: string;
+  credential_dirs_win?: string[];
+  skill_keywords?: string[];
+  default_skill_name?: string;
   updated_at: string;
 }
 
@@ -1235,10 +1409,63 @@ export interface CliRuntimeStatus {
   checked_at: string;
 }
 
+export interface CliLocalInstallInfo {
+  tool_id: string;
+  installed: boolean;
+  version: string;
+  binary_path: string;
+  install_source: string;
+  uninstall_cmd: string;
+  can_auto_uninstall: boolean;
+  credential_paths: string[];
+  kept_local: boolean;
+}
+
+export interface CliLinkedSkillInfo {
+  name: string;
+  cloud_adapted: boolean;
+  auto_generated: boolean;
+  has_backup: boolean;
+}
+
+export interface CliSkillSyncResult {
+  tool_id: string;
+  mode: string;
+  updated_skills: string[];
+  created_skills: string[];
+  restored_skills: string[];
+  message: string;
+}
+
+export interface CliDualProbe {
+  local: CliRuntimeStatus;
+  server: CliRuntimeStatus | null;
+  local_install?: CliLocalInstallInfo | null;
+  skill_sync?: CliSkillSyncResult | null;
+}
+
+export interface CliAccountProfile {
+  id: string;
+  tool_id: string;
+  label: string;
+  is_default: boolean;
+  is_primary_home: boolean;
+  auth_ok: boolean;
+  identity: string;
+  message: string;
+  checked_at: string;
+  updated_at: string;
+}
+
 export interface CliOverview {
   specs: CliToolSpec[];
   local_statuses: CliRuntimeStatus[];
   server_statuses: CliRuntimeStatus[];
+  server_accounts: Record<string, CliAccountProfile[]>;
+  local_installs: Record<string, CliLocalInstallInfo>;
+  migration_states: Record<string, CliMigrationState>;
+  linked_skills: Record<string, CliLinkedSkillInfo[]>;
+  pending_attention_count: number;
   configured_secret_keys: Record<string, string[]>;
 }
 
@@ -1248,6 +1475,65 @@ export interface CliInstallResult {
   stdout: string;
   stderr: string;
   status: CliRuntimeStatus;
+}
+
+export interface CliExecResponse {
+  tool_id: string;
+  success: boolean;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+export interface CliUninstallResult {
+  tool_id: string;
+  binary_removed: boolean;
+  credentials_removed: string[];
+  stdout: string;
+  stderr: string;
+  local_info: CliLocalInstallInfo;
+}
+
+export interface CliLoginChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface CliLoginInputField {
+  key: string;
+  label: string;
+  placeholder: string;
+  secret: boolean;
+}
+
+export interface CliLoginBrowserAuth {
+  title: string;
+  auth_url: string;
+  user_code: string;
+  instructions: string;
+  callback_port?: number | null;
+  callback_mode?: string;
+  forward_active: boolean;
+  forward_note: string;
+}
+
+export interface CliLoginChatStepRequest {
+  tool_id: string;
+  account_id?: string | null;
+  account_label?: string | null;
+  messages: CliLoginChatMessage[];
+  login_session_id?: string | null;
+}
+
+export interface CliLoginChatStepResponse {
+  assistant_message: string;
+  status: "need_user_input" | "need_browser_auth" | "completed" | "error";
+  login_session_id?: string | null;
+  browser_auth?: CliLoginBrowserAuth | null;
+  input_fields: CliLoginInputField[];
+  activity_log: string[];
+  server_status?: CliRuntimeStatus | null;
+  skill_sync?: CliSkillSyncResult | null;
 }
 
 export interface ScheduledJob {

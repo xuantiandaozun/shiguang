@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from "react";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import {
   ipc,
-  type RelayClientDownloadLink,
   type RelayClientInfo,
   type RelayDevice,
   type RelayGroup,
@@ -38,8 +37,7 @@ export default function DeviceManagementTab() {
   // 目标端安装程序（shiguang-device.exe）下载状态
   const [clientInfo, setClientInfo] = useState<RelayClientInfo | null>(null);
   const [clientInfoErr, setClientInfoErr] = useState("");
-  const [downloadLink, setDownloadLink] = useState<RelayClientDownloadLink | null>(null);
-  const [downloadBusy, setDownloadBusy] = useState<"download" | "copy" | "refresh" | null>(null);
+  const [downloadBusy, setDownloadBusy] = useState<"download" | "copy" | null>(null);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -198,22 +196,10 @@ export default function DeviceManagementTab() {
 
   const onlineCount = useMemo(() => (devices ?? []).filter((d) => d.online).length, [devices]);
 
-  async function ensureDownloadLink(forceNew = false): Promise<RelayClientDownloadLink> {
-    if (!forceNew && downloadLink) {
-      const expiresMs = Date.parse(downloadLink.expires_at);
-      if (Number.isFinite(expiresMs) && expiresMs - Date.now() > 10 * 60 * 1000) {
-        return downloadLink;
-      }
-    }
-    const created = await ipc.cloudRelayCreateClientDownloadLink(24);
-    setDownloadLink(created);
-    return created;
-  }
-
   async function handleDownloadClient() {
     setDownloadBusy("download");
     try {
-      const link = await ensureDownloadLink(false);
+      const link = await ipc.cloudRelayCreateClientDownloadLink(24);
       await ipc.openExternal(link.url);
       setNotice(`已在浏览器启动下载 ${link.filename}（链接 24 小时有效）`);
     } catch (e) {
@@ -223,14 +209,15 @@ export default function DeviceManagementTab() {
     }
   }
 
-  async function handleCopyDownloadLink(forceNew = false) {
-    setDownloadBusy(forceNew ? "refresh" : "copy");
+  async function handleCopyDownloadLink() {
+    setCopied(false);
+    setDownloadBusy("copy");
     try {
-      const link = await ensureDownloadLink(forceNew);
+      const link = await ipc.cloudRelayCreateClientDownloadLink(24);
       await navigator.clipboard.writeText(link.url);
       setCopied(true);
       setNotice(
-        `已复制 ${link.filename} 下载链接（24 小时内有效，可直接发送到其他 Windows 电脑浏览器打开下载）`,
+        `已复制新链接，仅供一台电脑接入，有效期至 ${new Date(link.expires_at).toLocaleString()}。`,
       );
     } catch (e) {
       setError(String(e));
@@ -332,7 +319,7 @@ export default function DeviceManagementTab() {
                 </code>
                 {clientAvailable && clientInfo ? (
                   <span className="text-[11px] text-[#64748b]">
-                    {formatBytes(clientInfo.size_bytes)} · 链接 24 小时有效（含鉴权令牌）
+                    {formatBytes(clientInfo.size_bytes)} · 每个链接限一台电脑接入，24 小时有效
                   </span>
                 ) : (
                   <span className="text-[11px] text-[#94a3b8]">
@@ -341,7 +328,7 @@ export default function DeviceManagementTab() {
                 )}
               </div>
               <p className="mt-0.5 text-[11px] leading-4 text-[#64748b]">
-                在其他 Windows 电脑打开下载链接即可获取并一键接入本服务端，无需公网暴露安装程序。
+                每次复制都会生成新链接。请保留下载的文件名，在目标电脑运行并确认允许远程管理。
               </p>
             </div>
           </div>
@@ -359,7 +346,7 @@ export default function DeviceManagementTab() {
             <button
               type="button"
               disabled={!clientAvailable || downloadBusy !== null}
-              onClick={() => void handleCopyDownloadLink(false)}
+              onClick={() => void handleCopyDownloadLink()}
               className={`${btnBase} border border-[#dfa658] bg-white text-[#7c3f12] hover:bg-[#fff3df]`}
             >
               <Icon name={copied ? "check" : "copy"} className="w-3.5 h-3.5" />
@@ -368,27 +355,6 @@ export default function DeviceManagementTab() {
           </div>
         </div>
 
-        {downloadLink && (
-          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#edd9bc] bg-white px-2.5 py-1.5">
-            <span
-              className="min-w-0 flex-1 truncate font-mono text-[11px] text-[#475569] select-all"
-              title={downloadLink.url}
-            >
-              {downloadLink.url}
-            </span>
-            <div className="flex shrink-0 items-center gap-2 text-[11px] text-[#64748b]">
-              <span>有效期至 {new Date(downloadLink.expires_at).toLocaleString()}</span>
-              <button
-                type="button"
-                disabled={downloadBusy !== null}
-                onClick={() => void handleCopyDownloadLink(true)}
-                className="font-medium text-[#bc5228] hover:underline disabled:opacity-40"
-              >
-                {downloadBusy === "refresh" ? "刷新中…" : "重新生成"}
-              </button>
-            </div>
-          </div>
-        )}
       </div>
 
       {error && (

@@ -1,35 +1,35 @@
 /* Semantic action hierarchy for light desktop screens (main & standalone applet windows). */
-body:is([data-window="main"], [data-window="applet"]) .server-page :is(input, textarea, select) { background: #fff; border-color: #dce1e8; }
-body:is([data-window="main"], [data-window="applet"]) .server-page :is(input, textarea, select):focus { border-color: #bc5228; }
-body:is([data-window="main"], [data-window="applet"]) .server-page .ui-button {
+body:is([data-window="main"], [data-window="applet"]) :is(.server-page, .workspace-page) :is(input, textarea, select) { background: #fff; border-color: #dce1e8; }
+body:is([data-window="main"], [data-window="applet"]) :is(.server-page, .workspace-page) :is(input, textarea, select):focus { border-color: #bc5228; }
+body:is([data-window="main"], [data-window="applet"]) :is(.server-page, .workspace-page) .ui-button {
   border: 1px solid #d9dfe7;
   background: #ffffff;
   color: #334155;
   font-weight: 500;
   transition: background-color 120ms, border-color 120ms, color 120ms, box-shadow 120ms;
 }
-body:is([data-window="main"], [data-window="applet"]) .server-page .ui-button:hover:not(:disabled) {
+body:is([data-window="main"], [data-window="applet"]) :is(.server-page, .workspace-page) .ui-button:hover:not(:disabled) {
   background: #fff7eb;
   border-color: #dfa658;
   color: #7c3f12;
 }
-body:is([data-window="main"], [data-window="applet"]) .server-page .ui-primary {
+body:is([data-window="main"], [data-window="applet"]) :is(.server-page, .workspace-page) .ui-primary {
   background: #bc5228;
   border-color: #bc5228;
   color: #ffffff;
   box-shadow: 0 1px 2px rgba(188, 82, 40, 0.2);
 }
-body:is([data-window="main"], [data-window="applet"]) .server-page .ui-primary:hover:not(:disabled) {
+body:is([data-window="main"], [data-window="applet"]) :is(.server-page, .workspace-page) .ui-primary:hover:not(:disabled) {
   background: #a4451f;
   border-color: #a4451f;
   color: #ffffff;
 }
-body:is([data-window="main"], [data-window="applet"]) .server-page .ui-danger {
+body:is([data-window="main"], [data-window="applet"]) :is(.server-page, .workspace-page) .ui-danger {
   background: transparent;
   border-color: transparent;
   color: #c24141;
 }
-body:is([data-window="main"], [data-window="applet"]) .server-page .ui-danger:hover:not(:disabled) {
+body:is([data-window="main"], [data-window="applet"]) :is(.server-page, .workspace-page) .ui-danger:hover:not(:disabled) {
   background: #fef2f2;
   border-color: #fecaca;
   color: #b91c1c;

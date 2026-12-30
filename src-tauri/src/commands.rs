@@ -1138,8 +1138,25 @@ pub async fn cancel_delegation(app: AppHandle, id: String) -> Result<crate::db::
 // ---------- workspaces & code agents ----------
 
 #[tauri::command]
-pub fn list_workspaces(state: State<'_, AppState>) -> Result<Vec<crate::db::WorkspaceRow>, String> {
+pub fn list_workspaces(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<crate::db::WorkspaceRow>, String> {
+    crate::workspace_cli::auto_import_climanager_once(&app, &state.db);
     state.db.workspace_list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn import_workspaces_from_climanager(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> Result<crate::workspace_cli::CliManagerImportReport, String> {
+    let source = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => std::path::PathBuf::from(p),
+        None => crate::workspace_cli::default_climanager_db_path(&app)
+            .ok_or_else(|| "未在默认目录找到 CLI Manager 数据库（climanager.sqlite3）".to_string())?,
+    };
+    let report = crate::workspace_cli::import_from_climanager_path(&state.db, &source)?;
+    let _ = app.emit("workspaces-changed", 0i64);
+    Ok(report)
 }
 
 #[tauri::command]
@@ -1150,21 +1167,101 @@ pub fn save_workspace(
     name: String,
     root: String,
     data: serde_json::Value,
+    group_name: Option<String>,
+    default_tool_id: Option<i64>,
 ) -> Result<crate::db::WorkspaceRow, String> {
     let trimmed_root = root.trim();
-    if !trimmed_root.is_empty() && !std::path::Path::new(trimmed_root).is_dir() {
-        return Err(format!("根目录不存在：{root}"));
-    }
+    let normalized_root = if trimmed_root.is_empty() {
+        String::new()
+    } else {
+        if !std::path::Path::new(trimmed_root).is_dir() {
+            return Err(format!("根目录不存在：{root}"));
+        }
+        crate::workspace_cli::normalize_workspace_path(trimmed_root)
+            .unwrap_or_else(|_| crate::workspace_cli::clean_path_prefix(trimmed_root))
+    };
     let old_name = if id > 0 {
         state.db.workspace_get(id).ok().flatten().map(|w| w.name)
     } else {
         None
     };
     let data = crate::workspaces::normalize_data(&data).map_err(|e| e.to_string())?;
-    let saved = state.db.workspace_save(id, &name, trimmed_root, &data).map_err(|e| e.to_string())?;
+    let mut saved = state
+        .db
+        .workspace_save(id, &name, &normalized_root, &data)
+        .map_err(|e| e.to_string())?;
+    if group_name.is_some() || default_tool_id.is_some() {
+        let tool_update = default_tool_id.map(|v| if v > 0 { Some(v) } else { None });
+        saved = state
+            .db
+            .workspace_update_org(saved.id, group_name.as_deref(), tool_update)
+            .map_err(|e| e.to_string())?;
+    }
     if let Some(old) = old_name {
         if old != saved.name {
             crate::cloud::sync::enqueue_workspace_delete(&app, &old);
+        }
+    }
+    crate::cloud::sync::enqueue_workspace_upsert(&app, &saved);
+    let _ = app.emit("workspaces-changed", saved.id);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn quick_add_workspace(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    name: Option<String>,
+    group_name: Option<String>,
+) -> Result<crate::db::WorkspaceRow, String> {
+    let normalized = crate::workspace_cli::normalize_workspace_path(&path)?;
+    if let Some(existing) = state.db.workspace_by_root(&normalized).map_err(|e| e.to_string())? {
+        let _ = state.db.workspace_touch(existing.id);
+        let updated = if let Some(ref g) = group_name {
+            state
+                .db
+                .workspace_update_org(existing.id, Some(g.as_str()), None)
+                .map_err(|e| e.to_string())?
+        } else {
+            state
+                .db
+                .workspace_get(existing.id)
+                .map_err(|e| e.to_string())?
+                .unwrap_or(existing)
+        };
+        let _ = app.emit("workspaces-changed", updated.id);
+        return Ok(updated);
+    }
+
+    let base_name = name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::workspace_cli::workspace_name_from_path(&normalized));
+    let mut final_name = base_name.clone();
+    let mut suffix = 2u32;
+    while state
+        .db
+        .workspace_by_name(&final_name)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        final_name = format!("{base_name} ({suffix})");
+        suffix += 1;
+    }
+
+    let mut saved = state
+        .db
+        .workspace_save(0, &final_name, &normalized, &serde_json::json!({}))
+        .map_err(|e| e.to_string())?;
+    if let Some(ref g) = group_name {
+        if !g.trim().is_empty() {
+            saved = state
+                .db
+                .workspace_update_org(saved.id, Some(g.as_str()), None)
+                .map_err(|e| e.to_string())?;
         }
     }
     crate::cloud::sync::enqueue_workspace_upsert(&app, &saved);
@@ -1186,6 +1283,259 @@ pub fn delete_workspace(app: AppHandle, state: State<'_, AppState>, id: i64) -> 
 #[tauri::command]
 pub fn detect_workspace(root: String) -> Result<serde_json::Value, String> {
     crate::workspaces::detect(&root).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn toggle_workspace_favorite(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<crate::db::WorkspaceRow, String> {
+    let ws = state.db.workspace_toggle_favorite(id).map_err(|e| e.to_string())?;
+    let _ = app.emit("workspaces-changed", ws.id);
+    Ok(ws)
+}
+
+#[tauri::command]
+pub fn toggle_workspace_archived(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<crate::db::WorkspaceRow, String> {
+    let ws = state.db.workspace_toggle_archived(id).map_err(|e| e.to_string())?;
+    let _ = app.emit("workspaces-changed", ws.id);
+    Ok(ws)
+}
+
+#[tauri::command]
+pub fn set_workspace_default_tool(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace_id: i64,
+    tool_id: Option<i64>,
+) -> Result<crate::db::WorkspaceRow, String> {
+    let ws = state
+        .db
+        .workspace_set_default_tool(workspace_id, tool_id)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("workspaces-changed", ws.id);
+    Ok(ws)
+}
+
+#[tauri::command]
+pub fn open_workspace_in_vscode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<crate::db::WorkspaceRow, String> {
+    let ws = state
+        .db
+        .workspace_get(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "工作区不存在".to_string())?;
+    crate::workspace_cli::open_in_vscode(&ws.root)?;
+    let _ = state.db.workspace_touch(ws.id);
+    let updated = state
+        .db
+        .workspace_get(ws.id)
+        .map_err(|e| e.to_string())?
+        .unwrap_or(ws);
+    let _ = app.emit("workspaces-changed", updated.id);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn open_workspace_in_explorer(
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<(), String> {
+    let ws = state
+        .db
+        .workspace_get(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "工作区不存在".to_string())?;
+    crate::workspace_cli::open_in_explorer(&ws.root)
+}
+
+#[tauri::command]
+pub fn list_cli_tools(
+    state: State<'_, AppState>,
+    refresh: Option<bool>,
+) -> Result<Vec<crate::workspace_cli::CliTool>, String> {
+    crate::workspace_cli::list_tools_with_detection(&state.db, refresh.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn save_cli_tool(
+    state: State<'_, AppState>,
+    id: i64,
+    name: String,
+    command: String,
+    enabled: bool,
+) -> Result<Vec<crate::workspace_cli::CliTool>, String> {
+    state
+        .db
+        .cli_tool_save(id, &name, &command, enabled)
+        .map_err(|e| e.to_string())?;
+    crate::workspace_cli::list_tools_with_detection(&state.db, true)
+}
+
+#[tauri::command]
+pub fn delete_cli_tool(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<Vec<crate::workspace_cli::CliTool>, String> {
+    state.db.cli_tool_delete(id).map_err(|e| e.to_string())?;
+    let _ = app.emit("workspaces-changed", 0i64);
+    crate::workspace_cli::list_tools_with_detection(&state.db, false)
+}
+
+#[tauri::command]
+pub fn restore_builtin_cli_tools(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::workspace_cli::CliTool>, String> {
+    state.db.cli_tool_seed_builtins().map_err(|e| e.to_string())?;
+    crate::workspace_cli::list_tools_with_detection(&state.db, true)
+}
+
+#[tauri::command]
+pub fn get_cli_proxy_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::workspace_cli::CliProxyConfig, String> {
+    crate::workspace_cli::auto_import_climanager_once(&app, &state.db);
+    crate::workspace_cli::read_proxy_config(&state.db)
+}
+
+#[tauri::command]
+pub fn save_cli_proxy_config(
+    state: State<'_, AppState>,
+    config: crate::workspace_cli::CliProxyConfig,
+) -> Result<crate::workspace_cli::CliProxyConfig, String> {
+    crate::workspace_cli::save_proxy_config(&state.db, &config)
+}
+
+#[tauri::command]
+pub fn launch_workspace_cli(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    workspace_id: i64,
+    tool_id: i64,
+) -> Result<Vec<crate::db::CliLaunchRecord>, String> {
+    let history = crate::workspace_cli::launch_tool(&state.db, workspace_id, tool_id)?;
+    let _ = app.emit("workspaces-changed", workspace_id);
+    Ok(history)
+}
+
+#[tauri::command]
+pub fn list_cli_launch_history(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::db::CliLaunchRecord>, String> {
+    state.db.cli_launch_history_list(50).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_cli_sessions(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::db::CliSessionRecord>, String> {
+    state.db.cli_sessions_list(100).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn scan_cli_sessions(
+    app: AppHandle,
+) -> Result<Vec<crate::db::CliSessionRecord>, String> {
+    let app_clone = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let state = app_clone.state::<AppState>();
+        crate::workspace_cli::scan_sessions(&app_clone, &state.db)
+    })
+    .await
+    .map_err(|e| format!("扫描会话任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn list_workspace_tool_sessions(
+    app: AppHandle,
+    workspace_id: i64,
+    tool_id: i64,
+) -> Result<crate::workspace_cli::ToolSessionList, String> {
+    let (root, tool_name, tool_command, proxy_url) = {
+        let state = app.state::<AppState>();
+        let ws = state
+            .db
+            .workspace_get(workspace_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "工作区不存在".to_string())?;
+        let tool = state
+            .db
+            .cli_tool_get(tool_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "工具不存在".to_string())?;
+        let proxy = crate::workspace_cli::read_proxy_config(&state.db)?;
+        let proxy_url = crate::workspace_cli::proxy_url(&proxy);
+        (ws.root, tool.name, tool.command, proxy_url)
+    };
+    tokio::task::spawn_blocking(move || {
+        crate::workspace_cli::run_tool_session_command(
+            &root,
+            &tool_name,
+            &tool_command,
+            proxy_url.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("查询会话任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub fn open_workspace_tool_session(
+    state: State<'_, AppState>,
+    workspace_id: i64,
+    tool_id: i64,
+    session_id: String,
+) -> Result<(), String> {
+    let ws = state
+        .db
+        .workspace_get(workspace_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "工作区不存在".to_string())?;
+    let tool = state
+        .db
+        .cli_tool_get(tool_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "工具不存在".to_string())?;
+    let proxy = crate::workspace_cli::read_proxy_config(&state.db)?;
+    let proxy_url = crate::workspace_cli::proxy_url(&proxy);
+    let command = crate::workspace_cli::tool_open_session_command(
+        &tool.name,
+        &tool.command,
+        &session_id,
+    )?;
+    crate::workspace_cli::spawn_terminal(&ws.root, &tool.name, &command, proxy_url.as_deref())
+}
+
+#[tauri::command]
+pub fn open_workspace_tool_session_picker(
+    state: State<'_, AppState>,
+    workspace_id: i64,
+    tool_id: i64,
+) -> Result<(), String> {
+    let ws = state
+        .db
+        .workspace_get(workspace_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "工作区不存在".to_string())?;
+    let tool = state
+        .db
+        .cli_tool_get(tool_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "工具不存在".to_string())?;
+    let proxy = crate::workspace_cli::read_proxy_config(&state.db)?;
+    let proxy_url = crate::workspace_cli::proxy_url(&proxy);
+    let command = crate::workspace_cli::tool_session_command(&tool.name, &tool.command);
+    crate::workspace_cli::spawn_terminal(&ws.root, &tool.name, &command, proxy_url.as_deref())
 }
 
 #[tauri::command]
